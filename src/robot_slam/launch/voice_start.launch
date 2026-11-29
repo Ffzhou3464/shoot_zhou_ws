@@ -1,0 +1,12 @@
+<?xml version="1.0"?>
+<launch>
+    <!-- ============ 语音识别节点（独立标签，输出单独显示）=============
+         由 4-2026_shoot.sh 顶部的 VOICE_START 变量控制：
+           true  : 起 iat_publish + voice_filter，等人说“开始”/“比赛开始”
+           false : 什么都不起
+         ============================================================= -->
+    <arg name="voice_start" default="true"/>
+
+    <node if="$(arg voice_start)" name="iat_publish"  pkg="robot_voice" type="iat_publish"    output="screen"/>
+    <node if="$(arg voice_start)" name="voice_filter" pkg="robot_slam"  type="voice_filter.py" output="screen"/>
+</launch>

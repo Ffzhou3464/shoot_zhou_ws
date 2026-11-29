@@ -1,0 +1,365 @@
+#!/home/abot/anaconda3/bin/python3
+# -*- coding: utf-8 -*-
+"""
+clue_identify.py —— 线索点识别节点（替代语音获取靶号）
+
+比赛流程改造点
+  原来：开局喊话 -> voice_parser.py 解析语音里的两个数字 -> 发布靶号
+  现在：开局拍一张线索点照片 -> 视觉大模型识别 -> 发布靶号
+
+线索图规则（与 identify.py 一致）
+  上方：小学数学应用题  -> 答案 1~5  = 旋转靶 target_id_rotating
+  下方：水果照片        -> 榴莲=6 / 杨桃=7 / 山竹=8 = 移动靶 target_id_moving
+  识别不到 -> 0（0 视为无效，主控会重试）
+
+对外接口
+  1) 服务（推荐）：rosservice call /clue_detection "{}"
+        触发一次识别，返回 message="math,fruit" 例如 "3,7"
+        success=False 表示本次识别失败，message 里仍是上一次的有效缓存
+  2) 话题：/clue_result (std_msgs/String) 每次识别后发布 "math,fruit"
+  3) 参数触发：rosparam set /detect 1
+        与 identify.py 相同的老用法，识别完自动复位为 255
+  4) 发布结果话题：/target_id_rotating  /target_id_moving (std_msgs/Int32)
+        与 shoot_2025_new.py 订阅的话题同名，可直接替换 voice_parser.py
+
+运行
+  rosrun abot_vlm clue_identify.py
+  或 roslaunch robot_slam clue_shoot_2025.launch（已包含本节点）
+
+可调参数
+  ~model         默认 ep-20260929235523-b5gmc（火山方舟视觉接入点）
+  ~api_key       默认取 API_KEY.py 的 CLUE_KEY，为空则退回 YI_KEY
+  ~base_url      默认 https://ark.cn-beijing.volces.com/api/v3
+  ~image_topic   默认 /usb_cam/image_raw
+  ~trigger_param 默认 /detect
+  ~retry         默认 3
+  ~timeout       单次请求超时秒数，默认 30
+  ~save_debug    默认 false，true 时把识别用的图存到 ~/.ros/clue_last.jpg
+"""
+import base64
+import json
+import os
+import re
+import sys
+import time
+
+import cv2
+import numpy as np
+import rospy
+from sensor_msgs.msg import Image as ROSImage
+from std_msgs.msg import Int32, String
+from std_srvs.srv import Trigger, TriggerResponse
+
+import openai
+
+try:
+    from API_KEY import YI_KEY
+except Exception:                                    # 兼容 key 文件缺失的情况
+    YI_KEY = ""
+try:
+    from API_KEY import CLUE_KEY
+except Exception:
+    CLUE_KEY = ""
+
+NEW_API = hasattr(openai, "OpenAI")                  # openai 1.x -> True, 0.x -> False
+ARK_BASE = "https://ark.cn-beijing.volces.com/api/v3"
+DEFAULT_MODEL = "ep-20260929235523-b5gmc"
+
+MATH_RANGE = (1, 2, 3, 4, 5)                         # 旋转靶
+FRUIT_CODES = (6, 7, 8)   # 移动靶：榴莲/杨桃/山竹
+# 水果名 -> 移动靶编号（榴莲=6 / 杨桃=7 / 山竹=8），只认这三个
+FRUIT_NAME_TO_CODE = {
+    u"榴莲": 6,
+    u"杨桃": 7,
+    u"山竹": 8,
+}
+
+PROMPT_NAME = (
+    "图片分为上下两部分：上方是小学数学应用题，下方是水果照片。\n"
+    "任务1：识别上方数学题并计算答案，答案必须在1~5之间；无数学题则math_ans=0。\n"
+    "任务2：说出下方水果的名字，只能是下面四个之一：榴莲 / 杨桃 / 山竹 / 其他。\n"
+    "  外观特征（务必按形状判断，不要猜）：\n"
+    "    榴莲：体型最大，外壳密布粗大的三角尖刺，绿褐或黄褐色；\n"
+    "    杨桃：黄色或黄绿色，五棱长条，横切面是五角星；\n"
+    "    山竹：拳头大小、深紫红发黑的圆果，光滑无刺，顶部常有绿色果蒂；\n"
+    "    其他：以上都不是。\n"
+    "   看不清或拿不准时一律写 其他，不要勉强选一个。\n"
+    "要求：只输出一行JSON，不要任何解释、换行、多余文字，格式严格如下：\n"
+    '{"math_ans":数字,"fruit":"榴莲|杨桃|山竹|其他"}'
+)
+
+# 老模式：模型直接给 6/7/8（~fruit_by_name=false 时用）
+PROMPT_CODE = (
+    "图片分为上下两部分：上方是小学数学应用题，下方是水果照片。\n"
+    "任务1：识别上方数学题并计算答案，答案必须在1~5之间；无数学题则math_ans=0。\n"
+    "任务2：识别下方水果，编码规则：榴莲=6，杨桃=7，山竹=8；没有这三种水果则fruit_code=0。\n"
+    "要求：只输出一行JSON，不要任何解释、换行、多余文字，格式严格如下：\n"
+    '{"math_ans":数字,"fruit_code":数字}'
+)
+
+
+def _to_bool(v):
+    """launch 里 value="false" 是字符串，bool("false") 会变 True"""
+    if isinstance(v, str):
+        return v.strip().lower() in ("1", "true", "yes", "on")
+    return bool(v)
+
+
+IMG = [None]          # 最近一帧 bgr
+IMG_TS = [0.0]        # 最近一帧时间戳
+CACHE = [0, 0]        # [math_ans, fruit_code]
+BUSY = [False]
+
+
+# --------------------------------------------------------------------------- #
+# 基础工具
+# --------------------------------------------------------------------------- #
+def imgmsg_to_cv2(msg):
+    dtype = np.dtype("uint8").newbyteorder('>' if msg.is_bigendian else '<')
+    img = np.ndarray(shape=(msg.height, msg.width, 3), dtype=dtype, buffer=msg.data)
+    if msg.is_bigendian == (sys.byteorder == 'little'):
+        img = img.byteswap().newbyteorder()
+    if msg.encoding == "rgb8":
+        img = cv2.cvtColor(img, cv2.COLOR_RGB2BGR)
+    elif msg.encoding == "mono8":
+        img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+    elif msg.encoding != "bgr8":
+        rospy.logerr_throttle(10.0, "不支持的图像编码: %s", msg.encoding)
+        return None
+    return img.copy()
+
+
+def on_image(msg):
+    try:
+        img = imgmsg_to_cv2(msg)
+        if img is not None:
+            IMG[0] = img
+            IMG_TS[0] = time.time()
+    except Exception as e:
+        rospy.logerr_throttle(5.0, "图像转换失败: %s", e)
+
+
+def parse_json(text):
+    if not text:
+        return None
+    m = re.search(r"\{[^{}]*\}", text, re.S)
+    if not m:
+        return None
+    try:
+        return json.loads(m.group(0))
+    except Exception:
+        return None
+
+
+def _api_key():
+    key = rospy.get_param("~api_key", "") or os.environ.get("ARK_API_KEY", "") or CLUE_KEY or YI_KEY
+    return key.strip()
+
+
+def vision_api(img):
+    """调一次视觉大模型，返回 (math_ans, fruit_code)；失败返回 (0, 0)"""
+    model = rospy.get_param("~model", DEFAULT_MODEL)
+    base = rospy.get_param("~base_url", ARK_BASE)
+    timeout = float(rospy.get_param("~timeout", 30))
+    retry = int(rospy.get_param("~retry", 3))
+    key = _api_key()
+    if not key:
+        rospy.logerr("没有可用的 API Key（~api_key / ARK_API_KEY / API_KEY.py）")
+        return 0, 0
+
+    ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 90])
+    if not ok:
+        rospy.logerr("图像 JPEG 编码失败")
+        return 0, 0
+    image_url = "data:image/jpeg;base64," + base64.b64encode(buf.tobytes()).decode()
+
+    if rospy.get_param("~save_debug", False):
+        try:
+            p = os.path.expanduser("~/.ros/clue_last.jpg")
+            cv2.imwrite(p, img)
+            rospy.loginfo("调试图已存: %s", p)
+        except Exception:
+            pass
+
+    use_name = _to_bool(rospy.get_param("~fruit_by_name", True))
+    prompt = PROMPT_NAME if use_name else PROMPT_CODE
+
+    msg = [{"role": "user", "content": [
+        {"type": "text", "text": prompt},
+        {"type": "image_url", "image_url": image_url}]}]
+
+    for i in range(retry):
+        try:
+            if NEW_API:
+                client = openai.OpenAI(api_key=key, base_url=base)
+                resp = client.chat.completions.create(
+                    model=model, messages=msg, timeout=timeout)
+            else:
+                openai.api_key = key
+                openai.api_base = base
+                resp = openai.ChatCompletion.create(
+                    model=model, messages=msg, request_timeout=timeout)
+            txt = resp.choices[0].message.content
+        except Exception as e:
+            err = str(e)
+            rospy.logerr("视觉API第 %d/%d 次失败: %s", i + 1, retry, err[:300])
+            if ("403" in err or "AccessDenied" in err or "401" in err or "Unauthorized" in err) and i == 0:
+                rospy.logerr("↑ 这是「接入点与 API Key 不匹配」：端点 %s 需要用同账号的 key。"
+                             "请在 API_KEY.py 填 CLUE_KEY，或 rosparam set /clue_identify/api_key <key> 后重试。", model)
+            time.sleep(1.0)
+            continue
+
+        rospy.loginfo("模型回话: %s", (txt or "").strip()[:200])
+        d = parse_json(txt)
+        if d is None:
+            rospy.logwarn("回话无合法 JSON，重试 %d/%d", i + 1, retry)
+            continue
+        try:
+            am = int(d.get("math_ans", 0))
+        except Exception:
+            rospy.logwarn("数学答案解析失败: %s", d)
+            continue
+
+        # 水果：模型报名字 -> 本地映射编号；老格式 fruit_code 也兼容
+        name = (d.get("fruit") or u"").strip()
+        if name:
+            fc = FRUIT_NAME_TO_CODE.get(name, 0)
+            if not fc:          # 模型可能回“榴莲（带刺）”这类，做包含匹配
+                for k, v in FRUIT_NAME_TO_CODE.items():
+                    if k in name:
+                        fc = v
+                        break
+            rospy.loginfo("水果识别: %s -> 编号 %d", name, fc)
+        else:
+            try:
+                fc = int(d.get("fruit_code", 0))
+            except Exception:
+                fc = 0
+            rospy.loginfo("水果识别(旧格式 fruit_code): %d", fc)
+        if am not in (0,) + MATH_RANGE or fc not in (0,) + FRUIT_CODES:
+            rospy.logwarn("超范围 math=%s fruit=%s，重试 %d/%d", am, fc, i + 1, retry)
+            continue
+        return am, fc
+
+    rospy.logerr("重试 %d 次仍失败，返回 0,0", retry)
+    return 0, 0
+
+
+# --------------------------------------------------------------------------- #
+# 识别入口（服务 / 参数触发共用）
+# --------------------------------------------------------------------------- #
+PUB_ROT = [None]
+PUB_MOV = [None]
+PUB_STR = [None]
+
+
+def recognize_once(wait_frame=3.0):
+    """取最新帧识别一次，成功返回 (math, fruit)，失败返回 None"""
+    t_end = time.time() + wait_frame
+    while IMG[0] is None and time.time() < t_end and not rospy.is_shutdown():
+        rospy.sleep(0.1)
+    if IMG[0] is None:
+        rospy.logwarn("还没收到图像（等 %s）", rospy.get_param("~image_topic", "/usb_cam/image_raw"))
+        return None
+
+    t0 = time.time()
+    am, fc = vision_api(IMG[0])
+    rospy.loginfo("识别完成(%.2fs): 数学答案=%d 水果编码=%d", time.time() - t0, am, fc)
+
+    if am in MATH_RANGE and fc in FRUIT_CODES:
+        CACHE[0], CACHE[1] = am, fc
+        PUB_ROT[0].publish(Int32(am))
+        PUB_MOV[0].publish(Int32(fc))
+        PUB_STR[0].publish(String("%d,%d" % (am, fc)))
+        rospy.loginfo("已发布靶号: 旋转靶=%d  移动靶=%d", am, fc)
+        return am, fc
+    rospy.logwarn("本次结果无效(math=%d fruit=%d)，不发布靶号", am, fc)
+    return None
+
+
+def handle_clue(req):
+    if BUSY[0]:
+        return TriggerResponse(success=True, message="%d,%d" % (CACHE[0], CACHE[1]))
+    BUSY[0] = True
+    try:
+        res = recognize_once()
+    finally:
+        BUSY[0] = False
+    if res is None:
+        return TriggerResponse(success=False, message="%d,%d" % (CACHE[0], CACHE[1]))
+    return TriggerResponse(success=True, message="%d,%d" % res)
+
+
+def handle_check(req):
+    """预检：只发一次纯文本请求，验证 endpoint 与 key 是否匹配（不花图片 token）"""
+    model = rospy.get_param("~model", DEFAULT_MODEL)
+    base = rospy.get_param("~base_url", ARK_BASE)
+    key = _api_key()
+    if not key:
+        return TriggerResponse(success=False, message="没有 API Key")
+    try:
+        if NEW_API:
+            client = openai.OpenAI(api_key=key, base_url=base)
+            resp = client.chat.completions.create(
+                model=model,
+                messages=[{"role": "user", "content": "回复两个字：正常"}],
+                timeout=20)
+        else:
+            openai.api_key = key
+            openai.api_base = base
+            resp = openai.ChatCompletion.create(
+                model=model,
+                messages=[{"role": "user", "content": "回复两个字：正常"}],
+                request_timeout=20)
+        return TriggerResponse(success=True, message="OK: %s" % resp.choices[0].message.content.strip()[:40])
+    except Exception as e:
+        return TriggerResponse(success=False, message="FAIL: %s" % str(e)[:200])
+
+
+def poll_trigger(_evt=None):
+    """0.2s 轮询 /detect：设 1 就识别一次，然后复位 255（与 identify.py 兼容）"""
+    trig = rospy.get_param("~trigger_param", "/detect")
+    try:
+        if int(rospy.get_param(trig, 255)) != 1:
+            return
+    except Exception:
+        return
+    if BUSY[0]:
+        return
+    BUSY[0] = True
+    try:
+        rospy.set_param(trig, 255)
+        rospy.loginfo("收到 /detect 触发，开始识别线索点...")
+        recognize_once()
+    finally:
+        BUSY[0] = False
+
+
+def main():
+    rospy.init_node("clue_identify")
+    topic = rospy.get_param("~image_topic", "/usb_cam/image_raw")
+    trig = rospy.get_param("~trigger_param", "/detect")
+    model = rospy.get_param("~model", DEFAULT_MODEL)
+
+    PUB_ROT[0] = rospy.Publisher("target_id_rotating", Int32, queue_size=5)
+    PUB_MOV[0] = rospy.Publisher("target_id_moving", Int32, queue_size=5)
+    PUB_STR[0] = rospy.Publisher("/clue_result", String, queue_size=5)
+
+    rospy.Subscriber(topic, ROSImage, on_image, queue_size=1)
+    rospy.Service("clue_detection", Trigger, handle_clue)
+    rospy.Service("clue_check", Trigger, handle_check)
+    rospy.set_param(trig, 255)
+    rospy.Timer(rospy.Duration(0.2), poll_trigger)
+
+    rospy.loginfo("线索点识别服务已启动")
+    rospy.loginfo("  模型=%s", model)
+    rospy.loginfo("  图像=%s  触发=%s=1  服务=/clue_detection  /clue_check(只验key)", topic, trig)
+    rospy.loginfo("  key=%s", ("有" if _api_key() else "缺失"))
+    rospy.spin()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except rospy.ROSInterruptException:
+        pass

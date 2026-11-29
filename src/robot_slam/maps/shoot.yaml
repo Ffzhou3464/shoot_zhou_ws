@@ -1,0 +1,6 @@
+image: /home/abot/shoot_zhou_ws/src/robot_slam/maps/shoot.pgm
+resolution: 0.020000
+origin: [-0.496849, -3.810315, 0.0]
+negate: 0
+occupied_thresh: 0.65
+free_thresh: 0.196

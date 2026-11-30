@@ -3,7 +3,7 @@
          true  : 启动语音识别节点(iat_publish + voice_filter)，主控等“开始”/“比赛开始”
          false : 不启动任何语音识别节点，主控直接开始比赛
          ===================================================== -->
-    <arg name="voice_start" default="true"/>
+    <arg name="voice_start" default="false"/>
 
     <!-- 语音识别节点不在这里：见 voice_start.launch（单独一个终端标签） -->
 

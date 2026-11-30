@@ -1,6 +1,6 @@
 <launch>
   <!-- 语音启动总开关（由 clue_shoot_2026.launch 传进来） -->
-  <arg name="voice_start" default="true"/>
+  <arg name="voice_start" default="false"/>
     <!-- 多目标导航节点 —— 线索识别射击模式（clue mode）
          点位约定：第 1 个（索引 0）= 线索点；索引 1,2,3 = 环形靶 / 旋转靶 / 移动靶
          以后改点位只改这个文件，clue_shoot_2025.launch 会直接包含它 -->

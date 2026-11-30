@@ -40,6 +40,8 @@ from TTS_audio.srv import StringService
 import os
 import select
 import sys
+import subprocess
+import threading
 
 
 # ===================== 靶号录音目录 =====================
@@ -131,6 +133,17 @@ class ShootingCompetitionClue:
         self.mp3_dir = _b(rospy.get_param('~mp3_dir', '/home/abot/shoot_zhou_ws/src/robot_slam/mp3'))
         self.start_mp3 = _b(rospy.get_param('~start_mp3', '/home/abot/shoot_zhou_ws/src/robot_slam/mp3/start.mp3'))
         self.end_mp3 = _b(rospy.get_param('~end_mp3', '/home/abot/shoot_zhou_ws/src/robot_slam/mp3/end.mp3'))
+        self.audio_keepalive_enabled = _to_bool(rospy.get_param('~audio_keepalive', True))
+        self.silence_wav = _b(rospy.get_param(
+            '~silence_wav', os.path.join(self.mp3_dir, '_silence.wav')))
+        self.audio_keepalive_stop = threading.Event()
+        self.audio_keepalive_proc = None
+        self.audio_keepalive_thread = None
+        if self.audio_keepalive_enabled and os.path.isfile(self.silence_wav):
+            self.audio_keepalive_thread = threading.Thread(target=self._audio_keepalive_loop)
+            self.audio_keepalive_thread.setDaemon(True)
+            self.audio_keepalive_thread.start()
+            rospy.on_shutdown(self._stop_audio_keepalive)
         # 没有对应录音的那些说明性语句，是否用 TTS 补一句
         # 注意：车上火山 TTS 凭据已失效（403 requested resource not granted），默认关闭
         self.tts_fallback = bool(rospy.get_param('~tts_fallback', False))
@@ -211,17 +224,76 @@ class ShootingCompetitionClue:
 
     def _play_mp3(self, path):
         """播放现成录音（mplayer），成功返回 True"""
-        path = _b(path)
-        if not path or not os.path.isfile(path):
-            rospy.logwarn("录音文件不存在: %s", path)
+        return self._play_mp3s([path])
+
+    def _play_mp3s(self, paths):
+        """用单次 mplayer 调用连续播放多段录音，成功返回 True。"""
+        paths = [_b(path) for path in paths if path]
+        if not paths:
             return False
-        try:
-            rospy.loginfo("播放录音: %s", path)
-            os.system("mplayer -ao alsa -nolirc -really-quiet '%s' > /dev/null 2>&1" % path)
-            return True
-        except Exception as e:
-            rospy.logwarn("录音播放失败(%s): %s", path, str(e))
-            return False
+        for path in paths:
+            if not os.path.isfile(path):
+                rospy.logwarn("录音文件不存在: %s", path)
+                return False
+
+        command = ['mplayer', '-ao', 'alsa', '-nolirc', '-really-quiet'] + paths
+        retry_without_keepalive = self.audio_keepalive_enabled
+        attempts = 2 if retry_without_keepalive else 1
+        for attempt in range(attempts):
+            try:
+                rospy.loginfo("播放录音: %s", paths)
+                with open(os.devnull, 'w') as devnull:
+                    result = subprocess.call(command, stdin=devnull,
+                                             stdout=devnull, stderr=devnull)
+            except OSError as e:
+                rospy.logwarn("录音播放失败: %s", str(e))
+                return False
+            if result == 0:
+                return True
+            rospy.logwarn("mplayer 播放失败，返回码 %d", result)
+            if attempt == 0 and retry_without_keepalive:
+                self._stop_audio_keepalive()
+        return False
+
+    def _audio_keepalive_loop(self):
+        """循环播放 1 秒静音，维持 ALSA 声卡处于唤醒状态。"""
+        while not self.audio_keepalive_stop.is_set() and not rospy.is_shutdown():
+            try:
+                with open(os.devnull, 'w') as devnull:
+                    proc = subprocess.Popen(['aplay', '-q', self.silence_wav],
+                                            stdin=devnull, stdout=devnull,
+                                            stderr=devnull)
+            except OSError:
+                return
+
+            self.audio_keepalive_proc = proc
+            while proc.poll() is None and not self.audio_keepalive_stop.wait(0.05):
+                pass
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+            proc.wait()
+            if self.audio_keepalive_proc is proc:
+                self.audio_keepalive_proc = None
+            if self.audio_keepalive_stop.is_set() or proc.returncode != 0:
+                return
+
+    def _stop_audio_keepalive(self):
+        """停止保活线程当前的 aplay 子进程。"""
+        self.audio_keepalive_enabled = False
+        self.audio_keepalive_stop.set()
+        proc = self.audio_keepalive_proc
+        if proc is not None:
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+            proc.wait()
+        if self.audio_keepalive_thread is not None:
+            self.audio_keepalive_thread.join()
 
     def _speak(self, text):
         """补充播报：只有「没有录音可用」的说明性语句才走 TTS，失败只告警不中断"""
@@ -359,10 +431,29 @@ class ShootingCompetitionClue:
         try:
             t0 = rospy.get_time()
             rospy.loginfo("播报靶号: 旋转靶%d / 移动靶%d（播完再前进）", rot_id, mov_id)
-            if rot_id:
-                self._speak_target_id('rotating', rot_id)
-            if mov_id:
-                self._speak_target_id('moving', mov_id)
+            targets = [('rotating', rot_id), ('moving', mov_id)]
+            paths = []
+            all_files_exist = True
+            subdirs = {'rotating': 'spin', 'moving': 'move'}
+            for target_type, target_id in targets:
+                if not target_id:
+                    continue
+                filename = _b('%d.mp3' % int(target_id))
+                primary = os.path.join(self.mp3_dir, _b(subdirs[target_type]), filename)
+                fallback = os.path.join(self.mp3_dir, _b('ar%d.mp3' % int(target_id)))
+                if os.path.isfile(primary):
+                    paths.append(primary)
+                elif os.path.isfile(fallback):
+                    paths.append(fallback)
+                else:
+                    all_files_exist = False
+            if all_files_exist and len(paths) == 2:
+                self._play_mp3s(paths)
+            else:
+                if rot_id:
+                    self._speak_target_id('rotating', rot_id)
+                if mov_id:
+                    self._speak_target_id('moving', mov_id)
             rospy.loginfo("靶号播报结束，用时 %.2fs，开始前进", rospy.get_time() - t0)
         except Exception as e:
             rospy.logwarn("靶号播报异常: %s", str(e))
@@ -1066,8 +1157,8 @@ class ShootingCompetitionClue:
                 else:
                     rospy.logwarn("导航到线索点失败，就地识别")
                     self._speak("线索点导航失败，就地识别")
-                rospy.sleep(self.clue_settle)
                 self.cmd_vel_pub.publish(Twist())
+                rospy.sleep(self.clue_settle)
             else:
                 rospy.logwarn("点位表里取不到线索点，直接在起点识别")
 

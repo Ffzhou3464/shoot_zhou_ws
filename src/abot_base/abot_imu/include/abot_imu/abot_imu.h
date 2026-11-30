@@ -7,6 +7,10 @@
 #include <sensor_msgs/MagneticField.h>
 #include <geometry_msgs/Vector3Stamped.h>
 #include <abot_imu/RawImu.h>
+#include <boost/array.hpp>
+#include <cstddef>
+#include <map>
+#include <string>
 
 class AbotIMU
 {
@@ -17,9 +21,22 @@ class AbotIMU
     bool use_mag_msg_;
 
     static constexpr double GRAVITY = -9.81;  // [m/s/s]
-    bool perform_calibration_, is_calibrated_;
-    int calibration_samples_;
+    bool perform_calibration_, is_calibrated_, calibration_active_;
+    std::size_t calibration_sample_count_;
+    double calibration_duration_s_, cutoff_hz_;
+    std::string calibration_file_;
+    ros::WallTime calibration_start_time_;
     std::map<std::string,double> acceleration_bias_, gyroscope_bias_;
+    boost::array<double, 3> acceleration_calibration_mean_;
+    boost::array<double, 3> acceleration_calibration_m2_;
+    boost::array<double, 3> gyroscope_calibration_mean_;
+    boost::array<double, 3> gyroscope_calibration_m2_;
+
+    // Filter state for bias-corrected linear acceleration and angular velocity.
+    bool filter_initialized_;
+    ros::Time last_filter_stamp_;
+    boost::array<double, 3> filtered_linear_acceleration_;
+    boost::array<double, 3> filtered_angular_velocity_;
 
     // Covariance
     double linear_acc_stdev_, angular_vel_stdev_, magnetic_field_stdev_;
@@ -46,6 +63,10 @@ class AbotIMU
     bool calibrateCallback(std_srvs::Empty::Request& request, std_srvs::Empty::Response& response);
     // Non-ROS member functions
     void fillRowMajor(boost::array<double, 9> & covar, double stdev);
+    void beginCalibration();
+    bool saveCalibration(const std::map<std::string, double>& acceleration_bias,
+                         const std::map<std::string, double>& gyroscope_bias,
+                         double linear_acc_stdev, double angular_vel_stdev);
 
   public:
     AbotIMU(ros::NodeHandle nh, ros::NodeHandle pnh);

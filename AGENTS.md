@@ -33,4 +33,5 @@
 ## 后续事项
 
 - 若赛场、相机或机械结构变化，再按实测情况重新标定与调参；修改前保留现有标定和参数证据。
+- 上车后运行 `rospack find robot_localization` 确认已安装（未安装则 `sudo apt install ros-$ROS_DISTRO-robot-localization`），编译 `catkin_make` 后静止放置运行一次 `rosservice call /imu/calibrate_imu` 完成 60 秒实测标定。
 - 未来若接入私有远程仓库，先检查提交内容并对鉴权配置、日志和本地路径做脱敏审查；未经明确要求不配置 remote、不推送。

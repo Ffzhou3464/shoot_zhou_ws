@@ -229,3 +229,7 @@ add_dependencies(abot_driver ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORT
 target_link_libraries(abot_driver
   ${catkin_LIBRARIES}
 )
+
+install(FILES params/ekf_odom.yaml
+  DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION}/params
+)

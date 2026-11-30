@@ -1,0 +1,5 @@
+imu:
+  accelerometer_bias: {x: 0.005436, y: 0.014684, z: -0.395418}
+  gyroscope_bias: {x: -0.035592, y: 0.080670, z: 0.001216}
+  linear_acc_stdev: 0.05
+  angular_vel_stdev: 0.02

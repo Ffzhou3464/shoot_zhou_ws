@@ -175,14 +175,17 @@ def _openai_client(key, base):
         return client
 
 
-def _chat_completion(model, messages, timeout, key, base):
+def _chat_completion(model, messages, timeout, key, base, reasoning_effort=None):
+    extra = {}
+    if reasoning_effort is not None:
+        extra["reasoning_effort"] = reasoning_effort
     if NEW_API:
         return _openai_client(key, base).chat.completions.create(
-            model=model, messages=messages, timeout=timeout)
+            model=model, messages=messages, timeout=timeout, **extra)
     openai.api_key = key
     openai.api_base = base
     return openai.ChatCompletion.create(
-        model=model, messages=messages, request_timeout=timeout)
+        model=model, messages=messages, request_timeout=timeout, **extra)
 
 
 def vision_api(img):
@@ -332,7 +335,8 @@ def _text_model_answer(text):
     if not key:
         rospy.logwarn_throttle(30.0, "文本题面识别缺少 API Key")
         return None
-    model = rospy.get_param("~text_model", "") or rospy.get_param("~model", DEFAULT_MODEL)
+    text_model = rospy.get_param("~text_model", "")
+    model = text_model or rospy.get_param("~model", DEFAULT_MODEL)
     base = rospy.get_param("~base_url", ARK_BASE)
     timeout = float(rospy.get_param("~timeout", 10))
     retry = max(1, int(rospy.get_param("~retry", 2)))
@@ -341,7 +345,9 @@ def _text_model_answer(text):
         "答案必须是 1 到 5 的整数；无法确定时输出 {\"math_ans\": 0}。\n题目：" + text)}]
     for i in range(retry):
         try:
-            resp = _chat_completion(model, messages, timeout, key, base)
+            resp = _chat_completion(
+                model, messages, timeout, key, base,
+                reasoning_effort="none" if text_model else None)
             txt = resp.choices[0].message.content
             parsed = parse_json(txt)
             answer = int(parsed.get("math_ans", 0)) if parsed is not None else 0

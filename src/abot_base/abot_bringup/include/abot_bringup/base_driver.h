@@ -44,6 +44,7 @@ private:
   void update_imu();
   void check_velocity_tracking();
   void check_serial_health();
+  void step_velocity_ramp();
 
 public:
 
@@ -89,8 +90,19 @@ private:
   bool need_update_speed;
   ros::Time last_odom_time;
   ros::Time last_cmd_time;
+  float target_cmd_vx;
+  float target_cmd_vy;
+  float target_cmd_vz;
   float prev_cmd_vx;
+  float prev_cmd_vy;
   float prev_cmd_vz;
+  float max_accel_x;
+  float max_accel_y;
+  float max_accel_z;
+  float max_decel_x;
+  float max_decel_y;
+  float max_decel_z;
+  ros::Time last_ramp_time;
   int vx_tracking_loss_count;
   int vz_tracking_loss_count;
   //ros::Time last_update_odom_time;

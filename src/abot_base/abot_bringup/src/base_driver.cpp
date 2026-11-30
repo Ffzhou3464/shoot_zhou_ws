@@ -5,6 +5,7 @@
 #include "serial_transport.h"
 #include "simple_dataframe_master.h"
 #include <boost/assign/list_of.hpp>
+#include <cmath>
 
 BaseDriver* BaseDriver::instance = NULL;
 
@@ -19,8 +20,19 @@ BaseDriver::BaseDriver() : pn("~"), bdg(pn)
 
     last_odom_time = ros::Time::now();
     last_cmd_time = ros::Time::now();
-    prev_cmd_vx = 0;
-    prev_cmd_vz = 0;
+    target_cmd_vx = 0.0f;
+    target_cmd_vy = 0.0f;
+    target_cmd_vz = 0.0f;
+    prev_cmd_vx = 0.0f;
+    prev_cmd_vy = 0.0f;
+    prev_cmd_vz = 0.0f;
+    max_accel_x = 150.0f;
+    max_accel_y = 150.0f;
+    max_accel_z = 300.0f;
+    max_decel_x = 200.0f;
+    max_decel_y = 200.0f;
+    max_decel_z = 350.0f;
+    last_ramp_time = ros::Time::now();
     vx_tracking_loss_count = 0;
     vz_tracking_loss_count = 0;
 
@@ -133,19 +145,52 @@ void BaseDriver::read_param()
     memset(param,0, sizeof(Robot_parameter));
 
     frame->interact(ID_GET_ROBOT_PARAMTER);
-    param->wheel_diameter = 97;
-    param->wheel_track = 225;
-    param->encoder_resolution = 3960;
-    param->imu_type = 69;
-    param->do_pid_interval = 10;
-    param->kp = 280;
-    param->ki = 2200;
-    param->kd = 5;
-    param->ko = 10;
-    param->cmd_last_time = 250;
-    param->max_v_liner_x = 250;
-    param->max_v_liner_y = 250;
-    param->max_v_angular_z = 600;
+    int wheel_diameter;
+    int wheel_track;
+    int encoder_resolution;
+    int imu_type;
+    int do_pid_interval;
+    int kp;
+    int ki;
+    int kd;
+    int ko;
+    int cmd_last_time;
+    int max_v_liner_x;
+    int max_v_liner_y;
+    int max_v_angular_z;
+    pn.param<int>("wheel_diameter", wheel_diameter, 97);
+    pn.param<int>("wheel_track", wheel_track, 225);
+    pn.param<int>("encoder_resolution", encoder_resolution, 3960);
+    pn.param<int>("imu_type", imu_type, 69);
+    pn.param<int>("do_pid_interval", do_pid_interval, 10);
+    pn.param<int>("kp", kp, 280);
+    pn.param<int>("ki", ki, 2200);
+    pn.param<int>("kd", kd, 5);
+    pn.param<int>("ko", ko, 10);
+    pn.param<int>("cmd_last_time", cmd_last_time, 250);
+    pn.param<int>("max_v_liner_x", max_v_liner_x, 250);
+    pn.param<int>("max_v_liner_y", max_v_liner_y, 250);
+    pn.param<int>("max_v_angular_z", max_v_angular_z, 600);
+    param->wheel_diameter = wheel_diameter;
+    param->wheel_track = wheel_track;
+    param->encoder_resolution = encoder_resolution;
+    param->imu_type = imu_type;
+    param->do_pid_interval = do_pid_interval;
+    param->kp = kp;
+    param->ki = ki;
+    param->kd = kd;
+    param->ko = ko;
+    param->cmd_last_time = cmd_last_time;
+    param->max_v_liner_x = max_v_liner_x;
+    param->max_v_liner_y = max_v_liner_y;
+    param->max_v_angular_z = max_v_angular_z;
+
+    pn.param<float>("max_accel_x", max_accel_x, 150.0f);
+    pn.param<float>("max_accel_y", max_accel_y, 150.0f);
+    pn.param<float>("max_accel_z", max_accel_z, 300.0f);
+    pn.param<float>("max_decel_x", max_decel_x, 200.0f);
+    pn.param<float>("max_decel_y", max_decel_y, 200.0f);
+    pn.param<float>("max_decel_z", max_decel_z, 350.0f);
   
     ROS_INFO("RobotParameters: %d %d %d %d %d %d %d %d %d %d %d %d %d", 
         param->wheel_diameter, param->wheel_track,  param->encoder_resolution, 
@@ -158,49 +203,47 @@ void BaseDriver::read_param()
 
 void BaseDriver::cmd_vel_callback(const geometry_msgs::Twist& vel_cmd)
 {
-    ROS_INFO_STREAM("cmd_vel:[" << vel_cmd.linear.x << " " << vel_cmd.linear.y << " " << vel_cmd.angular.z << "]");
+    ROS_DEBUG_STREAM("cmd_vel:[" << vel_cmd.linear.x << " " << vel_cmd.linear.y << " " << vel_cmd.angular.z << "]");
+    target_cmd_vx = vel_cmd.linear.x * 100.0f;
+    target_cmd_vy = vel_cmd.linear.y * 100.0f;
+    target_cmd_vz = vel_cmd.angular.z * 100.0f;
+    last_cmd_time = ros::Time::now();
+}
 
+void BaseDriver::step_velocity_ramp()
+{
     ros::Time now = ros::Time::now();
-    float dt = (now - last_cmd_time).toSec();
-    if (dt <= 0.0) dt = 0.001;
-    last_cmd_time = now;
+    float dt = (now - last_ramp_time).toSec();
+    if (dt < 0.02f)
+        return;
+    if (dt > 0.1f)
+        dt = 0.1f;
+    last_ramp_time = now;
 
-    float target_vx = vel_cmd.linear.x * 100;
-    float target_vy = vel_cmd.linear.y * 100;
-    float target_vz = vel_cmd.angular.z * 100;
+    float step_x = (std::fabs(target_cmd_vx) < std::fabs(prev_cmd_vx) || target_cmd_vx * prev_cmd_vx < 0.0f)
+        ? max_decel_x * dt : max_accel_x * dt;
+    float step_y = (std::fabs(target_cmd_vy) < std::fabs(prev_cmd_vy) || target_cmd_vy * prev_cmd_vy < 0.0f)
+        ? max_decel_y * dt : max_accel_y * dt;
+    float step_z = (std::fabs(target_cmd_vz) < std::fabs(prev_cmd_vz) || target_cmd_vz * prev_cmd_vz < 0.0f)
+        ? max_decel_z * dt : max_accel_z * dt;
 
-    // 加速度斜坡限幅，防止速度突变导致打滑或机械冲击
-    float max_accel_x = 150.0;   // cm/s² 线加速度上限
-    float max_accel_z = 300.0;   // 0.01rad/s² 角加速度上限
+    float diff_x = target_cmd_vx - prev_cmd_vx;
+    float diff_y = target_cmd_vy - prev_cmd_vy;
+    float diff_z = target_cmd_vz - prev_cmd_vz;
+    prev_cmd_vx = std::fabs(diff_x) <= step_x ? target_cmd_vx : prev_cmd_vx + (diff_x > 0.0f ? step_x : -step_x);
+    prev_cmd_vy = std::fabs(diff_y) <= step_y ? target_cmd_vy : prev_cmd_vy + (diff_y > 0.0f ? step_y : -step_y);
+    prev_cmd_vz = std::fabs(diff_z) <= step_z ? target_cmd_vz : prev_cmd_vz + (diff_z > 0.0f ? step_z : -step_z);
 
-    float step_x = target_vx - prev_cmd_vx;
-    float step_z = target_vz - prev_cmd_vz;
-
-    float limited_vx = prev_cmd_vx;
-    float limited_vz = prev_cmd_vz;
-
-    if (step_x > max_accel_x * dt)
-        limited_vx = prev_cmd_vx + max_accel_x * dt;
-    else if (step_x < -max_accel_x * dt)
-        limited_vx = prev_cmd_vx - max_accel_x * dt;
-    else
-        limited_vx = target_vx;
-
-    if (step_z > max_accel_z * dt)
-        limited_vz = prev_cmd_vz + max_accel_z * dt;
-    else if (step_z < -max_accel_z * dt)
-        limited_vz = prev_cmd_vz - max_accel_z * dt;
-    else
-        limited_vz = target_vz;
-
-    prev_cmd_vx = limited_vx;
-    prev_cmd_vz = limited_vz;
-
-    Data_holder::get()->velocity.v_liner_x = limited_vx;
-    Data_holder::get()->velocity.v_liner_y = target_vy;
-    Data_holder::get()->velocity.v_angular_z = limited_vz;
-
-    need_update_speed = true;
+    Robot_velocity& velocity = Data_holder::get()->velocity;
+    if (prev_cmd_vx != velocity.v_liner_x || prev_cmd_vy != velocity.v_liner_y ||
+        prev_cmd_vz != velocity.v_angular_z || prev_cmd_vx != 0.0f ||
+        prev_cmd_vy != 0.0f || prev_cmd_vz != 0.0f)
+    {
+        velocity.v_liner_x = prev_cmd_vx;
+        velocity.v_liner_y = prev_cmd_vy;
+        velocity.v_angular_z = prev_cmd_vz;
+        need_update_speed = true;
+    }
 }
 
 void BaseDriver::work_loop()
@@ -208,6 +251,7 @@ void BaseDriver::work_loop()
     ros::Rate loop(1000);
     while (ros::ok())
     {
+        step_velocity_ramp();
         update_param();
         update_odom();
         update_pid_debug();
@@ -281,7 +325,7 @@ void BaseDriver::update_speed()
 {
     if (need_update_speed)
     {
-        ROS_INFO_STREAM("update_speed");
+        ROS_DEBUG_STREAM("update_speed");
         need_update_speed = !(frame->interact(ID_SET_VELOCITY));
     }
 }
@@ -364,7 +408,11 @@ void BaseDriver::check_serial_health()
         Data_holder::get()->velocity.v_liner_x = 0;
         Data_holder::get()->velocity.v_liner_y = 0;
         Data_holder::get()->velocity.v_angular_z = 0;
+        target_cmd_vx = 0.0f;
+        target_cmd_vy = 0.0f;
+        target_cmd_vz = 0.0f;
         prev_cmd_vx = 0;
+        prev_cmd_vy = 0;
         prev_cmd_vz = 0;
         need_update_speed = true;
     }

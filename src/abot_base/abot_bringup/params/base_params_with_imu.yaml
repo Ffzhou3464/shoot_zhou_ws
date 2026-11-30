@@ -10,5 +10,32 @@ publish_tf: false
 # topic
 cmd_vel_topic: cmd_vel
 
-#pid debug
+# 底盘几何与编码器参数
+wheel_diameter: 97
+wheel_track: 225
+encoder_resolution: 3960
+imu_type: 69
+
+# 电机 PID 参数
+do_pid_interval: 10
+kp: 280
+ki: 2200
+kd: 5
+ko: 10
+
+# 指令超时与速度上限
+cmd_last_time: 250
+max_v_liner_x: 250
+max_v_liner_y: 250
+max_v_angular_z: 600
+
+# 三轴速度斜坡上限（线速度：cm/s²，角速度：0.01rad/s²）
+max_accel_x: 150.0
+max_accel_y: 150.0
+max_accel_z: 300.0
+max_decel_x: 200.0
+max_decel_y: 200.0
+max_decel_z: 350.0
+
+# PID 调试
 out_pid_debug_enable: true

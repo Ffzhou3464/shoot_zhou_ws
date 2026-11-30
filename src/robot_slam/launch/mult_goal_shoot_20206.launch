@@ -44,10 +44,13 @@
              moving_hard_timeout  超时回退旧窗口判定 s (0=不限, 一直等) -->
         <param name="moving_fire_lead"     value="0.35"/>
         <param name="moving_aim"           value="0.015"/>
-        <param name="moving_aim_tol"       value="0.015"/>
-        <param name="moving_stable_frames" value="3"/>
+        <param name="moving_aim_tol"       value="0.025"/>
+        <param name="moving_stable_frames" value="2"/>
+        <param name="moving_min_samples"   value="4"/>
         <param name="moving_hard_timeout"  value="0"/>
         <param name="direct_timeout"       value="0"/>
+        <param name="ar_min_z"             value="0.20"/>
+        <param name="ar_max_z"             value="3.50"/>
 
         <!-- ===== 旋转靶瞄准 =====
              靶面转到位才开火(旧逻辑进窗口第一帧就开火,X 偏差可达 25cm)
@@ -57,11 +60,11 @@
                       实测转正时 Y≈-0.256; 靶面朝上/朝下时 Y 会超出该范围
              rotating_stable_frames 连续满足帧数 -->
         <param name="rotating_x_aim"        value="0.0"/>
-        <param name="rotating_x_tol"        value="0.12"/>
+        <param name="rotating_x_tol"        value="0.04"/>
         <param name="rotating_use_y"        value="true"/>
         <param name="rotating_y_lo"         value="-0.26"/>
         <param name="rotating_y_hi"         value="-0.23"/>
-        <param name="rotating_stable_frames" value="1"/>
+        <param name="rotating_stable_frames" value="2"/>
 
         <!-- 播报：有录音就用录音（mplayer），没有录音的说明性语句用 TTS 补
              tts_fallback=false 则只放录音、不说话

@@ -93,6 +93,8 @@ class ShootingCompetitionClue:
         self.moving_min_samples = int(rospy.get_param('~moving_min_samples', 3))        # 估计速度所需最少帧数
         self.moving_est_frames = int(rospy.get_param('~moving_est_frames', 6))          # 参与速度估计的帧数
         self.moving_hard_timeout = float(rospy.get_param('~moving_hard_timeout', 0.0))  # 超时 s, 0=不限
+        self.ar_min_z = float(rospy.get_param('~ar_min_z', 0.20))
+        self.ar_max_z = float(rospy.get_param('~ar_max_z', 3.50))
         self.moving_hist = []
         self.moving_stable = 0
         self.moving_start = None
@@ -453,7 +455,7 @@ class ShootingCompetitionClue:
         if self.current_stage == "ROTATING_STAGE":
             self._process_rotating_target(data.markers)
         elif self.current_stage == "MOVING_STAGE":
-            self._process_moving_target(data.markers)
+            self._process_moving_target(data.markers, data.header.stamp)
 
     def lookup_robot_pose(self):
         try:
@@ -533,6 +535,9 @@ class ShootingCompetitionClue:
                 continue
             x_pos = marker.pose.pose.position.x
             y_pos = marker.pose.pose.position.y
+            z_pos = marker.pose.pose.position.z
+            if not self.ar_min_z <= z_pos <= self.ar_max_z:
+                continue
             dx = x_pos - self.rotating_x_aim
             ok = abs(dx) <= self.rotating_x_tol
             y_ok = True
@@ -561,7 +566,7 @@ class ShootingCompetitionClue:
         # 这一帧没看到目标
         self.rotating_stable = 0
 
-    def _process_moving_target(self, markers):
+    def _process_moving_target(self, markers, data_stamp=None):
         """移动靶射击: 靶子左右移动, 用最近几帧 AR 位姿估计横向速度,
         预判"停稳+装填+击发"延迟后的落点, 预判落点落在瞄准窗内并连续多帧
         成立才开火。车停在射击位不动、不跟随; 速度估计不足时不开火;
@@ -580,7 +585,9 @@ class ShootingCompetitionClue:
         if self.moving_hard_timeout > 0 and (now - self.moving_start).to_sec() > self.moving_hard_timeout:
             x_seen = None
             for m in markers:
-                if m.id == target_id:
+                z_pos = m.pose.pose.position.z
+                if (m.id == target_id and
+                        self.ar_min_z <= z_pos <= self.ar_max_z):
                     x_seen = m.pose.pose.position.x
                     break
             if x_seen is not None and -0.03 < x_seen < 0.06:
@@ -598,7 +605,23 @@ class ShootingCompetitionClue:
             if marker.id != target_id:
                 continue
             x_pos = marker.pose.pose.position.x
-            self.moving_hist.append((now.to_sec(), x_pos))
+            z_pos = marker.pose.pose.position.z
+            if not self.ar_min_z <= z_pos <= self.ar_max_z:
+                continue
+
+            sample_time = marker.header.stamp.to_sec()
+            if sample_time == 0.0 and data_stamp is not None:
+                sample_time = data_stamp.to_sec()
+            if sample_time == 0.0:
+                sample_time = now.to_sec()
+
+            if self.moving_hist and sample_time <= self.moving_hist[-1][0]:
+                return
+            if self.moving_hist and abs(x_pos - self.moving_hist[-1][1]) > 0.25:
+                self.moving_hist = []
+                self.moving_stable = 0
+
+            self.moving_hist.append((sample_time, x_pos))
             if len(self.moving_hist) > self.moving_est_frames:
                 self.moving_hist.pop(0)
 

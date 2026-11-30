@@ -8,7 +8,7 @@ gnome-terminal --window -e 'bash -c "roscore; exec bash"' \
 --tab -e 'bash -c "sleep 5; source ~/shoot_zhou_ws/devel/setup.bash; rosrun TTS_audio TTS.py; exec bash"' \
 --tab -e 'bash -c "sleep 4; source ~/shoot_zhou_ws/devel/setup.bash; roslaunch robot_slam navigation_shoot.launch; exec bash"' \
 --tab -e 'bash -c "sleep 3; source ~/shoot_zhou_ws/devel/setup.bash; roslaunch track_tag usb_cam_with_calibration.launch; exec bash"' \
---tab -e 'bash -c "sleep 3; source ~/shoot_zhou_ws/devel/setup.bash; export LIBGL_ALWAYS_SOFTWARE=1; roslaunch track_tag ar_track_camera.launch; exec bash"' \
+--tab -e 'bash -c "sleep 3; source ~/shoot_zhou_ws/devel/setup.bash; roslaunch track_tag ar_track_camera.launch; exec bash"' \
 --tab -e 'bash -c "sleep 3; source ~/shoot_zhou_ws/devel/setup.bash; roslaunch robot_slam voice_start.launch voice_start:=$VOICE_START; exec bash"' \
 --tab -e 'bash -c "sleep 10; source ~/shoot_zhou_ws/devel/setup.bash; roslaunch robot_slam clue_shoot_2026.launch voice_start:=$VOICE_START; exec bash"' \
 --tab -e 'bash -c "sleep 3; source ~/shoot_zhou_ws/devel/setup.bash; roslaunch find_object_2d find_object_2d_shoot.launch; exec bash"' \

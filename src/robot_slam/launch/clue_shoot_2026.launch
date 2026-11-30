@@ -28,7 +28,8 @@
         <param name="use_ocr_text_llm" value="true" />
         <!-- OCR 纯文本使用火山方舟轻量文本接入点 -->
         <param name="text_model" value="ep-20261130121159-k4vcm" />
-        <param name="split_ratio" value="0.55" />
+        <param name="split_ratio" value="1.0" />
+        <param name="fruit_top_ratio" value="0.0" />
         <!-- 水果识别快关：true=模型只报名字(榴莲/杨桃/山竹)再由代码映射 6/7/8；
              false=老办法，模型直接给 6/7/8 -->
         <param name="fruit_by_name" value="true" />

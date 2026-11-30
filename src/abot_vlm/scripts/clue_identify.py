@@ -289,7 +289,7 @@ def _fruit_onnx_session(model_path):
 
 
 def _recognize_local_fruit(img):
-    """识别图像下半区中的三种目标水果，未命中时返回 None。"""
+    """识别图像中的三种目标水果，未命中时返回 None。"""
     if not _to_bool(rospy.get_param("~use_local_fruit", True)):
         return None
     model_path = rospy.get_param("~fruit_model_path", "")
@@ -300,7 +300,8 @@ def _recognize_local_fruit(img):
     try:
         session = _fruit_onnx_session(model_path)
         h, w = img.shape[:2]
-        crop = img[int(h * 0.45):, :]
+        fruit_top_ratio = float(rospy.get_param("~fruit_top_ratio", 0.0))
+        crop = img if fruit_top_ratio <= 0.0 else img[int(h * fruit_top_ratio):, :]
         if crop.size == 0:
             return None
         rgb = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)
@@ -362,36 +363,70 @@ def _text_model_answer(text):
     return None
 
 
+def _rapid_ocr_engine():
+    """按需创建并复用关闭方向分类器的 RapidOCR 实例。"""
+    from rapidocr_onnxruntime import RapidOCR
+    with OCR_ENGINE_LOCK:
+        if OCR_ENGINE[0] is None:
+            OCR_ENGINE[0] = RapidOCR(use_cls=False)
+        return OCR_ENGINE[0]
+
+
 def _recognize_ocr_text(img):
-    """裁剪题面上半区，RapidOCR 结果仅以文本发给文本模型。"""
+    """识别题面文本，结果仅以纯文本发给文本模型。"""
     if not _to_bool(rospy.get_param("~use_ocr_text_llm", True)):
         return None
     try:
-        from rapidocr_onnxruntime import RapidOCR
+        engine = _rapid_ocr_engine()
     except ImportError as e:
         rospy.logwarn_throttle(30.0, "题面 OCR 缺少 rapidocr_onnxruntime: %s", e)
         return None
     try:
-        with OCR_ENGINE_LOCK:
-            if OCR_ENGINE[0] is None:
-                OCR_ENGINE[0] = RapidOCR()
-            engine = OCR_ENGINE[0]
         h = img.shape[0]
-        split_ratio = float(rospy.get_param("~split_ratio", 0.55))
-        crop = img[:int(h * split_ratio), :]
+        split_ratio = float(rospy.get_param("~split_ratio", 1.0))
+        crop = img if split_ratio >= 1.0 else img[:int(h * split_ratio), :]
         if crop.size == 0:
             return None
-        results, _elapsed = engine(crop)
+        ocr_start = time.perf_counter()
+        results, _elapsed = engine(crop, use_cls=False)
+        ocr_elapsed = time.perf_counter() - ocr_start
         text = "".join(str(item[1]) for item in (results or []) if len(item) > 1)
         text = " ".join(text.split())
+        rospy.loginfo("OCR 题面(%.2fs): %s", ocr_elapsed, text[:160] or "（无文字）")
         if len(text) < 4:
             rospy.loginfo("OCR 题面字符不足 4 个，改用视觉模型补齐")
             return None
-        rospy.loginfo("OCR 题面: %s", text[:160])
         return _text_model_answer(text)
     except Exception as e:
         rospy.logwarn("OCR 题面识别失败，将使用视觉模型补齐: %s", str(e)[:200])
         return None
+
+
+def _warmup_models():
+    """节点启动时预加载并预跑本地模型，失败不阻止 ROS 节点启动。"""
+    zero_img = np.zeros((480, 640, 3), dtype=np.uint8)
+
+    if _to_bool(rospy.get_param("~use_local_fruit", True)):
+        model_path = rospy.get_param("~fruit_model_path", "")
+        try:
+            if not model_path:
+                raise ValueError("未配置 ~fruit_model_path")
+            session = _fruit_onnx_session(model_path)
+            zero_tensor = np.zeros((1, 3, 224, 224), dtype=np.float32)
+            start = time.perf_counter()
+            session.run(None, {"input": zero_tensor})
+            rospy.loginfo("水果 ONNX 预热完成(%.2fs)", time.perf_counter() - start)
+        except Exception as e:
+            rospy.logwarn("水果 ONNX 预热失败，节点继续启动: %s", str(e)[:200])
+
+    if _to_bool(rospy.get_param("~use_ocr_text_llm", True)):
+        try:
+            engine = _rapid_ocr_engine()
+            start = time.perf_counter()
+            engine(zero_img, use_cls=False)
+            rospy.loginfo("RapidOCR 预热完成(%.2fs)", time.perf_counter() - start)
+        except Exception as e:
+            rospy.logwarn("RapidOCR 预热失败，节点继续启动: %s", str(e)[:200])
 
 
 def recognize_hybrid(img):
@@ -504,6 +539,7 @@ def main():
     topic = rospy.get_param("~image_topic", "/usb_cam/image_raw")
     trig = rospy.get_param("~trigger_param", "/detect")
     model = rospy.get_param("~model", DEFAULT_MODEL)
+    _warmup_models()
 
     PUB_ROT[0] = rospy.Publisher("target_id_rotating", Int32, queue_size=5)
     PUB_MOV[0] = rospy.Publisher("target_id_moving", Int32, queue_size=5)

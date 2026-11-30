@@ -19,7 +19,7 @@
         <!-- 语音兜底：累计等多少秒还没听到“开始”就自动开始（改小=更早开跑） -->
         <param name="voice_start_timeout" value="5.0"/>
      <!-- 识别重试次数 -->
-        <param name="clue_settle" value="0.8"/>   <!-- 到线索点后停顿几秒再拍 -->
+        <param name="clue_settle" value="0.35"/>   <!-- 到线索点后停顿几秒再拍 -->
 
         <!-- ===== 起点->线索点 全向直驱调速（边走边转）=====
              clue_direct_v       平移速度 m/s

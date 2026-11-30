@@ -41,7 +41,9 @@ import json
 import os
 import re
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import cv2
 import numpy as np
@@ -64,6 +66,12 @@ except Exception:
 NEW_API = hasattr(openai, "OpenAI")                  # openai 1.x -> True, 0.x -> False
 ARK_BASE = "https://ark.cn-beijing.volces.com/api/v3"
 DEFAULT_MODEL = "ep-20260929235523-b5gmc"
+OPENAI_CLIENTS = {}
+OPENAI_CLIENTS_LOCK = threading.Lock()
+ONNX_SESSIONS = {}
+ONNX_SESSIONS_LOCK = threading.Lock()
+OCR_ENGINE = [None]
+OCR_ENGINE_LOCK = threading.Lock()
 
 MATH_RANGE = (1, 2, 3, 4, 5)                         # 旋转靶
 FRUIT_CODES = (6, 7, 8)   # 移动靶：榴莲/杨桃/山竹
@@ -156,18 +164,39 @@ def _api_key():
     return key.strip()
 
 
+def _openai_client(key, base):
+    """复用同一凭据与服务地址对应的 OpenAI 客户端。"""
+    cache_key = (key, base)
+    with OPENAI_CLIENTS_LOCK:
+        client = OPENAI_CLIENTS.get(cache_key)
+        if client is None:
+            client = openai.OpenAI(api_key=key, base_url=base)
+            OPENAI_CLIENTS[cache_key] = client
+        return client
+
+
+def _chat_completion(model, messages, timeout, key, base):
+    if NEW_API:
+        return _openai_client(key, base).chat.completions.create(
+            model=model, messages=messages, timeout=timeout)
+    openai.api_key = key
+    openai.api_base = base
+    return openai.ChatCompletion.create(
+        model=model, messages=messages, request_timeout=timeout)
+
+
 def vision_api(img):
     """调一次视觉大模型，返回 (math_ans, fruit_code)；失败返回 (0, 0)"""
     model = rospy.get_param("~model", DEFAULT_MODEL)
     base = rospy.get_param("~base_url", ARK_BASE)
-    timeout = float(rospy.get_param("~timeout", 30))
-    retry = int(rospy.get_param("~retry", 3))
+    timeout = float(rospy.get_param("~timeout", 10))
+    retry = max(1, int(rospy.get_param("~retry", 2)))
     key = _api_key()
     if not key:
         rospy.logerr("没有可用的 API Key（~api_key / ARK_API_KEY / API_KEY.py）")
         return 0, 0
 
-    ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 90])
+    ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 80])
     if not ok:
         rospy.logerr("图像 JPEG 编码失败")
         return 0, 0
@@ -190,15 +219,7 @@ def vision_api(img):
 
     for i in range(retry):
         try:
-            if NEW_API:
-                client = openai.OpenAI(api_key=key, base_url=base)
-                resp = client.chat.completions.create(
-                    model=model, messages=msg, timeout=timeout)
-            else:
-                openai.api_key = key
-                openai.api_base = base
-                resp = openai.ChatCompletion.create(
-                    model=model, messages=msg, request_timeout=timeout)
+            resp = _chat_completion(model, msg, timeout, key, base)
             txt = resp.choices[0].message.content
         except Exception as e:
             err = str(e)
@@ -206,18 +227,23 @@ def vision_api(img):
             if ("403" in err or "AccessDenied" in err or "401" in err or "Unauthorized" in err) and i == 0:
                 rospy.logerr("↑ 这是「接入点与 API Key 不匹配」：端点 %s 需要用同账号的 key。"
                              "请在 API_KEY.py 填 CLUE_KEY，或 rosparam set /clue_identify/api_key <key> 后重试。", model)
-            time.sleep(1.0)
+            if i + 1 < retry:
+                time.sleep(0.2)
             continue
 
         rospy.loginfo("模型回话: %s", (txt or "").strip()[:200])
         d = parse_json(txt)
         if d is None:
             rospy.logwarn("回话无合法 JSON，重试 %d/%d", i + 1, retry)
+            if i + 1 < retry:
+                time.sleep(0.2)
             continue
         try:
             am = int(d.get("math_ans", 0))
         except Exception:
             rospy.logwarn("数学答案解析失败: %s", d)
+            if i + 1 < retry:
+                time.sleep(0.2)
             continue
 
         # 水果：模型报名字 -> 本地映射编号；老格式 fruit_code 也兼容
@@ -238,11 +264,144 @@ def vision_api(img):
             rospy.loginfo("水果识别(旧格式 fruit_code): %d", fc)
         if am not in (0,) + MATH_RANGE or fc not in (0,) + FRUIT_CODES:
             rospy.logwarn("超范围 math=%s fruit=%s，重试 %d/%d", am, fc, i + 1, retry)
+            if i + 1 < retry:
+                time.sleep(0.2)
             continue
         return am, fc
 
     rospy.logerr("重试 %d 次仍失败，返回 0,0", retry)
     return 0, 0
+
+
+def _fruit_onnx_session(model_path):
+    """按模型路径缓存 ONNX Runtime 会话。"""
+    with ONNX_SESSIONS_LOCK:
+        session = ONNX_SESSIONS.get(model_path)
+        if session is None:
+            import onnxruntime as ort
+            session = ort.InferenceSession(
+                model_path, providers=["CPUExecutionProvider"])
+            ONNX_SESSIONS[model_path] = session
+        return session
+
+
+def _recognize_local_fruit(img):
+    """识别图像下半区中的三种目标水果，未命中时返回 None。"""
+    if not _to_bool(rospy.get_param("~use_local_fruit", True)):
+        return None
+    model_path = rospy.get_param("~fruit_model_path", "")
+    if not model_path or not os.path.isfile(model_path):
+        rospy.logwarn_throttle(30.0, "本地水果模型不可用: %s", model_path or "未配置")
+        return None
+
+    try:
+        session = _fruit_onnx_session(model_path)
+        h, w = img.shape[:2]
+        crop = img[int(h * 0.45):, :]
+        if crop.size == 0:
+            return None
+        rgb = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)
+        rgb = cv2.resize(rgb, (224, 224), interpolation=cv2.INTER_LINEAR)
+        tensor = rgb.astype(np.float32) / 255.0
+        tensor = (tensor - np.asarray([0.485, 0.456, 0.406], dtype=np.float32))
+        tensor = tensor / np.asarray([0.229, 0.224, 0.225], dtype=np.float32)
+        tensor = np.transpose(tensor, (2, 0, 1))[np.newaxis, ...]
+        logits = session.run(None, {"input": tensor})[0][0]
+        shifted = logits - np.max(logits)
+        probs = np.exp(shifted) / np.sum(np.exp(shifted))
+        class_id = int(np.argmax(probs))
+        confidence = float(probs[class_id])
+        threshold = float(rospy.get_param("~fruit_conf_thresh", 0.70))
+        if class_id not in (0, 1, 2) or confidence < threshold:
+            rospy.loginfo("本地水果未命中: class=%d confidence=%.3f", class_id, confidence)
+            return None
+        code = (6, 7, 8)[class_id]
+        rospy.loginfo("本地水果识别: class=%d confidence=%.3f 编码=%d",
+                      class_id, confidence, code)
+        return code
+    except ImportError as e:
+        rospy.logwarn_throttle(30.0, "本地水果识别缺少 onnxruntime: %s", e)
+    except Exception as e:
+        rospy.logwarn("本地水果识别失败，将使用视觉模型补齐: %s", str(e)[:200])
+    return None
+
+
+def _text_model_answer(text):
+    """只把 OCR 题面文本发送给轻量文本模型，成功返回 1~5，否则 None。"""
+    key = _api_key()
+    if not key:
+        rospy.logwarn_throttle(30.0, "文本题面识别缺少 API Key")
+        return None
+    model = rospy.get_param("~text_model", "") or rospy.get_param("~model", DEFAULT_MODEL)
+    base = rospy.get_param("~base_url", ARK_BASE)
+    timeout = float(rospy.get_param("~timeout", 10))
+    retry = max(1, int(rospy.get_param("~retry", 2)))
+    messages = [{"role": "user", "content": (
+        "计算下面小学数学应用题，只输出 JSON：{\"math_ans\": 数字}。"
+        "答案必须是 1 到 5 的整数；无法确定时输出 {\"math_ans\": 0}。\n题目：" + text)}]
+    for i in range(retry):
+        try:
+            resp = _chat_completion(model, messages, timeout, key, base)
+            txt = resp.choices[0].message.content
+            parsed = parse_json(txt)
+            answer = int(parsed.get("math_ans", 0)) if parsed is not None else 0
+            if answer in MATH_RANGE:
+                rospy.loginfo("OCR 纯文本识别答案=%d", answer)
+                return answer
+            rospy.logwarn("文本模型未返回有效答案: %s", (txt or "")[:160])
+        except Exception as e:
+            rospy.logwarn("文本模型第 %d/%d 次失败: %s", i + 1, retry, str(e)[:200])
+        if i + 1 < retry:
+            time.sleep(0.2)
+    return None
+
+
+def _recognize_ocr_text(img):
+    """裁剪题面上半区，RapidOCR 结果仅以文本发给文本模型。"""
+    if not _to_bool(rospy.get_param("~use_ocr_text_llm", True)):
+        return None
+    try:
+        from rapidocr_onnxruntime import RapidOCR
+    except ImportError as e:
+        rospy.logwarn_throttle(30.0, "题面 OCR 缺少 rapidocr_onnxruntime: %s", e)
+        return None
+    try:
+        with OCR_ENGINE_LOCK:
+            if OCR_ENGINE[0] is None:
+                OCR_ENGINE[0] = RapidOCR()
+            engine = OCR_ENGINE[0]
+        h = img.shape[0]
+        split_ratio = float(rospy.get_param("~split_ratio", 0.55))
+        crop = img[:int(h * split_ratio), :]
+        if crop.size == 0:
+            return None
+        results, _elapsed = engine(crop)
+        text = "".join(str(item[1]) for item in (results or []) if len(item) > 1)
+        text = " ".join(text.split())
+        if len(text) < 4:
+            rospy.loginfo("OCR 题面字符不足 4 个，改用视觉模型补齐")
+            return None
+        rospy.loginfo("OCR 题面: %s", text[:160])
+        return _text_model_answer(text)
+    except Exception as e:
+        rospy.logwarn("OCR 题面识别失败，将使用视觉模型补齐: %s", str(e)[:200])
+        return None
+
+
+def recognize_hybrid(img):
+    """并行执行本地水果和 OCR 文本分支，只将缺失字段交给视觉模型补齐。"""
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fruit_future = pool.submit(_recognize_local_fruit, img)
+        math_future = pool.submit(_recognize_ocr_text, img)
+        fruit = fruit_future.result()
+        math = math_future.result()
+    if fruit is None or math is None:
+        visual_math, visual_fruit = vision_api(img)
+        if math is None:
+            math = visual_math if visual_math in MATH_RANGE else 0
+        if fruit is None:
+            fruit = visual_fruit if visual_fruit in FRUIT_CODES else 0
+    return math or 0, fruit or 0
 
 
 # --------------------------------------------------------------------------- #
@@ -263,7 +422,7 @@ def recognize_once(wait_frame=3.0):
         return None
 
     t0 = time.time()
-    am, fc = vision_api(IMG[0])
+    am, fc = recognize_hybrid(IMG[0])
     rospy.loginfo("识别完成(%.2fs): 数学答案=%d 水果编码=%d", time.time() - t0, am, fc)
 
     if am in MATH_RANGE and fc in FRUIT_CODES:
@@ -299,11 +458,10 @@ def handle_check(req):
         return TriggerResponse(success=False, message="没有 API Key")
     try:
         if NEW_API:
-            client = openai.OpenAI(api_key=key, base_url=base)
-            resp = client.chat.completions.create(
-                model=model,
-                messages=[{"role": "user", "content": "回复两个字：正常"}],
-                timeout=20)
+            resp = _chat_completion(
+                model,
+                [{"role": "user", "content": "回复两个字：正常"}],
+                20, key, base)
         else:
             openai.api_key = key
             openai.api_base = base

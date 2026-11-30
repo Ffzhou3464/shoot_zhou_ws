@@ -19,9 +19,16 @@
         <!-- key 留空则用 API_KEY.py 里的 CLUE_KEY -->
         <param name="api_key"     value="" />
         <param name="image_topic" value="/usb_cam/image_raw" />
-        <param name="retry"       value="3" />
-        <param name="timeout"     value="30" />
+        <param name="retry"       value="2" />
+        <param name="timeout"     value="10" />
         <param name="save_debug"  value="false" />
+        <param name="use_local_fruit" value="true" />
+        <param name="fruit_model_path" value="$(find abot_vlm)/models/fruit_cls.onnx" />
+        <param name="fruit_conf_thresh" value="0.70" />
+        <param name="use_ocr_text_llm" value="true" />
+        <!-- 留空时使用视觉接入点处理 OCR 纯文本；建好轻量文本接入点后填入 ep-... -->
+        <param name="text_model" value="" />
+        <param name="split_ratio" value="0.55" />
         <!-- 水果识别快关：true=模型只报名字(榴莲/杨桃/山竹)再由代码映射 6/7/8；
              false=老办法，模型直接给 6/7/8 -->
         <param name="fruit_by_name" value="true" />

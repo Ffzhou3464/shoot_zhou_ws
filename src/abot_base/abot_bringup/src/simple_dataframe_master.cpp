@@ -1,6 +1,7 @@
 #include "simple_dataframe_master.h"
 #include "data_holder.h"
 #include <stdio.h>
+#include <unistd.h>
 
 #include "transport.h"
 
@@ -188,6 +189,8 @@ bool Simple_dataframe::recv_proc(){
             std::cout << "timeout:" << std::endl;
             return false;
         }
+
+        usleep(100);
     }
 
     if (!data_parse())

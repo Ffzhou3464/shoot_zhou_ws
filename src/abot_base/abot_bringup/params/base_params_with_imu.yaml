@@ -38,4 +38,4 @@ max_decel_y: 200.0
 max_decel_z: 350.0
 
 # PID 调试
-out_pid_debug_enable: true
+out_pid_debug_enable: false  # 仅在使用 PID.sh / rqt_plot 调 PID 波形时临时设为 true

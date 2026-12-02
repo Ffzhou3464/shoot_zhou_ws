@@ -65,7 +65,7 @@ class ShootControlNode(Node):
         self.declare_parameter("navigation_timeout_sec", 180.0)
         self.declare_parameter("vision_alignment", True)
         self.declare_parameter("vision_timeout_sec", 20.0)
-        self.declare_parameter("vision_lateral_tolerance", 0.015)
+        self.declare_parameter("vision_lateral_tolerance", 0.020)
         self.declare_parameter("pose_trim_timeout_sec", 12.0)
         self.declare_parameter("projectile_speed", 15.0)
         self.declare_parameter("camera_to_muzzle_offset", 0.21)

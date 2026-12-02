@@ -297,7 +297,7 @@ class ShootControlNode(Node):
                     # accumulate and the chassis coasts past its task-center limit.
                     command = Twist()
                     stable_frames += 1
-                    if stable_frames >= 3:
+                    if stable_frames >= 2:
                         self._publish_stop()
                         if not self._settle_robot("ring vision alignment"):
                             return False

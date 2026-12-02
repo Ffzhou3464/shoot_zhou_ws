@@ -41,7 +41,7 @@ END_APPROACH_GOAL = (1.50, 1.50, -90.0)
 CORRIDOR_Y = 1.50
 BASE_LINK_OFFSET_X = 0.04
 ROTATING_X_AIM = 0.0
-ROTATING_X_TOLERANCE = 0.03
+ROTATING_X_TOLERANCE = 0.04
 ROTATING_X_CONFIRM_TOLERANCE = 0.04
 # In the calibrated 640x480 Gazebo camera, tag 1 reaches the upper firing
 # crossing at y≈-0.415 m while its lead-predicted x passes through the muzzle axis.

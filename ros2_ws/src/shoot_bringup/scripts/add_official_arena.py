@@ -80,11 +80,8 @@ def append_field(world):
                           "model://shoot_clue_board/materials/textures/task_{}.png".format(index))
     for index, x in enumerate((-0.60, 0.55), 1):
         add_box_model(world, "task_partition_{}".format(index), x, 0.50, 0.15, 0.045, 1.20, 0.30, "0.19 0.20 0.22 1")
-    for offset in range(7):
-        add_box_model(world, "no_entry_stripe_{}".format(offset), 1.40, 0.40 + offset * 0.10, 0.013, 0.52, 0.045, 0.006,
-                      "0.85 0.14 0.12 1", collision=False)
-    add_floor_texture(world, "no_entry_label", 1.40, 1.18, 0.42, 0.30,
-                      "model://shoot_clue_board/materials/textures/no_entry.png")
+    add_box_model(world, "no_entry_line", 0.0, -0.10, 0.013, 3.56, 0.04, 0.004,
+                  "0.85 0.14 0.12 1", collision=False)
     for model_name, pose in (
         ("shoot_ring_target", "-1.10 -1.40 0.26 0 0 -1.57079632679"),
         ("shoot_rotating_target", "0 -1.00 0 0 0 -1.57079632679"),

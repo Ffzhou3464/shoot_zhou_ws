@@ -33,7 +33,7 @@ def build_map():
         row_offset = row * WIDTH
         for column in range(WIDTH):
             x = ORIGIN_X + (column + 0.5) * RESOLUTION
-            if not (-1.78 <= x < 1.78 and -1.78 <= y < 1.78):
+            if not (-1.78 <= x < 1.78 and -1.78 <= y < 1.78) or y < -0.10:
                 pixels[row_offset + column] = 0
 
     for center_x in (-0.60, 0.55):

@@ -179,6 +179,8 @@ class ShootRequestLogger(Node):
         self.start_sim_ns = None
         self.collisions = 0
         self.collision_active = False
+        self.no_entry_violations = 0
+        self.no_entry_active = False
         self.min_clearance = math.inf
         self.target_state = None
         self.target_state_received_ns = None
@@ -210,8 +212,13 @@ class ShootRequestLogger(Node):
         now_ns = self.get_clock().now().nanoseconds
         if self.start_sim_ns is None:
             self.start_sim_ns = now_ns
+        footprint = projected_footprint(*self.truth_pose[:2], self.truth_pose[3])
+        no_entry_active = any(py < -0.10 for _px, py in footprint)
+        if no_entry_active and not self.no_entry_active:
+            self.no_entry_violations += 1
+        self.no_entry_active = no_entry_active
         if self.check_collisions:
-            clearance = arena_clearance(projected_footprint(*self.truth_pose[:2], self.truth_pose[3]))
+            clearance = arena_clearance(footprint)
             self.min_clearance = min(self.min_clearance, clearance)
             if clearance <= 0.0:
                 if not self.collision_active:
@@ -250,9 +257,10 @@ class ShootRequestLogger(Node):
         self.get_logger().info(
             "RESULT finish_zone body_inside={} center=({:.3f},{:.3f}) base_footprint=({:.3f},{:.3f}) yaw_deg={:.1f} "
             "bounds_x=({:.3f},{:.3f}) bounds_y=({:.3f},{:.3f}) center_error_cm={:.2f} zone=0.40x0.40 "
-            "collisions={} min_clearance_cm={:.2f} total_sim_sec={:.3f}".format(
+            "collisions={} no_entry_violations={} min_clearance_cm={:.2f} total_sim_sec={:.3f}".format(
                 inside, center_x, center_y, x, y, math.degrees(yaw), min(xs), max(xs),
-                min(ys), max(ys), distance * 100.0, self.collisions, min_clearance_cm, elapsed
+                min(ys), max(ys), distance * 100.0, self.collisions, self.no_entry_violations,
+                min_clearance_cm, elapsed
             )
         )
         self.finish_reported = True

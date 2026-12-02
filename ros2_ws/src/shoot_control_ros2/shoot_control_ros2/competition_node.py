@@ -69,7 +69,7 @@ class ShootControlNode(Node):
         self.declare_parameter("pose_trim_timeout_sec", 12.0)
         self.declare_parameter("projectile_speed", 15.0)
         self.declare_parameter("camera_to_muzzle_offset", 0.21)
-        self.declare_parameter("moving_fire_lead", 0.0)
+        self.declare_parameter("moving_fire_lead", 0.03)
         self.declare_parameter("rotating_use_y", True)
         self.declare_parameter("rotating_y_low", ROTATING_Y_LOW)
         self.declare_parameter("rotating_y_high", ROTATING_Y_HIGH)

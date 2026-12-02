@@ -1,11 +1,21 @@
 build/
 devel/
+install/
+log/
 logs/
 .catkin_workspace
 
 __pycache__/
 *.pyc
 *.pyo
+*.bag
+*.db3
+
+# ROS 2 Jazzy overlay
+ros2_ws/build/
+ros2_ws/install/
+ros2_ws/log/
+/log/
 
 src/abot_vlm/temp/
 src/abot_vlm/temp2/
@@ -19,3 +29,8 @@ src/abot_vlm/temp2/
 *副本*
 src/abot_vlm/scripts/API_KEY.py
 src/abot_vlm/scripts/API_KEY_DOUBAO.py
+
+# Local credentials
+API_KEY*.py
+.env
+.env.*

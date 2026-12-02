@@ -1,0 +1,2 @@
+<?xml version="1.0"?>
+<sdf version="1.9"><model name="shoot_clue_board"><static>true</static><link name="link"><visual name="visual"><geometry><box><size>0.01 0.01 0.01</size></box></geometry></visual></link></model></sdf>

@@ -1,0 +1,1083 @@
+#!/usr/bin/env python3
+"""ROS 2 competition flow for clue detection and placeholder shooting."""
+
+import math
+import shutil
+import subprocess
+import sys
+import time
+from collections import deque
+from pathlib import Path
+
+import cv2
+import rclpy
+from cv_bridge import CvBridge
+from action_msgs.msg import GoalStatus
+from geometry_msgs.msg import PoseStamped, Twist
+from lifecycle_msgs.srv import GetState
+from nav2_msgs.action import NavigateThroughPoses, NavigateToPose
+from nav_msgs.msg import Odometry
+from rclpy.action import ActionClient
+from rclpy.duration import Duration
+from rclpy.executors import SingleThreadedExecutor
+from rclpy.node import Node
+from rclpy.parameter import Parameter
+from rclpy.qos import qos_profile_sensor_data
+from rclpy.time import Time
+from sensor_msgs.msg import Image
+from std_msgs.msg import Bool, String, UInt8
+from std_srvs.srv import Trigger
+from tf2_ros import Buffer, TransformException, TransformListener
+from visualization_msgs.msg import MarkerArray
+
+
+GOALS = (
+    ("clue", -1.03, 1.15, 180.0),
+    ("ring", -1.10, 0.50, -90.0),
+    ("rotating", 0.0, 0.50, -90.0),
+    ("moving", 1.10, 0.50, -90.0),
+)
+END_APPROACH_GOAL = (1.50, 1.50, -90.0)
+CORRIDOR_Y = 1.50
+BASE_LINK_OFFSET_X = 0.04
+ROTATING_X_AIM = 0.0
+ROTATING_X_TOLERANCE = 0.03
+ROTATING_X_CONFIRM_TOLERANCE = 0.04
+# In the calibrated 640x480 Gazebo camera, tag 1 reaches the upper firing
+# crossing at y≈-0.415 m while its lead-predicted x passes through the muzzle axis.
+ROTATING_Y_LOW = -0.445
+ROTATING_Y_HIGH = -0.385
+MOVING_AIM = 0.0
+MOVING_AIM_TOLERANCE = 0.015
+MOVING_CONFIRM_TOLERANCE = 0.035
+
+
+class ShootControlNode(Node):
+    def __init__(self):
+        super().__init__(
+            "shoot_control_ros2",
+            parameter_overrides=[Parameter("use_sim_time", value=True)],
+        )
+        self.declare_parameter("auto_start", False)
+        self.declare_parameter("mock_clue", True)
+        self.declare_parameter("clue_settle", 0.35)
+        self.declare_parameter("mp3_dir", "")
+        self.declare_parameter("navigation_timeout_sec", 180.0)
+        self.declare_parameter("vision_alignment", True)
+        self.declare_parameter("vision_timeout_sec", 20.0)
+        self.declare_parameter("vision_lateral_tolerance", 0.015)
+        self.declare_parameter("pose_trim_timeout_sec", 12.0)
+        self.declare_parameter("projectile_speed", 15.0)
+        self.declare_parameter("camera_to_muzzle_offset", 0.21)
+        self.declare_parameter("moving_fire_lead", 0.0)
+        self.declare_parameter("rotating_use_y", True)
+        self.declare_parameter("rotating_y_low", ROTATING_Y_LOW)
+        self.declare_parameter("rotating_y_high", ROTATING_Y_HIGH)
+        self.declare_parameter("rotating_stable_frames", 2)
+        self.declare_parameter("moving_stable_frames", 2)
+        self.declare_parameter("moving_min_samples", 4)
+
+        self.auto_start = bool(self.get_parameter("auto_start").value)
+        self.mock_clue = bool(self.get_parameter("mock_clue").value)
+        self.clue_settle = float(self.get_parameter("clue_settle").value)
+        self.navigation_timeout_sec = float(
+            self.get_parameter("navigation_timeout_sec").value
+        )
+        self.vision_alignment = bool(self.get_parameter("vision_alignment").value)
+        self.vision_timeout_sec = float(self.get_parameter("vision_timeout_sec").value)
+        self.vision_lateral_tolerance = float(self.get_parameter("vision_lateral_tolerance").value)
+        self.pose_trim_timeout_sec = float(self.get_parameter("pose_trim_timeout_sec").value)
+        self.projectile_speed = float(self.get_parameter("projectile_speed").value)
+        self.camera_to_muzzle_offset = float(self.get_parameter("camera_to_muzzle_offset").value)
+        self.moving_fire_lead = float(self.get_parameter("moving_fire_lead").value)
+        self.rotating_use_y = bool(self.get_parameter("rotating_use_y").value)
+        self.rotating_y_low = float(self.get_parameter("rotating_y_low").value)
+        self.rotating_y_high = float(self.get_parameter("rotating_y_high").value)
+        self.rotating_stable_frames = int(self.get_parameter("rotating_stable_frames").value)
+        self.moving_stable_frames = int(self.get_parameter("moving_stable_frames").value)
+        self.moving_min_samples = int(self.get_parameter("moving_min_samples").value)
+        if self.projectile_speed <= 0.0 or self.pose_trim_timeout_sec <= 0.0 or self.moving_fire_lead < 0.0:
+            raise ValueError("projectile_speed and pose_trim_timeout_sec must be positive; moving_fire_lead cannot be negative")
+        self.mp3_dir = Path(str(self.get_parameter("mp3_dir").value))
+
+        self.executor = None
+        self.current_goal_handle = None
+        # Feed direct alignment commands through Nav2's smoother and collision monitor.
+        self.cmd_vel_pub = self.create_publisher(Twist, "/cmd_vel_nav", 10)
+        self.shoot_pub = self.create_publisher(String, "/shoot", 10)
+        # Simulation-only shot metadata; the real /shoot interface stays "fire".
+        self.sim_target_pub = self.create_publisher(UInt8, "/shoot_sim/target_id", 10)
+        self.sim_complete_pub = self.create_publisher(Bool, "/shoot_sim/mission_complete", 10)
+        self.latest_detections = {}
+        self.create_subscription(MarkerArray, "/target/detections", self._target_callback, 10)
+        self.target_history = {target_id: deque(maxlen=4) for target_id in range(1, 9)}
+        self.moving_center_history = deque(maxlen=4)
+        self.latest_moving_center = None
+        self.latest_odom = None
+        self.create_subscription(Odometry, "/odom", self._odom_callback, 10)
+        self.bridge = CvBridge()
+        self.latest_camera = None
+        self.create_subscription(Image, "/camera/image_raw", self._camera_callback, qos_profile_sensor_data)
+        self.nav_client = ActionClient(self, NavigateToPose, "/navigate_to_pose")
+        self.nav_through_client = ActionClient(
+            self, NavigateThroughPoses, "/navigate_through_poses"
+        )
+        self.nav_state_client = self.create_client(GetState, "/bt_navigator/get_state")
+        self.tf_buffer = Buffer(node=self)
+        self.tf_listener = TransformListener(self.tf_buffer, self, spin_thread=False)
+        self.clue_client = self.create_client(Trigger, "/clue_detection")
+        self.clue_service = None
+        if self.mock_clue:
+            self.clue_service = self.create_service(
+                Trigger, "/clue_detection", self._mock_clue_callback
+            )
+
+        self.get_logger().info(
+            "Controller ready: use_sim_time=true, auto_start={}, mock_clue={}".format(
+                self.auto_start, self.mock_clue
+            )
+        )
+
+    def _mock_clue_callback(self, _request, response):
+        response.success = True
+        response.message = "3,7"
+        self.get_logger().info("Mock /clue_detection returned 3,7")
+        return response
+
+    def _target_callback(self, message):
+        self.latest_detections = {marker.id: marker for marker in message.markers}
+        for marker in message.markers:
+            if marker.id not in self.target_history:
+                continue
+            stamp = marker.header.stamp.sec + marker.header.stamp.nanosec / 1e9
+            sample = (stamp, marker.pose.position.x, marker.pose.position.y, marker.pose.position.z)
+            history = self.target_history[marker.id]
+            if not history or stamp > history[-1][0]:
+                history.append(sample)
+
+        moving_markers = [marker for marker in message.markers if marker.id in (6, 7, 8)]
+        if moving_markers:
+            # The model root yaw is -90 degrees, so tag 6 is at world x=-0.085
+            # and tag 8 at +0.085.  The camera optical x axis is opposite world
+            # x here, so convert each detected marker back to the cart center.
+            camera_offsets = {6: 0.085, 7: 0.0, 8: -0.085}
+            stamp = max(
+                marker.header.stamp.sec + marker.header.stamp.nanosec / 1e9
+                for marker in moving_markers
+            )
+            center_x = sum(
+                marker.pose.position.x - camera_offsets[marker.id]
+                for marker in moving_markers
+            ) / len(moving_markers)
+            center_y = sum(marker.pose.position.y for marker in moving_markers) / len(moving_markers)
+            center_z = sum(marker.pose.position.z for marker in moving_markers) / len(moving_markers)
+            sample = (stamp, center_x, center_y, center_z)
+            if not self.moving_center_history or stamp > self.moving_center_history[-1][0]:
+                self.moving_center_history.append(sample)
+                self.latest_moving_center = sample
+
+    def _odom_callback(self, message):
+        self.latest_odom = message.twist.twist
+
+    def _camera_callback(self, message):
+        self.latest_camera = message
+
+    def _spin_once(self, timeout_sec=0.1):
+        self.executor.spin_once(timeout_sec=timeout_sec)
+
+    def _wait_for_sim_time(self, timeout_sec=30.0):
+        deadline = time.monotonic() + timeout_sec
+        while rclpy.ok() and time.monotonic() < deadline:
+            if self.get_clock().now().nanoseconds > 0:
+                return True
+            self._spin_once(0.1)
+        self.get_logger().error("No advancing /clock received; refusing wall-time run")
+        return False
+
+    def _wait_future(self, future, timeout_sec, label):
+        deadline = time.monotonic() + timeout_sec
+        while rclpy.ok() and not future.done():
+            if time.monotonic() >= deadline:
+                self.get_logger().error("Timed out waiting for {}".format(label))
+                return None
+            self._spin_once(0.1)
+        if not rclpy.ok():
+            return None
+        try:
+            return future.result()
+        except Exception as exc:
+            self.get_logger().error("{} failed: {}".format(label, exc))
+            return None
+
+    def _sleep_sim_time(self, seconds, label):
+        if seconds <= 0.0:
+            return True
+        start = self.get_clock().now()
+        target_ns = start.nanoseconds + int(seconds * 1_000_000_000)
+        wall_deadline = time.monotonic() + max(10.0, seconds * 10.0)
+        while rclpy.ok() and self.get_clock().now().nanoseconds < target_ns:
+            if time.monotonic() >= wall_deadline:
+                self.get_logger().error(
+                    "Simulation clock stopped during {}".format(label)
+                )
+                return False
+            self._spin_once(0.1)
+        return rclpy.ok()
+
+    def _elapsed_sim(self, start):
+        return max(0.0, (self.get_clock().now() - start).nanoseconds / 1e9)
+
+    def _publish_stop(self):
+        self.cmd_vel_pub.publish(Twist())
+
+    def _align_clue_board(self):
+        started = self.get_clock().now()
+        deadline = time.monotonic() + self.vision_timeout_sec
+        last_stamp = None
+        stable = 0
+        while rclpy.ok() and time.monotonic() < deadline:
+            msg = self.latest_camera
+            stamp = None if msg is None else (msg.header.stamp.sec, msg.header.stamp.nanosec)
+            if msg is not None and stamp != last_stamp:
+                last_stamp = stamp
+                frame = self.bridge.imgmsg_to_cv2(msg, desired_encoding="bgr8")
+                height, width = frame.shape[:2]
+                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                mask = cv2.morphologyEx(cv2.threshold(gray, 180, 255, cv2.THRESH_BINARY)[1],
+                                        cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (7, 7)))
+                contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                boxes = [cv2.boundingRect(c) for c in contours if cv2.contourArea(c) > 500]
+                boxes = [b for b in boxes if b[2] >= 25 and b[3] >= 40 and b[2] < width * .8
+                         and b[3] / b[2] > .4]
+                command = Twist()
+                if boxes:
+                    x, y, w, h = max(boxes, key=lambda b: b[2] * b[3])
+                    error = (x + w / 2) - width / 2
+                    complete = x > 5 and x + w < width - 5 and y > 5 and y + h < height - 5
+                    if complete and w >= 80 and h >= 100 and abs(error) < 35:
+                        stable += 1
+                        if stable >= 2:
+                            self._publish_stop()
+                            self.get_logger().info("RESULT stage=clue_alignment status=SUCCEEDED sim_sec={:.3f} box={}".format(self._elapsed_sim(started), (x, y, w, h)))
+                            return True
+                    else:
+                        stable = 0
+                        command.angular.z = max(-.25, min(.25, -error * .0015))
+                        if (y <= 5 or y + h >= height - 5) and abs(error) < width * .25:
+                            command.linear.x = -.05
+                else:
+                    stable = 0
+                self.cmd_vel_pub.publish(command)
+            self._spin_once(.05)
+        self._publish_stop()
+        self.get_logger().error("RESULT stage=clue_alignment status=TIMEOUT: complete clue board not visible")
+        return False
+
+    def _align_to_target(self, target_id, allow_motion=True):
+        started = self.get_clock().now()
+        fresh_after_ns = started.nanoseconds
+        deadline = time.monotonic() + self.vision_timeout_sec
+        stable_frames = 0
+        last_stamp_ns = None
+        while rclpy.ok() and time.monotonic() < deadline:
+            marker = self.latest_detections.get(target_id)
+            command = None
+            stamp_ns = None if marker is None else (marker.header.stamp.sec * 1_000_000_000 + marker.header.stamp.nanosec)
+            lateral = None if marker is None else marker.pose.position.x
+            if (
+                stamp_ns is not None
+                and stamp_ns > fresh_after_ns
+                and 0 <= self.get_clock().now().nanoseconds - stamp_ns <= 500_000_000
+                and stamp_ns != last_stamp_ns
+            ):
+                last_stamp_ns = stamp_ns
+                if abs(lateral) <= self.vision_lateral_tolerance:
+                    # Stop as soon as this frame enters the window.  Otherwise the
+                    # previous lateral command remains active while stable frames
+                    # accumulate and the chassis coasts past its task-center limit.
+                    command = Twist()
+                    stable_frames += 1
+                    if stable_frames >= 3:
+                        self._publish_stop()
+                        if not self._settle_robot("ring vision alignment"):
+                            return False
+                        pose = self._lookup_pose()
+                        if pose is None:
+                            return False
+                        center_error = math.hypot(
+                            -1.10 - pose[0], 0.50 + BASE_LINK_OFFSET_X - pose[1]
+                        )
+                        self.get_logger().info(
+                            "RESULT stage=target_alignment target_id={} status=SUCCEEDED "
+                            "lateral_m={:.3f} tolerance_m={:.3f} "
+                            "center_error_cm={:.2f} sim_sec={:.3f}".format(
+                                target_id, lateral, self.vision_lateral_tolerance,
+                                center_error * 100.0,
+                                self._elapsed_sim(started),
+                            )
+                        )
+                        return True
+                else:
+                    stable_frames = 0
+                    command = Twist()
+                    if allow_motion:
+                        command.linear.y = max(-0.03, min(0.03, -1.2 * lateral))
+            else:
+                if stamp_ns is None or self.get_clock().now().nanoseconds - stamp_ns > 500_000_000:
+                    stable_frames = 0
+                    command = Twist()
+            if command is not None:
+                self.cmd_vel_pub.publish(command)
+            self._spin_once(0.05)
+        self._publish_stop()
+        self.get_logger().error(
+            "RESULT stage=target_alignment target_id={} status=TIMEOUT sim_sec={:.3f}".format(
+                target_id, self._elapsed_sim(started)
+            )
+        )
+        return False
+
+    @staticmethod
+    def _wrap_angle(angle):
+        return math.atan2(math.sin(angle), math.cos(angle))
+
+    @staticmethod
+    def _clamp(value, low, high):
+        return max(low, min(high, value))
+
+    @staticmethod
+    def _regression_velocity(history):
+        if len(history) < 2:
+            return 0.0, 0.0
+        count = float(len(history))
+        mean_t = sum(item[0] for item in history) / count
+        mean_x = sum(item[1] for item in history) / count
+        mean_y = sum(item[2] for item in history) / count
+        denominator = sum((item[0] - mean_t) ** 2 for item in history)
+        if denominator <= 1e-8:
+            return 0.0, 0.0
+        velocity_x = sum((item[0] - mean_t) * (item[1] - mean_x) for item in history) / denominator
+        velocity_y = sum((item[0] - mean_t) * (item[2] - mean_y) for item in history) / denominator
+        return velocity_x, velocity_y
+
+    def _settle_robot(self, label, timeout_sec=2.0):
+        self._publish_stop()
+        deadline = time.monotonic() + timeout_sec
+        stable = 0
+        while rclpy.ok() and time.monotonic() < deadline:
+            velocity = self.latest_odom
+            if velocity is not None and (
+                math.hypot(velocity.linear.x, velocity.linear.y) < 0.02
+                and abs(velocity.angular.z) < 0.03
+            ):
+                stable += 1
+                if stable >= 3:
+                    return True
+            else:
+                stable = 0
+            self._spin_once(0.05)
+        self.get_logger().error("Robot did not settle before {}".format(label))
+        return False
+
+    def _robot_is_stopped(self):
+        velocity = self.latest_odom
+        return velocity is not None and (
+            math.hypot(velocity.linear.x, velocity.linear.y) < 0.02
+            and abs(velocity.angular.z) < 0.03
+        )
+
+    def _trim_pose(self, label, target_x, target_y, target_yaw_deg):
+        started = self.get_clock().now()
+        deadline = time.monotonic() + self.pose_trim_timeout_sec
+        target_yaw = math.radians(target_yaw_deg)
+        stable = 0
+        while rclpy.ok() and time.monotonic() < deadline:
+            pose = self._lookup_pose(timeout_sec=0.5)
+            if pose is None:
+                return False
+            x, y, yaw = pose
+            error_x = target_x - x
+            error_y = target_y - y
+            error_yaw = self._wrap_angle(target_yaw - yaw)
+            distance = math.hypot(error_x, error_y)
+            if distance <= 0.015 and abs(error_yaw) <= math.radians(1.0):
+                stable += 1
+                self._publish_stop()
+                if stable >= 3:
+                    if not self._settle_robot(label):
+                        return False
+                    final_pose = self._lookup_pose(timeout_sec=0.5)
+                    if final_pose is None:
+                        return False
+                    final_error = math.hypot(target_x - final_pose[0], target_y - final_pose[1])
+                    final_yaw_error = abs(self._wrap_angle(target_yaw - final_pose[2]))
+                    ok = final_error <= 0.03 and final_yaw_error <= math.radians(1.0)
+                    self.get_logger().info(
+                        "RESULT stage=pose_trim target={} status={} tf_center=({:.3f},{:.3f}) "
+                        "target=({:.3f},{:.3f}) center_error_cm={:.2f} yaw_error_deg={:.2f} sim_sec={:.3f}".format(
+                            label,
+                            "SUCCEEDED" if ok else "OUT_OF_TOLERANCE",
+                            final_pose[0], final_pose[1], target_x, target_y,
+                            final_error * 100.0, math.degrees(final_yaw_error),
+                            self._elapsed_sim(started),
+                        )
+                    )
+                    return ok
+            else:
+                stable = 0
+                cosine = math.cos(yaw)
+                sine = math.sin(yaw)
+                local_x = cosine * error_x + sine * error_y
+                local_y = -sine * error_x + cosine * error_y
+                command = Twist()
+                command.linear.x = self._clamp(1.6 * local_x, -0.12, 0.12)
+                command.linear.y = self._clamp(1.6 * local_y, -0.12, 0.12)
+                command.angular.z = self._clamp(2.0 * error_yaw, -0.35, 0.35)
+                self.cmd_vel_pub.publish(command)
+            self._spin_once(0.05)
+        self._publish_stop()
+        pose = self._lookup_pose(timeout_sec=0.5)
+        self.get_logger().error(
+            "RESULT stage=pose_trim target={} status=TIMEOUT tf_center={} target=({:.3f},{:.3f}) "
+            "center_error_cm={} yaw_error_deg={} sim_sec={:.3f}".format(
+                label,
+                None if pose is None else "({:.3f},{:.3f})".format(pose[0], pose[1]),
+                target_x,
+                target_y,
+                None if pose is None else "{:.2f}".format(
+                    math.hypot(target_x - pose[0], target_y - pose[1]) * 100.0
+                ),
+                None if pose is None else "{:.2f}".format(
+                    math.degrees(abs(self._wrap_angle(target_yaw - pose[2])))
+                ),
+                self._elapsed_sim(started),
+            )
+        )
+        return False
+
+    def _task_pose_trim(self, label, x, y):
+        # base_link is 4 cm ahead of base_footprint in the ROS 1 URDF.
+        target_y = y + BASE_LINK_OFFSET_X
+        pose = self._lookup_pose()
+        if pose is None:
+            return False
+        center_error = math.hypot(x - pose[0], target_y - pose[1])
+        yaw_error = abs(self._wrap_angle(math.radians(-90.0) - pose[2]))
+        if center_error > 0.035 or yaw_error > math.radians(1.5):
+            if not self._navigate(label + "_precision_approach", x, target_y, -90.0):
+                return False
+        return self._trim_pose(label, x, target_y, -90.0)
+
+    def _reset_aim_history(self, target_id=None):
+        if target_id is not None:
+            self.target_history[target_id].clear()
+        self.moving_center_history.clear()
+        self.latest_moving_center = None
+
+    def _flight_time(self, camera_range):
+        muzzle_range = max(0.0, camera_range + self.camera_to_muzzle_offset)
+        return muzzle_range / self.projectile_speed
+
+    def _wait_rotating_window(self, target_id):
+        started = self.get_clock().now()
+        deadline = time.monotonic() + self.vision_timeout_sec
+        stable = 0
+        last_stamp = None
+        last_logged_stamp = None
+        while rclpy.ok() and time.monotonic() < deadline:
+            marker = self.latest_detections.get(target_id)
+            command = Twist()
+            if marker is not None:
+                stamp_ns = marker.header.stamp.sec * 1_000_000_000 + marker.header.stamp.nanosec
+                age_ns = self.get_clock().now().nanoseconds - stamp_ns
+                history = self.target_history[target_id]
+                if 0 <= age_ns <= 500_000_000 and history and stamp_ns > 0:
+                    vx, vy = self._regression_velocity(history)
+                    flight_time = self._flight_time(marker.pose.position.z)
+                    lead = age_ns / 1e9 + flight_time
+                    predicted_x = marker.pose.position.x + vx * lead
+                    predicted_y = marker.pose.position.y + vy * lead
+                    x_confirm = (
+                        abs(predicted_x - ROTATING_X_AIM)
+                        <= ROTATING_X_CONFIRM_TOLERANCE
+                    )
+                    x_fire = abs(predicted_x - ROTATING_X_AIM) <= ROTATING_X_TOLERANCE
+                    y_ok = (
+                        not self.rotating_use_y
+                        or self.rotating_y_low < predicted_y < self.rotating_y_high
+                    )
+                    if x_confirm and y_ok:
+                        if stamp_ns != last_stamp:
+                            stable += 1
+                            last_stamp = stamp_ns
+                        if stable >= self.rotating_stable_frames and x_fire:
+                            if not self._robot_is_stopped():
+                                stable = 0
+                                last_stamp = stamp_ns
+                                self._publish_stop()
+                                self._spin_once(0.05)
+                                continue
+                            self.get_logger().info(
+                                "RESULT stage=target_aim target=rotating target_id={} status=SUCCEEDED "
+                                "predicted_x_m={:.4f} predicted_y_m={:.4f} lead_ms={:.1f} "
+                                "frames={} sim_sec={:.3f}".format(
+                                    target_id, predicted_x, predicted_y, lead * 1000.0,
+                                    stable, self._elapsed_sim(started),
+                                )
+                            )
+                            return True
+                    else:
+                        stable = 0
+                        last_stamp = stamp_ns
+                    if stamp_ns != last_logged_stamp:
+                        self.get_logger().info(
+                            "AIM rotating id={} x={:.4f} y={:.4f} vx={:.3f} vy={:.3f} "
+                            "pred_x={:.4f} pred_y={:.4f} lead_ms={:.1f} stable={}/{}".format(
+                                target_id, marker.pose.position.x, marker.pose.position.y,
+                                vx, vy, predicted_x, predicted_y, lead * 1000.0,
+                                stable, self.rotating_stable_frames,
+                            )
+                        )
+                        last_logged_stamp = stamp_ns
+                else:
+                    stable = 0
+                    last_stamp = None
+            else:
+                stable = 0
+                last_stamp = None
+            self.cmd_vel_pub.publish(command)
+            self._spin_once(0.05)
+        self._publish_stop()
+        self.get_logger().error(
+            "RESULT stage=target_aim target=rotating target_id={} status=TIMEOUT sim_sec={:.3f}".format(
+                target_id, self._elapsed_sim(started)
+            )
+        )
+        return False
+
+    def _wait_moving_window(self, target_id):
+        started = self.get_clock().now()
+        deadline = time.monotonic() + self.vision_timeout_sec
+        stable = 0
+        last_stamp = None
+        last_logged_stamp = None
+        while rclpy.ok() and time.monotonic() < deadline:
+            sample = self.latest_moving_center
+            command = Twist()
+            if sample is not None:
+                stamp, lateral, _vertical, distance = sample
+                stamp_ns = int(stamp * 1e9)
+                age_ns = self.get_clock().now().nanoseconds - stamp_ns
+                if 0 <= age_ns <= 500_000_000:
+                    history = self.moving_center_history
+                    if len(history) >= self.moving_min_samples:
+                        velocity_x, _velocity_y = self._regression_velocity(history)
+                        flight_time = self._flight_time(distance)
+                        lead = age_ns / 1e9 + flight_time + self.moving_fire_lead
+                        predicted = lateral + velocity_x * lead
+                        in_confirm_window = (
+                            abs(predicted - MOVING_AIM) <= MOVING_CONFIRM_TOLERANCE
+                        )
+                        in_fire_window = abs(predicted - MOVING_AIM) <= MOVING_AIM_TOLERANCE
+                        if in_confirm_window:
+                            if stamp_ns != last_stamp:
+                                stable += 1
+                                last_stamp = stamp_ns
+                            if stable >= self.moving_stable_frames and in_fire_window:
+                                if not self._robot_is_stopped():
+                                    stable = 0
+                                    last_stamp = stamp_ns
+                                    self._publish_stop()
+                                    self._spin_once(0.05)
+                                    continue
+                                self.get_logger().info(
+                                    "RESULT stage=target_aim target=moving target_id={} status=SUCCEEDED "
+                                    "predicted_center_x_m={:.4f} velocity_mps={:.3f} lead_ms={:.1f} "
+                                    "frames={} sim_sec={:.3f}".format(
+                                        target_id, predicted, velocity_x, lead * 1000.0,
+                                        stable, self._elapsed_sim(started),
+                                    )
+                                )
+                                return True
+                        else:
+                            stable = 0
+                            last_stamp = stamp_ns
+                        if stamp_ns != last_logged_stamp:
+                            self.get_logger().info(
+                                "AIM moving center_x={:.4f} vx={:.3f} predicted_x={:.4f} "
+                                "lead_ms={:.1f} stable={}/{}".format(
+                                    lateral, velocity_x, predicted, lead * 1000.0,
+                                    stable, self.moving_stable_frames,
+                                )
+                            )
+                            last_logged_stamp = stamp_ns
+                else:
+                    stable = 0
+                    last_stamp = None
+            else:
+                stable = 0
+                last_stamp = None
+            self.cmd_vel_pub.publish(command)
+            self._spin_once(0.05)
+        self._publish_stop()
+        self.get_logger().error(
+            "RESULT stage=target_aim target=moving target_id={} status=TIMEOUT sim_sec={:.3f}".format(
+                target_id, self._elapsed_sim(started)
+            )
+        )
+        return False
+
+    def _play_mp3(self, path):
+        path = Path(path)
+        if not path.is_file():
+            self.get_logger().warning("Audio file missing; continuing: {}".format(path))
+            return False
+
+        player = shutil.which("mplayer")
+        if player:
+            command = [player, "-nolirc", "-really-quiet", str(path)]
+        else:
+            player = shutil.which("ffplay")
+            if not player:
+                self.get_logger().warning(
+                    "Neither mplayer nor ffplay is installed; skipping {}".format(path.name)
+                )
+                return False
+            command = [
+                player,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-nodisp",
+                "-autoexit",
+                str(path),
+            ]
+
+        try:
+            result = subprocess.run(
+                command,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=8.0,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            self.get_logger().warning("Audio playback timed out; continuing: {}".format(path.name))
+            return False
+        except OSError as exc:
+            self.get_logger().warning("Audio playback unavailable; continuing: {}".format(exc))
+            return False
+
+        if result.returncode != 0:
+            detail = (result.stderr or "").strip().replace("\n", " ")[:200]
+            self.get_logger().warning(
+                "Audio playback failed for {} (rc={}): {}".format(
+                    path.name, result.returncode, detail or "no player details"
+                )
+            )
+            return False
+        return True
+
+    def _announce_target(self, kind, target_id):
+        self.get_logger().info("Target identified: {} {}".format(kind, target_id))
+        candidates = (
+            self.mp3_dir / ("spin" if kind == "rotating" else "move") / "{}.mp3".format(target_id),
+            self.mp3_dir / "ar{}.mp3".format(target_id),
+            self.mp3_dir / "{:02d}.mp3".format(target_id),
+        )
+        audio = next((candidate for candidate in candidates if candidate.is_file()), None)
+        if audio is None:
+            self.get_logger().warning("No target audio found for {}".format(target_id))
+            return
+        self._play_mp3(audio)
+
+    def _wait_for_nav_server(self, timeout_sec=120.0):
+        deadline = time.monotonic() + timeout_sec
+        while rclpy.ok() and time.monotonic() < deadline:
+            if (
+                self.nav_client.wait_for_server(timeout_sec=0.2)
+                and self.nav_through_client.wait_for_server(timeout_sec=0.2)
+                and self.nav_state_client.service_is_ready()
+            ):
+                future = self.nav_state_client.call_async(GetState.Request())
+                while rclpy.ok() and not future.done() and time.monotonic() < deadline:
+                    self._spin_once(0.1)
+                if future.done() and future.result() is not None and future.result().current_state.label == "active":
+                    return True
+            self._spin_once(1.0)
+        self.get_logger().error("Nav2 /navigate_to_pose action server is unavailable")
+        return False
+
+    @staticmethod
+    def _make_pose(x, y, yaw_deg, stamp):
+        pose = PoseStamped()
+        pose.header.frame_id = "map"
+        pose.header.stamp = stamp
+        pose.pose.position.x = float(x)
+        pose.pose.position.y = float(y)
+        half_yaw = math.radians(float(yaw_deg)) * 0.5
+        pose.pose.orientation.z = math.sin(half_yaw)
+        pose.pose.orientation.w = math.cos(half_yaw)
+        return pose
+
+    @staticmethod
+    def _make_goal(x, y, yaw_deg, stamp):
+        goal = NavigateToPose.Goal()
+        goal.pose = ShootControlNode._make_pose(x, y, yaw_deg, stamp)
+        return goal
+
+    def _navigate_through_poses(self, name, poses):
+        goal = NavigateThroughPoses.Goal()
+        stamp = self.get_clock().now().to_msg()
+        goal.poses = [
+            self._make_pose(x, y, yaw_deg, stamp)
+            for x, y, yaw_deg in poses
+        ]
+        started = self.get_clock().now()
+        self.get_logger().info(
+            "Navigate through stage={} poses={}".format(name, poses)
+        )
+
+        response = self._wait_future(
+            self.nav_through_client.send_goal_async(goal),
+            15.0,
+            "Nav2 through-poses acceptance ({})".format(name),
+        )
+        if response is None or not response.accepted:
+            self._publish_stop()
+            self.get_logger().error("Nav2 rejected through-poses stage {}".format(name))
+            return False
+
+        self.current_goal_handle = response
+        result = self._wait_future(
+            response.get_result_async(),
+            self.navigation_timeout_sec,
+            "Nav2 through-poses result ({})".format(name),
+        )
+        self.current_goal_handle = None
+        self._publish_stop()
+        if result is None:
+            cancel = response.cancel_goal_async()
+            self._wait_future(cancel, 5.0, "cancel Nav2 through-poses ({})".format(name))
+            return False
+
+        elapsed = self._elapsed_sim(started)
+        if result.status != GoalStatus.STATUS_SUCCEEDED:
+            self.get_logger().error(
+                "RESULT stage={} status={} sim_sec={:.3f}".format(
+                    name, result.status, elapsed
+                )
+            )
+            return False
+        self.get_logger().info(
+            "RESULT stage={} status=SUCCEEDED sim_sec={:.3f} poses={}".format(
+                name, elapsed, len(poses)
+            )
+        )
+        return True
+
+    def _navigate(self, name, x, y, yaw_deg):
+        self._publish_stop()
+        if not self._sleep_sim_time(0.2, "pre-navigation stop"):
+            return False
+        goal = self._make_goal(x, y, yaw_deg, self.get_clock().now().to_msg())
+        started = self.get_clock().now()
+        self.get_logger().info(
+            "Navigate stage={} goal=({:.3f}, {:.3f}, {:.1f}deg)".format(
+                name, x, y, yaw_deg
+            )
+        )
+
+        response = self._wait_future(
+            self.nav_client.send_goal_async(goal),
+            15.0,
+            "Nav2 goal acceptance ({})".format(name),
+        )
+        if response is None or not response.accepted:
+            self._publish_stop()
+            self.get_logger().error("Nav2 rejected stage {}".format(name))
+            return False
+
+        self.current_goal_handle = response
+        result = self._wait_future(
+            response.get_result_async(),
+            self.navigation_timeout_sec,
+            "Nav2 result ({})".format(name),
+        )
+        self.current_goal_handle = None
+        self._publish_stop()
+        if result is None:
+            cancel = response.cancel_goal_async()
+            self._wait_future(cancel, 5.0, "cancel Nav2 goal ({})".format(name))
+            return False
+
+        elapsed = self._elapsed_sim(started)
+        if result.status != GoalStatus.STATUS_SUCCEEDED:
+            self.get_logger().error(
+                "RESULT stage={} status={} sim_sec={:.3f}".format(
+                    name, result.status, elapsed
+                )
+            )
+            return False
+        self.get_logger().info(
+            "RESULT stage={} status=SUCCEEDED sim_sec={:.3f}".format(name, elapsed)
+        )
+        return True
+
+    def _call_clue_service(self):
+        deadline = time.monotonic() + 15.0
+        while rclpy.ok() and time.monotonic() < deadline:
+            if self.clue_client.wait_for_service(timeout_sec=0.2):
+                break
+            self._spin_once(0.05)
+        else:
+            self.get_logger().error("/clue_detection service is unavailable")
+            return None
+
+        started = self.get_clock().now()
+        response = self._wait_future(
+            self.clue_client.call_async(Trigger.Request()),
+            10.0,
+            "/clue_detection response",
+        )
+        if response is None or not response.success:
+            self.get_logger().error("/clue_detection returned failure")
+            return None
+
+        try:
+            rotating_text, moving_text = response.message.split(",")
+            rotating_id = int(rotating_text.strip())
+            moving_id = int(moving_text.strip())
+        except (ValueError, TypeError):
+            self.get_logger().error(
+                "Invalid clue response; expected rotating,moving IDs: {!r}".format(
+                    response.message
+                )
+            )
+            return None
+        if rotating_id not in range(1, 6) or moving_id not in range(6, 9):
+            self.get_logger().error("Clue IDs are outside the competition ranges")
+            return None
+        self.get_logger().info(
+            "RESULT stage=clue_detection status=SUCCEEDED sim_sec={:.3f} ids={},{}".format(
+                self._elapsed_sim(started), rotating_id, moving_id
+            )
+        )
+        return rotating_id, moving_id
+
+    def _lookup_pose(self, timeout_sec=2.0):
+        deadline = time.monotonic() + timeout_sec
+        while rclpy.ok() and time.monotonic() < deadline:
+            try:
+                transform = self.tf_buffer.lookup_transform(
+                    "map", "base_footprint", Time(), timeout=Duration(seconds=0.0)
+                )
+                t = transform.transform.translation
+                q = transform.transform.rotation
+                yaw = math.atan2(
+                    2.0 * (q.w * q.z + q.x * q.y),
+                    1.0 - 2.0 * (q.y * q.y + q.z * q.z),
+                )
+                return t.x, t.y, yaw
+            except TransformException:
+                self._spin_once(0.1)
+        self.get_logger().error("Could not get TF map -> base_footprint")
+        return None
+
+    def _wait_for_start(self):
+        if self.auto_start:
+            self.get_logger().info("auto_start=true; beginning competition")
+            return True
+        while rclpy.ok():
+            try:
+                line = input("输入 1 起跑（q 退出）：").strip().lower()
+            except EOFError:
+                self.get_logger().error("No terminal input available; set auto_start:=true")
+                return False
+            if line == "1":
+                return True
+            if line in ("q", "quit", "exit"):
+                return False
+            self.get_logger().warning("请输入 1 起跑或 q 退出")
+        return False
+
+    def run_competition(self):
+        if not self._wait_for_sim_time():
+            return False
+        if not self._wait_for_nav_server():
+            return False
+        if not self._wait_for_start():
+            self.get_logger().warning("Competition not started")
+            return False
+
+        total_started = self.get_clock().now()
+        self.get_logger().info("RESULT competition status=STARTED")
+        self._play_mp3(self.mp3_dir / "start.mp3")
+
+        if not self._navigate_through_poses(
+            "start_to_clue",
+            [(-1.25, 1.35, -90.0), GOALS[0][1:]],
+        ):
+            self.get_logger().error("Competition aborted before reaching the clue point")
+            return False
+        clue_pose = self._lookup_pose()
+        if clue_pose is None:
+            self.get_logger().error("Competition aborted: map -> base_footprint TF is unavailable")
+            return False
+        clue_error = math.hypot(GOALS[0][1] - clue_pose[0], GOALS[0][2] - clue_pose[1])
+        if clue_error > 0.15:
+            self.get_logger().error(
+                "Competition aborted: clue pose error {:.3f} m exceeds 0.15 m".format(clue_error)
+            )
+            return False
+        self.get_logger().info(
+            "RESULT stage=clue_tf_check status=SUCCEEDED final_error_m={:.3f}".format(
+                clue_error
+            )
+        )
+
+        if not self.mock_clue and not self._align_clue_board():
+            return False
+
+        self._publish_stop()
+        settle_started = self.get_clock().now()
+        if not self._sleep_sim_time(self.clue_settle, "clue_settle"):
+            return False
+        self.get_logger().info(
+            "RESULT stage=clue_settle status=SUCCEEDED sim_sec={:.3f}".format(
+                self._elapsed_sim(settle_started)
+            )
+        )
+
+        target_ids = self._call_clue_service()
+        if target_ids is None:
+            self._publish_stop()
+            return False
+        rotating_id, moving_id = target_ids
+        self._announce_target("rotating", rotating_id)
+        self._announce_target("moving", moving_id)
+
+        routes = (
+            ("ring", -1.10, 0.50, -90.0, 0, None),
+            ("rotating", 0.0, 0.50, -90.0, rotating_id, -1.10),
+            ("moving", 1.10, 0.50, -90.0, moving_id, 0.0),
+        )
+        for index, (name, x, y, yaw_deg, target_id, entry_x) in enumerate(routes):
+            target_meta = UInt8()
+            target_meta.data = int(target_id)
+            self.sim_target_pub.publish(target_meta)
+            if index == 0:
+                route_name = "clue_to_ring"
+                poses = [(-1.10, 1.35, -90.0), (x, y, yaw_deg)]
+            else:
+                route_name = "ring_to_rotating" if name == "rotating" else "rotating_to_moving"
+                if name == "rotating":
+                    poses = [
+                        (-0.90, CORRIDOR_Y, -90.0),
+                        (0.25, CORRIDOR_Y, -90.0),
+                        (x, y, yaw_deg),
+                    ]
+                else:
+                    poses = [
+                        (0.15, CORRIDOR_Y, -90.0),
+                        (0.90, CORRIDOR_Y, -90.0),
+                        (x, y, yaw_deg),
+                    ]
+            if not self._navigate_through_poses(route_name, poses):
+                self.get_logger().error("Competition aborted while navigating {}".format(name))
+                return False
+            if not self._task_pose_trim(name, x, y):
+                self.get_logger().error("Competition aborted while centering at {} station".format(name))
+                return False
+            if name == "ring":
+                if self.vision_alignment and not self._align_to_target(0, allow_motion=False):
+                    self.get_logger().error("Competition aborted before centering the ring target")
+                    return False
+                pose = self._lookup_pose()
+                if pose is None:
+                    return False
+                pose_error = math.hypot(x - pose[0], y + BASE_LINK_OFFSET_X - pose[1])
+                self.get_logger().info(
+                    "RESULT stage=ring_pose_check status={} tf=({:.3f},{:.3f}) center_error_cm={:.2f}".format(
+                        "SUCCEEDED" if pose_error <= 0.03 else "RETRIM",
+                        pose[0], pose[1], pose_error * 100.0,
+                    )
+                )
+                if pose_error > 0.03:
+                    if not self._task_pose_trim(name, x, y):
+                        return False
+                    if self.vision_alignment and not self._align_to_target(0, allow_motion=False):
+                        return False
+                    pose = self._lookup_pose()
+                    if pose is None or math.hypot(x - pose[0], y + BASE_LINK_OFFSET_X - pose[1]) > 0.03:
+                        self.get_logger().error("Ring shot position exceeded the 3 cm task-center tolerance after re-trim")
+                        return False
+            elif name == "rotating":
+                self._reset_aim_history(target_id)
+                if not self._wait_rotating_window(target_id):
+                    self.get_logger().error("Competition aborted before rotating target entered its lead window")
+                    return False
+            elif name == "moving":
+                self._reset_aim_history()
+                if not self._wait_moving_window(target_id):
+                    self.get_logger().error("Competition aborted before moving target entered its lead window")
+                    return False
+            message = String()
+            message.data = "fire"
+            self.shoot_pub.publish(message)
+            self.get_logger().info(
+                "SHOT stage={} payload=fire target_ids={},{}".format(
+                    name, rotating_id, moving_id
+                )
+            )
+
+        if not self._navigate("end_translation", *END_APPROACH_GOAL):
+            self.get_logger().error("Competition aborted at end translation")
+            self._publish_stop()
+            return False
+        if not self._trim_pose("finish", 1.60, 1.64, -90.0):
+            self.get_logger().error("Competition aborted: final vehicle projection is outside the finish tolerance")
+            self._publish_stop()
+            return False
+
+        self._play_mp3(self.mp3_dir / "end.mp3")
+        complete = Bool()
+        complete.data = True
+        self.sim_complete_pub.publish(complete)
+        self._spin_once(0.2)
+        self.get_logger().info(
+            "RESULT competition status=SUCCEEDED total_sim_sec={:.3f} shots_sent=3".format(
+                self._elapsed_sim(total_started)
+            )
+        )
+        return True
+
+
+def main(args=None):
+    rclpy.init(args=args)
+    node = ShootControlNode()
+    executor = SingleThreadedExecutor()
+    executor.add_node(node)
+    node.executor = executor
+    success = False
+    try:
+        success = node.run_competition()
+    except KeyboardInterrupt:
+        node.get_logger().warning("Competition interrupted")
+        if node.current_goal_handle is not None:
+            node.current_goal_handle.cancel_goal_async()
+    finally:
+        if rclpy.ok():
+            node._publish_stop()
+            executor.spin_once(timeout_sec=0.1)
+        executor.remove_node(node)
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+    return 0 if success else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

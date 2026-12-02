@@ -1,0 +1,2 @@
+<?xml version="1.0"?>
+<sdf version="1.9"><model name="shoot_tag_textures"><static>true</static><link name="link"><visual name="visual"><geometry><box><size>0.001 0.001 0.001</size></box></geometry><transparency>1</transparency></visual></link></model></sdf>

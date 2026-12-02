@@ -1,0 +1,3 @@
+onnxruntime
+rapidocr-onnxruntime
+openai

@@ -1,4 +1,4 @@
-FROM --platform=linux/amd64 osrf/ros:jazzy-ros-base
+FROM --platform=linux/amd64 ros:jazzy-ros-base
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 ENV DEBIAN_FRONTEND=noninteractive
@@ -39,10 +39,11 @@ RUN apt-get update \
     fi \
  && rm -rf /var/lib/apt/lists/*
 
-RUN python3 -m pip install --break-system-packages --no-cache-dir \
+RUN python3 -m pip install --break-system-packages --no-cache-dir --retries 8 --timeout 120 \
       -r src/shoot_vision_ros2/requirements.txt \
-      "numpy<2" opencv-contrib-python-headless==4.10.0.84 \
- && python3 -c "import cv2, onnxruntime; from rapidocr_onnxruntime import RapidOCR; assert hasattr(cv2, 'aruco'); RapidOCR(use_cls=False)"
+      "numpy<2" opencv-contrib-python-headless==4.10.0.84
+
+RUN python3 -c "import cv2, onnxruntime; from rapidocr_onnxruntime import RapidOCR; assert hasattr(cv2, 'aruco'); RapidOCR(use_cls=False)"
 
 RUN source /opt/ros/jazzy/setup.bash \
  && colcon build --base-paths src --build-base build --install-base install

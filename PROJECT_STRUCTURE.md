@@ -1,0 +1,125 @@
+# 项目结构与部署说明
+
+本仓库同时维护 ROS 2 Jazzy 仿真/实车软件、ROS 2 Docker 部署文件和比赛记录。本文档树不展开 `build/`、`install/`、`log/`、`.git/` 缓存；视觉训练集、音频及网格资源按目录归组，文件本身仍保留在仓库。
+
+## 目录树
+
+```text
+shoot_zhou_ws/
+├── .dockerignore
+├── .gitignore
+├── AGENTS.md
+├── README_JAZZY.md
+├── REAL_CAR_DEPLOY.md
+├── OVERNIGHT_REPORT.md
+├── PROJECT_STRUCTURE.md
+├── overnight_comparison.png
+├── overnight_stability.png
+├── full_run_*.mp4                         # 本地比赛录屏，不纳入 Git
+├── shoot_zhou_real_jazzy.tar.gz           # 构建成功后生成的本地离线包，不纳入 Git
+├── docker/
+│   ├── Dockerfile.real
+│   ├── entrypoint.sh
+│   ├── run_real_car.sh
+│   └── README_DOCKER.md
+└── ros2_ws/
+    └── src/
+        ├── abot_driver_ros2/
+        │   ├── CMakeLists.txt
+        │   ├── package.xml
+        │   ├── config/{driver.yaml,hardware_ekf.yaml}
+        │   ├── include/abot_driver_ros2/{serial_frame.hpp,simple_dataframe.hpp}
+        │   ├── launch/{hardware.launch.py,rplidar_ros2_template.launch.py}
+        │   └── src/{base_driver.cpp,imu_filter.cpp,serial_frame.cpp,shoot_driver.cpp,simple_dataframe.cpp}
+        ├── abot_model/
+        │   ├── CMakeLists.txt
+        │   ├── package.xml
+        │   ├── model.config
+        │   ├── urdf/abot_model.urdf
+        │   ├── meshes/{base_link,camera_link,link_left_s,link_left_w,link_right_s,link_right_w}.STL
+        │   └── scripts/urdf_to_gz_sdf.py
+        ├── shoot_bringup/
+        │   ├── CMakeLists.txt
+        │   ├── package.xml
+        │   ├── config/{ekf.yaml,fastdds_local_shm.xml,nav2_params.yaml,nav2_params_real.yaml,nav2_params_realistic.yaml,slam_toolbox.yaml,slam_toolbox_localization.yaml}
+        │   ├── launch/{nav.launch.py,real_car.launch.py,sim.launch.py,slam.launch.py}
+        │   ├── maps/{shoot.yaml,shoot.pgm}
+        │   ├── models/{shoot_clue_board,shoot_moving_target,shoot_ring_target,shoot_rotating_target,shoot_tag_textures}/
+        │   └── scripts/{add_official_arena.py,generate_official_assets.py,generate_sim_map.py,map_io.py,map_scan.py,map_to_gz_world.py,shoot_sim.py,sim_disturbance.py,target_motion.py,truth_odom.py}
+        ├── shoot_control_ros2/
+        │   ├── package.xml
+        │   ├── setup.py
+        │   ├── setup.cfg
+        │   ├── launch/shoot_control.launch.py
+        │   ├── mp3/                                # 播报音频、move/ 与 spin/ 子目录
+        │   └── shoot_control_ros2/{__init__.py,competition_node.py}
+        └── shoot_vision_ros2/
+            ├── CMakeLists.txt
+            ├── package.xml
+            ├── requirements.txt
+            ├── config/camera_calibration.yaml
+            ├── launch/vision.launch.py
+            ├── models/fruit_cls.onnx
+            ├── templates/52.png
+            ├── scripts/{camera_info_calibrator.py,clue_detection_node.py,illumination.py,target_detector_node.py}
+            └── training/{README.md,illumination_stress_test.py,object_dataset/,samples/}
+```
+
+## ROS 2 包职责
+
+| 包 | 职责 |
+|---|---|
+| `abot_driver_ros2` | 阿博特底盘、IMU、发射器串口驱动；串口帧解析、驱动参数、硬件 EKF 与 RPLIDAR launch。 |
+| `abot_model` | 车体 URDF、STL 网格及仿真使用的 SDF 生成脚本。 |
+| `shoot_bringup` | 仿真世界/场地、传感器与真值节点、Nav2/SLAM 启动、地图和仿真配置；`real_car.launch.py` 组织实车硬件、定位导航和视觉。 |
+| `shoot_control_ros2` | 比赛状态机、导航/底盘控制、瞄准发射与语音播报；launch 暴露控制参数。 |
+| `shoot_vision_ros2` | 线索 OCR/服务、视觉目标检测、相机标定与分类模型资源。 |
+
+## 启动与配置职责
+
+- `abot_driver_ros2/launch/hardware.launch.py`：真实底盘串口、IMU 和硬件 EKF；`rplidar_ros2_template.launch.py`：RPLIDAR 串口驱动模板。
+- `shoot_bringup/launch/sim.launch.py`：Gazebo 仿真世界与车体；`nav.launch.py`：仿真导航；`slam.launch.py`：仿真建图；`real_car.launch.py`：实车硬件、Nav2 与视觉组合入口。
+- `shoot_control_ros2/launch/shoot_control.launch.py`：比赛控制节点及自动开始、实/仿真时间和控制参数。
+- `shoot_vision_ros2/launch/vision.launch.py`：相机、线索识别和目标检测节点。
+- `abot_driver_ros2/config/driver.yaml`：底盘/IMU驱动参数；`hardware_ekf.yaml`：实车里程计融合。
+- `shoot_bringup/config/ekf.yaml`：仿真状态估计；`nav2_params.yaml`：仿真导航；`nav2_params_realistic.yaml`：含传感噪声仿真的导航参数；`nav2_params_real.yaml`：实车导航参数。
+- `slam_toolbox.yaml` 与 `slam_toolbox_localization.yaml`：建图与已建图定位；`fastdds_local_shm.xml`：本机 DDS 共享内存配置。
+- `shoot_vision_ros2/config/camera_calibration.yaml`：相机内参；`models/fruit_cls.onnx`、`templates/52.png` 为离线推理/模板资源。
+
+## Docker 文件职责与实车导入
+
+- `docker/Dockerfile.real`：目标平台 `linux/amd64`；安装 ROS Jazzy 导航、驱动、视觉依赖，优先安装 apt 的 `ros-jazzy-rplidar-ros`（ROS 包名 `rplidar_ros`），若不可用则构建 Slamtec 官方 `sllidar_ros2`；复制 `ros2_ws/src` 并执行非软链全量 `colcon build`，预缓存 RapidOCR 模型。
+- `docker/entrypoint.sh`：source ROS Jazzy 与 overlay，并设置 `FASTRTPS_DEFAULT_PROFILES_FILE`。
+- `docker/run_real_car.sh`：host 网络/IPC、设备访问、实车地图挂载，以及 `nav`、`lidar`、`control`、`shell` 子命令。
+- `docker/README_DOCKER.md`：镜像构建、相机固定曝光和脚本运行说明。
+
+离线镜像包导入与运行（假设仓库和镜像包已复制到实车主机）：
+
+```bash
+cd ~/shoot_zhou_ws
+sudo docker load -i shoot_zhou_real_jazzy.tar.gz
+docker image inspect shoot_zhou_real:jazzy
+mkdir -p real_maps
+# 放入实车地图 YAML 与图像，并命名地图 YAML 为 real_maps/map.yaml
+ls -l /dev/abot /dev/shoot /dev/rplidar /dev/video0
+v4l2-ctl -d /dev/video0 --list-formats-ext
+v4l2-ctl -d /dev/video0 --set-fmt-video=width=640,height=480,pixelformat=MJPG
+v4l2-ctl -d /dev/video0 --set-ctrl=exposure_auto=1,exposure_absolute=100
+```
+
+确认相机曝光控制按现场设备读回固定后，终端 1 启动导航/视觉，终端 2 启动比赛控制：
+
+```bash
+./docker/run_real_car.sh nav
+./docker/run_real_car.sh control use_sim_time:=false auto_start:=true mock_clue:=false fast_omni_executor:=true omni_cruise_speed:=0.40 omni_corner_speed:=0.20
+```
+
+需要单独检查雷达时使用 `./docker/run_real_car.sh lidar`；串口名、地图位置等可在对应子命令后追加 launch 参数。
+
+## 已知边界与当前验证状态
+
+- 仿真侧使用 Gazebo 真值/仿真传感器，不能替代真实轮胎、串口时序、相机曝光、枪口外参和实弹命中标定；`REAL_CAR_DEPLOY.md` 列出实车首跑检查。
+- 实车导航与感知入口不启动仿真专用业务节点；需由用户提供真实地图、设备节点和相机标定，并进行现场标定。
+- Docker Hub 当前不存在 `osrf/ros:jazzy-ros-base` 标签；Dockerfile 使用可拉取的 amd64 `ros:jazzy-ros-base`。
+- 当前 ROS apt 仓库中的 `ros-jazzy-nav2-bringup` 硬依赖 `ros-jazzy-ros-gz-sim` 及 Gazebo Sim vendor 包，与“镜像不含任何 Gazebo 组件”要求存在依赖冲突；Dockerfile 暂未绕过该硬依赖。
+- 由于 PyPI 下载轮子连续出现 SHA256 不匹配，镜像构建在 pip 阶段未完成；容器内四项冒烟、安装资源检查及离线 tar 导出因此尚未执行。本文档不将这些步骤描述为已通过。

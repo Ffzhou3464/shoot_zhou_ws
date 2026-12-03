@@ -1,6 +1,6 @@
 # ROS 2 Jazzy 实车镜像
 
-镜像基于 `osrf/ros:jazzy-ros-base`，不包含 Gazebo。Docker 可用的 amd64 构建机上，在仓库根目录执行：
+目标架构为 `linux/amd64`，基础镜像使用 `ros:jazzy-ros-base`。注意：当前 ROS apt 仓库的 `ros-jazzy-nav2-bringup` 硬依赖 `ros-jazzy-ros-gz-sim` 与 Gazebo Sim vendor 包，因此当前依赖清单无法保证镜像完全不含 Gazebo 组件。Docker 可用的 amd64 构建机上，在仓库根目录执行：
 
 ```bash
 docker build --platform=linux/amd64 -f docker/Dockerfile.real -t shoot_zhou_real:jazzy .

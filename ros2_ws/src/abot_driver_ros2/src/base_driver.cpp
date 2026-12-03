@@ -30,6 +30,7 @@ public:
     encoder_resolution_ = declare_parameter<int>("encoder_resolution", 3960);
     imu_type_ = declare_parameter<int>("imu_type", 69);
     const auto cmd_last_time_ms = declare_parameter<int>("cmd_last_time", 250);
+    imu_divider_parameter_ = declare_parameter<int>("imu_divider", 1);
     max_speed_x_ = declare_parameter<int>("max_v_liner_x", 250);
     max_speed_y_ = declare_parameter<int>("max_v_liner_y", 250);
     max_speed_z_ = declare_parameter<int>("max_v_angular_z", 600);
@@ -44,8 +45,8 @@ public:
     const auto odom_topic = declare_parameter<std::string>("wheel_odom_topic", "/wheel_odom");
     const auto odom_frame = declare_parameter<std::string>("odom_frame", "odom");
     const auto base_frame = declare_parameter<std::string>("base_frame", "base_footprint");
-    if (rate <= 0.0 || cmd_last_time_ms <= 0) {
-      throw std::invalid_argument("control_rate and cmd_last_time must be positive");
+    if (rate <= 0.0 || cmd_last_time_ms <= 0 || imu_divider_parameter_ <= 0) {
+      throw std::invalid_argument("control_rate, cmd_last_time, and imu_divider must be positive");
     }
     command_timeout_ = std::chrono::milliseconds(cmd_last_time_ms);
 
@@ -164,15 +165,16 @@ private:
       odom_response.id == abot_driver_ros2::ID_GET_ODOM &&
       odom_response.payload.size() >= sizeof(abot_driver_ros2::RobotOdometry))
     {
+      const auto odometry_stamp = now();
       std::memcpy(&odometry_, odom_response.payload.data(), sizeof(odometry_));
-      publish_odometry(stamp);
+      publish_odometry(odometry_stamp);
     } else {
       RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 3000, "Base odometry response timed out or was malformed");
     }
 
-    if (imu_type_ == 69 && ++imu_divider_ >= 2) {
+    if (imu_type_ == 69 && ++imu_divider_ >= imu_divider_parameter_) {
       imu_divider_ = 0;
-      read_and_publish_imu(stamp);
+      read_and_publish_imu();
     }
   }
 
@@ -199,7 +201,7 @@ private:
     odom_pub_->publish(message);
   }
 
-  void read_and_publish_imu(const rclcpp::Time & stamp)
+  void read_and_publish_imu()
   {
     abot_driver_ros2::Frame response;
     if (!serial_.transact(abot_driver_ros2::ID_GET_IMU_DATA, response, 60) ||
@@ -211,7 +213,7 @@ private:
     std::array<float, 9> raw{};
     std::memcpy(raw.data(), response.payload.data(), sizeof(raw));
     sensor_msgs::msg::Imu imu;
-    imu.header.stamp = stamp;
+    imu.header.stamp = now();
     imu.header.frame_id = "base_imu";
     imu.orientation_covariance[0] = -1.0;
     imu.linear_acceleration.x = raw[0];
@@ -247,6 +249,7 @@ private:
   int wheel_diameter_{97}, wheel_track_{225}, encoder_resolution_{3960}, imu_type_{69};
   int max_speed_x_{250}, max_speed_y_{250}, max_speed_z_{600};
   int imu_divider_{0};
+  int imu_divider_parameter_{1};
   double max_accel_x_{150.0}, max_accel_y_{150.0}, max_accel_z_{300.0};
   double max_decel_x_{200.0}, max_decel_y_{200.0}, max_decel_z_{350.0};
   double target_x_{0.0}, target_y_{0.0}, target_z_{0.0};

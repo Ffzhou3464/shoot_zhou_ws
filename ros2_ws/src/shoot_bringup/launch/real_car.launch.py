@@ -25,18 +25,25 @@ def generate_launch_description():
         launch_arguments={
             "base_port": LaunchConfiguration("base_port"),
             "shoot_port": LaunchConfiguration("shoot_port"),
+            "perform_calibration": LaunchConfiguration("perform_calibration"),
+            "imu_calibration_file": LaunchConfiguration("imu_calibration_file"),
+            "use_shooter": LaunchConfiguration("use_shooter"),
+            "use_ekf": LaunchConfiguration("use_ekf"),
         }.items(),
+        condition=IfCondition(LaunchConfiguration("use_hardware")),
     )
     navigation = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(str(nav2_share / "launch" / "bringup_launch.py")),
         launch_arguments={
             "map": LaunchConfiguration("map"),
             "params_file": str(bringup_share / "config" / "nav2_params_real.yaml"),
+            "slam_params_file": str(bringup_share / "config" / "slam_toolbox.yaml"),
             "use_sim_time": "false",
             "slam": LaunchConfiguration("use_slam"),
             "autostart": "true",
             "use_composition": "False",
         }.items(),
+        condition=IfCondition(LaunchConfiguration("use_navigation")),
     )
     vision = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(str(vision_share / "launch" / "vision.launch.py")),
@@ -48,6 +55,7 @@ def generate_launch_description():
             "simulation_mode": "false",
             "target_processing_rate": "50.0",
         }.items(),
+        condition=IfCondition(LaunchConfiguration("use_vision")),
     )
 
     lidar = Node(
@@ -88,6 +96,17 @@ def generate_launch_description():
             str(bringup_share / "config" / "fastdds_local_shm.xml"),
         ),
         DeclareLaunchArgument("map", default_value=""),
+        DeclareLaunchArgument("use_hardware", default_value="true"),
+        DeclareLaunchArgument("use_navigation", default_value="true"),
+        DeclareLaunchArgument("use_vision", default_value="true"),
+        DeclareLaunchArgument("perform_calibration", default_value="false"),
+        DeclareLaunchArgument("imu_calibration_file", default_value=(
+            "/ws/real_maps/imu_calibration.yaml"
+            if Path("/ws/real_maps").is_dir()
+            else str(Path.home() / ".ros" / "imu_calibration.yaml")
+        )),
+        DeclareLaunchArgument("use_shooter", default_value="true"),
+        DeclareLaunchArgument("use_ekf", default_value="true"),
         DeclareLaunchArgument("base_port", default_value="/dev/abot"),
         DeclareLaunchArgument("shoot_port", default_value="/dev/shoot"),
         DeclareLaunchArgument("use_lidar", default_value="true"),

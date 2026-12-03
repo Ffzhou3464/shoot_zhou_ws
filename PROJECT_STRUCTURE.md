@@ -14,6 +14,8 @@ shoot_zhou_ws/
 ├── OVERNIGHT_REPORT.md
 ├── PROJECT_STRUCTURE.md
 ├── run_sim.sh                              # 本地仿真一键入口
+├── real_car_ui.py                          # 标准库实车遥测/控制台 HTTP 服务
+├── 启动实车控制台.sh                        # 本地一键打开实车控制台
 ├── overnight_comparison.png
 ├── overnight_stability.png
 ├── full_run_*.mp4                         # 本地比赛录屏，不纳入 Git
@@ -46,7 +48,7 @@ shoot_zhou_ws/
         │   ├── launch/{nav.launch.py,real_car.launch.py,sim.launch.py,slam.launch.py}
         │   ├── maps/{shoot.yaml,shoot.pgm}
         │   ├── models/{shoot_clue_board,shoot_moving_target,shoot_ring_target,shoot_rotating_target,shoot_tag_textures}/
-        │   └── scripts/{add_official_arena.py,generate_official_assets.py,generate_sim_map.py,map_io.py,map_scan.py,map_to_gz_world.py,shoot_sim.py,sim_disturbance.py,target_motion.py,truth_odom.py}
+        │   └── scripts/{add_official_arena.py,generate_official_assets.py,generate_sim_map.py,map_io.py,map_scan.py,map_to_gz_world.py,shoot_sim.py,sim_disturbance.py,target_motion.py,truth_odom.py,web_telemetry_bridge.py}
         ├── shoot_control_ros2/
         │   ├── package.xml
         │   ├── setup.py
@@ -78,7 +80,7 @@ shoot_zhou_ws/
 
 ## 启动与配置职责
 
-- `abot_driver_ros2/launch/hardware.launch.py`：真实底盘串口、IMU 和硬件 EKF；`rplidar_ros2_template.launch.py`：RPLIDAR 串口驱动模板。
+- `abot_driver_ros2/launch/hardware.launch.py`：真实底盘串口、IMU 和硬件 EKF；支持 60 秒静止校准、校准文件复用，以及单独关闭射击器/EKF；`rplidar_ros2_template.launch.py`：RPLIDAR 串口驱动模板。
 - `shoot_bringup/launch/sim.launch.py`：Gazebo 仿真世界与车体；`nav.launch.py`：仿真导航；`slam.launch.py`：仿真建图；`real_car.launch.py`：实车硬件、A1 雷达、USB 相机、Nav2/SLAM 与视觉组合入口（雷达/相机可关，`use_slam:=true` 时 Nav2 不启动 AMCL）。
 - `shoot_control_ros2/launch/shoot_control.launch.py`：比赛控制节点及自动开始、实/仿真时间和控制参数。
 - `shoot_vision_ros2/launch/vision.launch.py`：相机、线索识别和目标检测节点。
@@ -91,7 +93,8 @@ shoot_zhou_ws/
 
 - `docker/Dockerfile.real`：目标平台 `linux/amd64`；安装 ROS Jazzy 导航、驱动、视觉依赖，优先安装 apt 的 `ros-jazzy-rplidar-ros`（ROS 包名 `rplidar_ros`），若不可用则构建 Slamtec 官方 `sllidar_ros2`；复制 `ros2_ws/src` 并执行非软链全量 `colcon build`，预缓存 RapidOCR 模型。
 - `docker/entrypoint.sh`：source ROS Jazzy 与 overlay，并设置 `FASTRTPS_DEFAULT_PROFILES_FILE`。
-- `docker/run_real_car.sh`：host 网络/IPC、设备访问、实车地图挂载；`start` 一键启动实车导航/视觉并在 Nav2 active 后等待比赛输入，`slam` 在线建图并在 Ctrl+C 保存地图，`shoot` 独立测试射击串口；保留 `nav`、`lidar`、`control`、`shell` 子命令。
+- `docker/run_real_car.sh`：host 网络/IPC、设备访问、地图和日志挂载；`start` 启动实车导航/视觉并等待比赛输入，`slam` 在线建图并在 Ctrl+C 保存地图，`imu-cal` 执行强制校准，`shoot` 独立测试射击串口；日志按模块存于 `real_logs/`。
+- `shoot_bringup/scripts/web_telemetry_bridge.py`：8766 端口提供地图、扫描、路径、TF 位姿 JSON 和优先目标检测图像的 MJPEG 流。`real_car_ui.py` 提供仅标准库的本地网页控制台（8765），地图画布、相机和模块日志页签。
 - `run_sim.sh`：本地一键仿真，默认无头，传入 `gui` 显示 Gazebo；等待 Nav2 active 后前台等待比赛输入，Ctrl+C 清理启动进程。
 - `docker/README_DOCKER.md`：镜像构建、相机固定曝光和脚本运行说明。
 
@@ -127,6 +130,8 @@ v4l2-ctl -d /dev/video0 --set-ctrl=exposure_auto=1,exposure_absolute=100
 ./docker/run_real_car.sh shoot
 ./docker/run_real_car.sh shoot /dev/ttyUSB1 9600
 ```
+
+IMU 首次自动静止校准 60 秒并保存到 `real_maps/imu_calibration.yaml`；强制重新校准使用 `./docker/run_real_car.sh imu-cal`。实车控制台使用 `./启动实车控制台.sh`，浏览器打开 `http://127.0.0.1:8765`；控制台的遥测/视频接口使用 `8766` 端口。
 
 驱动就绪后按回车或输入 `1` 发射，输入 `q` 退出。
 

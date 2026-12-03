@@ -14,6 +14,8 @@ docker load -i shoot_zhou_real_jazzy.tar.gz
 mkdir -p real_maps
 ```
 
+IMU 首次启动会在底盘静止、水平放置时自动进行 60 秒校准并持久化到 `./real_maps/imu_calibration.yaml`；后续启动读取该文件。需要重新校准时运行 `./docker/run_real_car.sh imu-cal`。各模块日志分别写到 `./real_logs/{hardware,nav,vision,control,bridge}.log`。
+
 启动前在容器 shell 内确认相机支持并选择 `640x480 MJPEG`，再锁定手动曝光：
 
 ```bash
@@ -33,11 +35,15 @@ exit
 ./docker/run_real_car.sh start
 ```
 
+也可运行仓库根目录的 `./启动实车控制台.sh` 打开本机 `http://127.0.0.1:8765` 控制台。页面提供设备/地图状态、建图/校准/射击/比赛控制、简化地图与实时相机。遥测桥监听 `8766`，界面端口为 `8765`；启动比赛后点击“发送 1 起跑”。
+
 开始在线建图并在按 Ctrl+C 时保存或覆盖为 `real_maps/field_map.yaml` 与 `real_maps/field_map.pgm`：
 
 ```bash
 ./docker/run_real_car.sh slam
 ```
+
+停止建图时地图保存到 `./real_maps/field_map.yaml` 与 `field_map.pgm`。
 
 `start` 和单独导航 `nav` 会自动加载 `./real_maps/field_map.yaml`；地图尚未生成时会提示并使用包内默认地图。单独测试射击器时只启动射击驱动，不启动底盘、雷达或 Nav2；默认串口为 `/dev/shoot`、波特率为 `9600`，可按位置参数覆盖：
 

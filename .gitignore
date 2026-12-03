@@ -35,3 +35,4 @@ API_KEY*.py
 .env
 .env.*
 *.tar.gz
+real_logs/

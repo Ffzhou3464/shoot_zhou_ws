@@ -58,6 +58,8 @@ VISION_LOST_TIMEOUT_SEC = 6.0
 MOVING_AIM = 0.0
 MOVING_AIM_TOLERANCE = 0.015
 MOVING_CONFIRM_TOLERANCE = 0.035
+# The previous three simulated shots require about 0.11 s more target travel.
+SIM_MOVING_FIRE_LEAD_CORRECTION = 0.11
 # The simulated cart follows a 0.15 m, 0.25 m/s sinusoid (period ~= 3.77 s).
 MOVING_ALIGNMENT_WINDOW_SEC = 2.0 * (2.0 * math.pi * 0.15 / 0.25)
 MOVING_ALIGNMENT_MAX_OFFSET = 0.30
@@ -83,9 +85,11 @@ class ShootControlNode(Node):
         self.declare_parameter("rotating_y_low", ROTATING_Y_LOW)
         self.declare_parameter("rotating_y_high", ROTATING_Y_HIGH)
         self.declare_parameter("rotating_stable_frames", 1)
-        self.declare_parameter("moving_stable_frames", 1)
+        self.declare_parameter("moving_stable_frames", 2)
         self.declare_parameter("moving_min_samples", 4)
         self.declare_parameter("fast_omni_executor", True)
+        self.declare_parameter("omni_cruise_speed", 0.68)
+        self.declare_parameter("omni_corner_speed", 0.34)
 
         self.auto_start = bool(self.get_parameter("auto_start").value)
         self.mock_clue = bool(self.get_parameter("mock_clue").value)
@@ -100,6 +104,7 @@ class ShootControlNode(Node):
         self.projectile_speed = float(self.get_parameter("projectile_speed").value)
         self.camera_to_muzzle_offset = float(self.get_parameter("camera_to_muzzle_offset").value)
         self.moving_fire_lead = float(self.get_parameter("moving_fire_lead").value)
+        self.use_sim_time = bool(self.get_parameter("use_sim_time").value)
         self.rotating_fire_lead = float(self.get_parameter("rotating_fire_lead").value)
         self.rotating_use_y = bool(self.get_parameter("rotating_use_y").value)
         self.rotating_y_low = float(self.get_parameter("rotating_y_low").value)
@@ -108,6 +113,8 @@ class ShootControlNode(Node):
         self.moving_stable_frames = int(self.get_parameter("moving_stable_frames").value)
         self.moving_min_samples = int(self.get_parameter("moving_min_samples").value)
         self.fast_omni_executor = bool(self.get_parameter("fast_omni_executor").value)
+        self.omni_cruise_speed = float(self.get_parameter("omni_cruise_speed").value)
+        self.omni_corner_speed = float(self.get_parameter("omni_corner_speed").value)
         if (
             self.projectile_speed <= 0.0
             or self.pose_trim_timeout_sec <= 0.0
@@ -956,7 +963,13 @@ class ShootControlNode(Node):
                     if len(history) >= self.moving_min_samples:
                         velocity_x, _velocity_y = self._regression_velocity(history)
                         flight_time = self._flight_time(distance)
-                        lead = age_ns / 1e9 + flight_time + self.moving_fire_lead
+                        sim_lead_correction = (
+                            SIM_MOVING_FIRE_LEAD_CORRECTION if self.use_sim_time else 0.0
+                        )
+                        lead = (
+                            age_ns / 1e9 + flight_time + self.moving_fire_lead
+                            + sim_lead_correction
+                        )
                         predicted = lateral + velocity_x * lead
                         in_confirm_window = (
                             abs(predicted - MOVING_AIM) <= MOVING_CONFIRM_TOLERANCE
@@ -1266,7 +1279,7 @@ class ShootControlNode(Node):
                 cross_error = 0.0
                 in_corner = False
 
-            speed_limit = 0.34 if in_corner else 0.68
+            speed_limit = self.omni_corner_speed if in_corner else self.omni_cruise_speed
             odom = self.latest_odom
             map_vx = map_vy = 0.0
             if odom is not None:

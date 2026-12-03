@@ -6,6 +6,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
+from ament_index_python.packages import get_package_share_directory
 
 
 ROOT = Path(__file__).resolve().parents[1] / "models"
@@ -73,12 +74,8 @@ def make_clue(path):
 
 def make_ring(path):
     side = 1200
-    source = Path(__file__).resolve().parents[4] / "src" / "abot_find" / "shoot_object" / "52.png"
-    if source.is_file():
-        gray = np.asarray(Image.open(source).convert("L").crop((27, 20, 113, 106)).resize((side, side)), dtype=np.float32)
-    else:
-        gray = np.full((side, side), 210, dtype=np.float32)
-        ImageDraw.Draw(Image.fromarray(gray.astype(np.uint8))).ellipse((80, 80, 1120, 1120), fill=160)
+    source = Path(get_package_share_directory("shoot_vision_ros2")) / "templates" / "52.png"
+    gray = np.asarray(Image.open(source).convert("L").crop((27, 20, 113, 106)).resize((side, side)), dtype=np.float32)
     yy, xx = np.ogrid[:side, :side]
     radius = np.sqrt((xx - side / 2) ** 2 + (yy - side / 2) ** 2) / 520.0
     palette = np.zeros((side, side, 3), dtype=np.float32)

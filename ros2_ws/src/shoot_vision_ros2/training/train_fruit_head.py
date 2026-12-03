@@ -50,11 +50,9 @@ def main():
     ap.add_argument('--pdf', required=True)
     ap.add_argument('--base-model', required=True)
     ap.add_argument('--output', required=True)
-    ap.add_argument('--workspace', required=True)
     ap.add_argument('--durian-camera', action='append', default=[])
     ap.add_argument('--other-camera', action='append', default=[])
     args = ap.parse_args()
-    root = Path(args.workspace)
     rng = np.random.default_rng(20261201)
     model = onnx.load(args.base_model)
     feature_model = copy.deepcopy(model)
@@ -83,7 +81,7 @@ def main():
             if image is None:
                 raise FileNotFoundError(camera_path)
             source[0].append(image)
-        other_files = sorted((root / 'src' / 'abot_find' / 'object').glob('*.png'))[:60]
+        other_files = sorted((Path(__file__).resolve().parent / 'object_dataset').glob('*.png'))[:60]
         other = [cv2.imread(str(path)) for path in other_files]
         other = [image for image in other if image is not None]
         if not other:

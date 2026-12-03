@@ -12,14 +12,7 @@ def generate_launch_description():
     package_share = Path(get_package_share_directory("shoot_control_ros2"))
     bringup_share = Path(get_package_share_directory("shoot_bringup"))
     fastdds_profile = bringup_share / "config" / "fastdds_local_shm.xml"
-    mp3_dir = next(
-        (
-            parent / "src" / "robot_slam" / "mp3"
-            for parent in (package_share, *package_share.parents)
-            if (parent / "src" / "robot_slam" / "mp3").is_dir()
-        ),
-        Path(""),
-    )
+    mp3_dir = package_share / "mp3"
 
     return LaunchDescription(
         [

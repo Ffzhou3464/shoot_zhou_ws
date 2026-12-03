@@ -6,9 +6,8 @@ Poppler (`pdftoppm`, `pdfimages`) available:
 ```bash
 python3 ros2_ws/src/shoot_vision_ros2/training/train_fruit_head.py \
   --pdf '/home/sun/文档/2026-AIC任务挑战识别模型图像(1).pdf' \
-  --base-model src/abot_vlm/models/fruit_cls.onnx \
+  --base-model ros2_ws/src/shoot_vision_ros2/models/fruit_cls.onnx \
   --output ros2_ws/src/shoot_vision_ros2/models/fruit_cls.onnx \
-  --workspace "$PWD" \
   --durian-camera ros2_ws/src/shoot_vision_ros2/training/samples/durian_camera_1.png \
   --durian-camera ros2_ws/src/shoot_vision_ros2/training/samples/durian_camera_2.png \
   --other-camera ros2_ws/src/shoot_vision_ros2/training/samples/incomplete_board.png

@@ -5,6 +5,13 @@ from setuptools import find_packages, setup
 
 
 package_name = "shoot_control_ros2"
+mp3_files = glob("mp3/**/*", recursive=True)
+mp3_files = [path for path in mp3_files if os.path.isfile(path)]
+mp3_data_files = {}
+for path in mp3_files:
+    subdirectory = os.path.dirname(os.path.relpath(path, "mp3"))
+    destination = os.path.join("share", package_name, "mp3", subdirectory) if subdirectory != "." else os.path.join("share", package_name, "mp3")
+    mp3_data_files.setdefault(destination, []).append(path)
 
 setup(
     name=package_name,
@@ -14,7 +21,7 @@ setup(
         ("share/ament_index/resource_index/packages", ["resource/" + package_name]),
         ("share/" + package_name, ["package.xml"]),
         (os.path.join("share", package_name, "launch"), glob("launch/*.launch.py")),
-    ],
+    ] + list(mp3_data_files.items()),
     install_requires=["setuptools"],
     zip_safe=True,
     maintainer="shoot_zhou_ws maintainers",

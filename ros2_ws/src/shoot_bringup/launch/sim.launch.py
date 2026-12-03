@@ -165,7 +165,7 @@ def launch_setup(context, *args, **kwargs):
             "-name", "abot",
             "-x", "-1.50",
             "-y", "1.53",
-            "-z", "0.020",
+            "-z", "0.016",
             "-Y", "-1.57079632679",
         ],
         output="screen",

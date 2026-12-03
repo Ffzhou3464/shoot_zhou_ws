@@ -55,7 +55,7 @@ def set_wheel_cylinder(collision):
     cylinder = ET.SubElement(geometry, "cylinder")
     set_text(cylinder, "radius", "0.0435")
     set_text(cylinder, "length", "0.050")
-    set_text(collision, "pose", "0.04 0 0 -1.57079632679 0 0")
+    set_text(collision, "pose", "0 0 0 -1.57079632679 0 0")
 
     set_low_friction(collision)
 
@@ -181,7 +181,7 @@ def configure_collisions(model):
     if base_collision is None:
         raise ValueError("Converted Abot model has no chassis collision")
     # Express the ROS 1 35 x 30 cm base_link footprint in base_footprint coordinates.
-    set_box(base_collision, "0.35 0.30 0.163", "0.04 0 0.0815 0 0 0")
+    set_box(base_collision, "0.35 0.30 0.15", "0.04 0 0.085 0 0 0")
     set_low_friction(base_collision)
 
     for collision in list(base.findall("collision")):
@@ -199,11 +199,16 @@ def configure_collisions(model):
     for joint in model.findall("joint"):
         if joint.get("name") not in WHEEL_JOINTS:
             continue
-        limit = joint.find("axis/limit")
+        axis = joint.find("axis")
+        if axis is None:
+            raise ValueError("Wheel joint {} has no axis".format(joint.get("name")))
+        dynamics = axis.find("dynamics")
+        if dynamics is None:
+            dynamics = ET.SubElement(axis, "dynamics")
+        set_text(dynamics, "damping", "0.5")
+
+        limit = axis.find("limit")
         if limit is None:
-            axis = joint.find("axis")
-            if axis is None:
-                raise ValueError("Wheel joint {} has no axis".format(joint.get("name")))
             limit = ET.SubElement(axis, "limit")
         set_text(limit, "lower", "-100000")
         set_text(limit, "upper", "100000")
@@ -262,6 +267,7 @@ def convert(gz, urdf, output, scan_source):
     set_text(truth, "odom_topic", "/sim/ground_truth_odom")
     set_text(truth, "odom_frame", "map")
     set_text(truth, "robot_base_frame", "base_footprint")
+    set_text(truth, "dimensions", "3D")
     set_text(truth, "odom_publish_frequency", "20")
 
     ET.indent(root, space="  ")

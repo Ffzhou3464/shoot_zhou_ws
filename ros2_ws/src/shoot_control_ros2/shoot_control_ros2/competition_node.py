@@ -56,7 +56,7 @@ ROTATING_TAG_LAYOUT = {
 }
 VISION_LOST_TIMEOUT_SEC = 6.0
 MOVING_AIM = 0.0
-MOVING_AIM_TOLERANCE = 0.030
+MOVING_AIM_TOLERANCE = 0.015
 MOVING_CONFIRM_TOLERANCE = 0.035
 # The simulated cart follows a 0.15 m, 0.25 m/s sinusoid (period ~= 3.77 s).
 MOVING_ALIGNMENT_WINDOW_SEC = 2.0 * (2.0 * math.pi * 0.15 / 0.25)
@@ -68,7 +68,7 @@ class ShootControlNode(Node):
         super().__init__("shoot_control_ros2")
         self.declare_parameter("auto_start", False)
         self.declare_parameter("mock_clue", True)
-        self.declare_parameter("clue_settle", 0.35)
+        self.declare_parameter("clue_settle", 0.20)
         self.declare_parameter("mp3_dir", "")
         self.declare_parameter("navigation_timeout_sec", 180.0)
         self.declare_parameter("vision_alignment", True)
@@ -82,8 +82,8 @@ class ShootControlNode(Node):
         self.declare_parameter("rotating_use_y", True)
         self.declare_parameter("rotating_y_low", ROTATING_Y_LOW)
         self.declare_parameter("rotating_y_high", ROTATING_Y_HIGH)
-        self.declare_parameter("rotating_stable_frames", 2)
-        self.declare_parameter("moving_stable_frames", 2)
+        self.declare_parameter("rotating_stable_frames", 1)
+        self.declare_parameter("moving_stable_frames", 1)
         self.declare_parameter("moving_min_samples", 4)
 
         self.auto_start = bool(self.get_parameter("auto_start").value)
@@ -566,11 +566,11 @@ class ShootControlNode(Node):
                 and abs(velocity.angular.z) < 0.03
             ):
                 stable += 1
-                if stable >= 3:
+                if stable >= 2:
                     return True
             else:
                 stable = 0
-            self._spin_once(0.05)
+            self._spin_once(0.02)
         self.get_logger().error("Robot did not settle before {}".format(label))
         return False
 
@@ -598,7 +598,7 @@ class ShootControlNode(Node):
             if distance <= 0.015 and abs(error_yaw) <= math.radians(1.0):
                 stable += 1
                 self._publish_stop()
-                if stable >= 3:
+                if stable >= 2:
                     if not self._settle_robot(label):
                         return False
                     final_pose = self._lookup_pose(timeout_sec=0.5)
@@ -625,11 +625,11 @@ class ShootControlNode(Node):
                 local_x = cosine * error_x + sine * error_y
                 local_y = -sine * error_x + cosine * error_y
                 command = Twist()
-                command.linear.x = self._clamp(1.6 * local_x, -0.12, 0.12)
-                command.linear.y = self._clamp(1.6 * local_y, -0.12, 0.12)
-                command.angular.z = self._clamp(2.0 * error_yaw, -0.35, 0.35)
+                command.linear.x = self._clamp(2.2 * local_x, -0.22, 0.22)
+                command.linear.y = self._clamp(2.2 * local_y, -0.22, 0.22)
+                command.angular.z = self._clamp(2.4 * error_yaw, -0.60, 0.60)
                 self.cmd_vel_pub.publish(command)
-            self._spin_once(0.05)
+            self._spin_once(0.02)
         self._publish_stop()
         pose = self._lookup_pose(timeout_sec=0.5)
         self.get_logger().error(
@@ -839,7 +839,7 @@ class ShootControlNode(Node):
                 if not history or sample[0] > history[-1][0]:
                     history.append(sample)
                 age_ns = self.get_clock().now().nanoseconds - stamp_ns
-                if 0 <= age_ns <= 500_000_000 and history and stamp_ns > 0:
+                if 0 <= age_ns <= 500_000_000 and len(history) >= 3 and stamp_ns > 0:
                     vx, vy = self._regression_velocity(history)
                     flight_time = self._flight_time(observation["z"])
                     lead = age_ns / 1e9 + flight_time + self.rotating_fire_lead

@@ -33,6 +33,7 @@ def generate_launch_description():
             DeclareLaunchArgument("vision_timeout_sec", default_value="20.0"),
             DeclareLaunchArgument("moving_fire_lead", default_value="0.03"),
             DeclareLaunchArgument("rotating_fire_lead", default_value="0.0"),
+            DeclareLaunchArgument("fast_omni_executor", default_value="true"),
             Node(
                 package="shoot_control_ros2",
                 executable="shoot_control_ros2",
@@ -66,6 +67,9 @@ def generate_launch_description():
                         ),
                         "rotating_fire_lead": ParameterValue(
                             LaunchConfiguration("rotating_fire_lead"), value_type=float
+                        ),
+                        "fast_omni_executor": ParameterValue(
+                            LaunchConfiguration("fast_omni_executor"), value_type=bool
                         ),
                         "mp3_dir": str(mp3_dir),
                     }

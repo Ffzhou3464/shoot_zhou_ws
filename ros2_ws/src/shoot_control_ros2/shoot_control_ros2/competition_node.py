@@ -85,6 +85,7 @@ class ShootControlNode(Node):
         self.declare_parameter("rotating_stable_frames", 1)
         self.declare_parameter("moving_stable_frames", 1)
         self.declare_parameter("moving_min_samples", 4)
+        self.declare_parameter("fast_omni_executor", True)
 
         self.auto_start = bool(self.get_parameter("auto_start").value)
         self.mock_clue = bool(self.get_parameter("mock_clue").value)
@@ -106,6 +107,7 @@ class ShootControlNode(Node):
         self.rotating_stable_frames = int(self.get_parameter("rotating_stable_frames").value)
         self.moving_stable_frames = int(self.get_parameter("moving_stable_frames").value)
         self.moving_min_samples = int(self.get_parameter("moving_min_samples").value)
+        self.fast_omni_executor = bool(self.get_parameter("fast_omni_executor").value)
         if (
             self.projectile_speed <= 0.0
             or self.pose_trim_timeout_sec <= 0.0
@@ -1106,6 +1108,209 @@ class ShootControlNode(Node):
         goal.pose = ShootControlNode._make_pose(x, y, yaw_deg, stamp)
         return goal
 
+    def _follow_omni_waypoints(self, name, waypoints):
+        waypoints = [(float(x), float(y), float(yaw)) for x, y, yaw in waypoints]
+        if not waypoints:
+            self.get_logger().error("Cannot follow an empty route ({})".format(name))
+            return False
+
+        initial_pose = self._lookup_pose(timeout_sec=1.0)
+        if initial_pose is None:
+            return False
+        points = [(initial_pose[0], initial_pose[1])]
+        for x, y, _yaw in waypoints:
+            if math.hypot(x - points[-1][0], y - points[-1][1]) > 1e-4:
+                points.append((x, y))
+
+        segments = []
+        cumulative = [0.0]
+        for index in range(len(points) - 1):
+            x0, y0 = points[index]
+            x1, y1 = points[index + 1]
+            dx = x1 - x0
+            dy = y1 - y0
+            length = math.hypot(dx, dy)
+            segments.append((x0, y0, dx / length, dy / length, length))
+            cumulative.append(cumulative[-1] + length)
+        total_length = cumulative[-1]
+
+        corner_positions = []
+        for index in range(1, len(points) - 1):
+            before = segments[index - 1]
+            after = segments[index]
+            cross = before[2] * after[3] - before[3] * after[2]
+            dot = before[2] * after[2] + before[3] * after[3]
+            if abs(math.atan2(cross, dot)) >= math.radians(12.0):
+                corner_positions.append(cumulative[index])
+
+        def point_at(distance):
+            if not segments:
+                return points[-1]
+            for index, segment in enumerate(segments):
+                x0, y0, ux, uy, length = segment
+                if distance <= cumulative[index + 1]:
+                    offset = max(0.0, min(length, distance - cumulative[index]))
+                    return x0 + ux * offset, y0 + uy * offset
+            return points[-1]
+
+        def project(index, x, y):
+            x0, y0, ux, uy, length = segments[index]
+            along = max(0.0, min(length, (x - x0) * ux + (y - y0) * uy))
+            foot_x = x0 + ux * along
+            foot_y = y0 + uy * along
+            cross_track = math.hypot(x - foot_x, y - foot_y)
+            return along, foot_x, foot_y, cross_track
+
+        goal_x, goal_y, goal_yaw = waypoints[-1]
+        target_yaw = math.radians(goal_yaw)
+        started = self.get_clock().now()
+        deadline = time.monotonic() + self.navigation_timeout_sec
+        segment_index = 0
+        next_tick = time.monotonic()
+        lookahead = 0.18
+        kp_xy = 2.6
+        kd_xy = 0.20
+        kp_yaw = 2.8
+
+        while rclpy.ok() and time.monotonic() < deadline:
+            try:
+                transform = self.tf_buffer.lookup_transform(
+                    "map", "base_footprint", Time(), timeout=Duration(seconds=0.0)
+                )
+            except TransformException:
+                self._publish_stop()
+                self.get_logger().error(
+                    "RESULT stage={} status=TF_LOST sim_sec={:.3f}".format(
+                        name, self._elapsed_sim(started)
+                    )
+                )
+                return False
+
+            position = transform.transform.translation
+            orientation = transform.transform.rotation
+            x = position.x
+            y = position.y
+            yaw = math.atan2(
+                2.0 * (orientation.w * orientation.z + orientation.x * orientation.y),
+                1.0 - 2.0 * (orientation.y * orientation.y + orientation.z * orientation.z),
+            )
+            goal_dx = goal_x - x
+            goal_dy = goal_y - y
+            goal_distance = math.hypot(goal_dx, goal_dy)
+            yaw_error = self._wrap_angle(target_yaw - yaw)
+            if goal_distance < 0.035 and abs(yaw_error) < math.radians(2.0):
+                self._publish_stop()
+                if not self._settle_robot(name):
+                    self.get_logger().error(
+                        "RESULT stage={} status=SETTLE_TIMEOUT sim_sec={:.3f}".format(
+                            name, self._elapsed_sim(started)
+                        )
+                    )
+                    return False
+                self.get_logger().info(
+                    "RESULT stage={} status=SUCCEEDED sim_sec={:.3f} waypoints={}".format(
+                        name, self._elapsed_sim(started), len(waypoints)
+                    )
+                )
+                return True
+
+            if segments:
+                while segment_index < len(segments) - 1:
+                    along, _foot_x, _foot_y, _cross_track = project(segment_index, x, y)
+                    segment_length = segments[segment_index][4]
+                    if along >= segment_length:
+                        segment_index += 1
+                    else:
+                        break
+
+                along, foot_x, foot_y, _cross_track = project(segment_index, x, y)
+                progress = cumulative[segment_index] + along
+                ahead_x, ahead_y = point_at(min(total_length, progress + lookahead))
+                guide_x = ahead_x - foot_x
+                guide_y = ahead_y - foot_y
+                guide_length = math.hypot(guide_x, guide_y)
+                if guide_length > 1e-6:
+                    tangent_x = guide_x / guide_length
+                    tangent_y = guide_y / guide_length
+                else:
+                    tangent_x = segments[segment_index][2]
+                    tangent_y = segments[segment_index][3]
+                normal_x = -tangent_y
+                normal_y = tangent_x
+                cross_error = (x - foot_x) * normal_x + (y - foot_y) * normal_y
+                in_corner = any(
+                    abs(progress - corner_s) <= 0.22
+                    for corner_s in corner_positions
+                )
+            else:
+                progress = 0.0
+                tangent_x = tangent_y = 0.0
+                normal_x = normal_y = 0.0
+                cross_error = 0.0
+                in_corner = False
+
+            speed_limit = 0.45 if in_corner else 0.78
+            if goal_distance <= 0.30:
+                speed = min(speed_limit, math.sqrt(2.0 * 1.2 * goal_distance))
+                if goal_distance > 1e-6:
+                    world_vx = speed * goal_dx / goal_distance
+                    world_vy = speed * goal_dy / goal_distance
+                else:
+                    world_vx = world_vy = 0.0
+            else:
+                world_vx = speed_limit * tangent_x
+                world_vy = speed_limit * tangent_y
+                odom = self.latest_odom
+                if odom is not None:
+                    body_vx = odom.linear.x
+                    body_vy = odom.linear.y
+                    map_vx = math.cos(yaw) * body_vx - math.sin(yaw) * body_vy
+                    map_vy = math.sin(yaw) * body_vx + math.cos(yaw) * body_vy
+                    normal_velocity = map_vx * normal_x + map_vy * normal_y
+                    correction = -kp_xy * cross_error - kd_xy * normal_velocity
+                    world_vx += correction * normal_x
+                    world_vy += correction * normal_y
+
+            command_speed = math.hypot(world_vx, world_vy)
+            if command_speed > speed_limit:
+                scale = speed_limit / command_speed
+                world_vx *= scale
+                world_vy *= scale
+            command = Twist()
+            command.linear.x = math.cos(yaw) * world_vx + math.sin(yaw) * world_vy
+            command.linear.y = -math.sin(yaw) * world_vx + math.cos(yaw) * world_vy
+            command.angular.z = self._clamp(kp_yaw * yaw_error, -1.8, 1.8)
+            self.cmd_vel_pub.publish(command)
+
+            next_tick += 0.02
+            while rclpy.ok() and time.monotonic() < next_tick:
+                remaining = next_tick - time.monotonic()
+                if remaining > 0.0:
+                    self._spin_once(min(0.005, remaining))
+            if time.monotonic() > next_tick + 0.02:
+                next_tick = time.monotonic()
+
+        self._publish_stop()
+        pose = self._lookup_pose(timeout_sec=0.2)
+        self.get_logger().error(
+            "RESULT stage={} status=TIMEOUT sim_sec={:.3f} center_error_cm={} yaw_error_deg={}".format(
+                name,
+                self._elapsed_sim(started),
+                "{:.2f}".format(math.hypot(goal_x - pose[0], goal_y - pose[1]) * 100.0)
+                if pose is not None else "unavailable",
+                "{:.2f}".format(math.degrees(abs(self._wrap_angle(target_yaw - pose[2]))))
+                if pose is not None else "unavailable",
+            )
+        )
+        return False
+
+    def _navigate_route(self, name, waypoints, nav2_poses=None):
+        if self.fast_omni_executor:
+            return self._follow_omni_waypoints(name, waypoints)
+        return self._navigate_through_poses(
+            name, waypoints if nav2_poses is None else nav2_poses
+        )
+
     def _navigate_through_poses(self, name, poses):
         goal = NavigateThroughPoses.Goal()
         stamp = self.get_clock().now().to_msg()
@@ -1294,9 +1499,10 @@ class ShootControlNode(Node):
         self.get_logger().info("RESULT competition status=STARTED")
         self._play_mp3(self.mp3_dir / "start.mp3")
 
-        if not self._navigate_through_poses(
+        if not self._navigate_route(
             "start_to_clue",
-            [(-1.25, 1.35, -90.0), GOALS[0][1:]],
+            [(-1.03, 1.15, 180.0)],
+            nav2_poses=[(-1.25, 1.35, -90.0), GOALS[0][1:]],
         ):
             self.get_logger().error("Competition aborted before reaching the clue point")
             return False
@@ -1349,22 +1555,33 @@ class ShootControlNode(Node):
             self.sim_target_pub.publish(target_meta)
             if index == 0:
                 route_name = "clue_to_ring"
-                poses = [(x, station_y, yaw_deg)]
+                fast_waypoints = [(-1.10, 0.54, -90.0)]
+                nav2_poses = [(x, station_y, yaw_deg)]
             else:
                 route_name = "ring_to_rotating" if name == "rotating" else "rotating_to_moving"
                 if name == "rotating":
-                    poses = [
+                    fast_waypoints = [
+                        (-1.05, 1.44, -90.0),
+                        (0.0, 1.44, -90.0),
+                        (0.0, 0.54, -90.0),
+                    ]
+                    nav2_poses = [
                         (-1.02, CORRIDOR_Y, -90.0),
                         (-0.02, CORRIDOR_Y, -90.0),
                         (x, station_y, yaw_deg),
                     ]
                 else:
-                    poses = [
+                    fast_waypoints = [
+                        (0.0, 1.44, -90.0),
+                        (1.08, 1.44, -90.0),
+                        (1.10, 0.54, -90.0),
+                    ]
+                    nav2_poses = [
                         (0.02, CORRIDOR_Y, -90.0),
                         (1.05, CORRIDOR_Y, -90.0),
                         (x, station_y, yaw_deg),
                     ]
-            if not self._navigate_through_poses(route_name, poses):
+            if not self._navigate_route(route_name, fast_waypoints, nav2_poses):
                 self.get_logger().error("Competition aborted while navigating {}".format(name))
                 return False
             if not self._task_pose_trim(name, x, y):
@@ -1440,7 +1657,12 @@ class ShootControlNode(Node):
                 )
             )
 
-        if not self._navigate("end_translation", *END_APPROACH_GOAL):
+        end_arrived = (
+            self._follow_omni_waypoints("end_translation", [(1.60, 1.64, -90.0)])
+            if self.fast_omni_executor
+            else self._navigate("end_translation", *END_APPROACH_GOAL)
+        )
+        if not end_arrived:
             self.get_logger().error("Competition aborted at end translation")
             self._publish_stop()
             return False

@@ -34,3 +34,4 @@ src/abot_vlm/scripts/API_KEY_DOUBAO.py
 API_KEY*.py
 .env
 .env.*
+*.tar.gz

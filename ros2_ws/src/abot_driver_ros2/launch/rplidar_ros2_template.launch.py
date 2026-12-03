@@ -7,8 +7,8 @@ from launch_ros.parameter_descriptions import ParameterValue
 
 def generate_launch_description():
     return LaunchDescription([
-        DeclareLaunchArgument("serial_port", default_value="/dev/ttyUSB0"),
-        DeclareLaunchArgument("serial_baudrate", default_value="256000"),
+        DeclareLaunchArgument("serial_port", default_value="/dev/rplidar"),
+        DeclareLaunchArgument("serial_baudrate", default_value="115200"),
         Node(
             package="rplidar_ros",
             executable="rplidar_node",

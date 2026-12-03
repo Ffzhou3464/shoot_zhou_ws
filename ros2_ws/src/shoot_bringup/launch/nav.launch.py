@@ -81,7 +81,7 @@ def generate_launch_description():
         DeclareLaunchArgument("render_engine", default_value="ogre"),
         DeclareLaunchArgument("realistic_sim", default_value="false"),
         DeclareLaunchArgument("sim_seed", default_value="42"),
-        DeclareLaunchArgument("use_clue_vision", default_value="false"),
+        DeclareLaunchArgument("use_clue_vision", default_value="true"),
         DeclareLaunchArgument("illumination_preprocess", default_value="true"),
         sim,
         vision,

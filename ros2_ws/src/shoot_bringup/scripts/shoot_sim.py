@@ -269,9 +269,9 @@ class ShootRequestLogger(Node):
         if target_id == 0:
             return "ring", -1, (-1.10, -1.40), 0.26, 0.45
         if target_id in ROTATING_TAGS:
-            return "rotating", 1, (0.0, -1.00), None, 0.07
+            return "rotating", 1, (0.0, -1.00), None, 0.05
         if target_id in range(6, 9):
-            return "moving", 2, (1.10, -1.00), 0.26, 0.07
+            return "moving", 2, (1.10, -1.00), 0.26, 0.05
         return None
 
     def _state_elapsed(self):

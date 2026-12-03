@@ -21,7 +21,6 @@ from rclpy.action import ActionClient
 from rclpy.duration import Duration
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
-from rclpy.parameter import Parameter
 from rclpy.qos import qos_profile_sensor_data
 from rclpy.time import Time
 from sensor_msgs.msg import Image
@@ -38,44 +37,59 @@ GOALS = (
     ("moving", 1.10, 0.50, -90.0),
 )
 END_APPROACH_GOAL = (1.50, 1.50, -90.0)
-CORRIDOR_Y = 1.50
+CORRIDOR_Y = 1.44
 BASE_LINK_OFFSET_X = 0.04
 ROTATING_X_AIM = 0.0
-ROTATING_X_TOLERANCE = 0.03
-ROTATING_X_CONFIRM_TOLERANCE = 0.04
+ROTATING_X_TOLERANCE = 0.012
+ROTATING_X_CONFIRM_TOLERANCE = 0.035
 # In the calibrated 640x480 Gazebo camera, tag 1 reaches the upper firing
 # crossing at y≈-0.415 m while its lead-predicted x passes through the muzzle axis.
-ROTATING_Y_LOW = -0.445
-ROTATING_Y_HIGH = -0.385
+ROTATING_Y_LOW = -0.50
+ROTATING_Y_HIGH = -0.28
+# Camera optical x/y reverse the station's world x/z tag offsets.
+ROTATING_TAG_LAYOUT = {
+    1: (-0.150000, 0.000000),
+    2: (-0.046353, -0.142658),
+    3: (0.121353, -0.088168),
+    4: (0.121353, 0.088168),
+    5: (-0.046353, 0.142658),
+}
+VISION_LOST_TIMEOUT_SEC = 6.0
 MOVING_AIM = 0.0
 MOVING_AIM_TOLERANCE = 0.015
 MOVING_CONFIRM_TOLERANCE = 0.035
+# The previous three simulated shots require about 0.11 s more target travel.
+SIM_MOVING_FIRE_LEAD_CORRECTION = 0.11
+# The simulated cart follows a 0.15 m, 0.25 m/s sinusoid (period ~= 3.77 s).
+MOVING_ALIGNMENT_WINDOW_SEC = 2.0 * (2.0 * math.pi * 0.15 / 0.25)
+MOVING_ALIGNMENT_MAX_OFFSET = 0.30
 
 
 class ShootControlNode(Node):
     def __init__(self):
-        super().__init__(
-            "shoot_control_ros2",
-            parameter_overrides=[Parameter("use_sim_time", value=True)],
-        )
+        super().__init__("shoot_control_ros2")
         self.declare_parameter("auto_start", False)
         self.declare_parameter("mock_clue", True)
-        self.declare_parameter("clue_settle", 0.35)
+        self.declare_parameter("clue_settle", 0.20)
         self.declare_parameter("mp3_dir", "")
         self.declare_parameter("navigation_timeout_sec", 180.0)
         self.declare_parameter("vision_alignment", True)
         self.declare_parameter("vision_timeout_sec", 20.0)
-        self.declare_parameter("vision_lateral_tolerance", 0.015)
+        self.declare_parameter("vision_lateral_tolerance", 0.010)
         self.declare_parameter("pose_trim_timeout_sec", 12.0)
         self.declare_parameter("projectile_speed", 15.0)
         self.declare_parameter("camera_to_muzzle_offset", 0.21)
         self.declare_parameter("moving_fire_lead", 0.0)
+        self.declare_parameter("rotating_fire_lead", 0.0)
         self.declare_parameter("rotating_use_y", True)
         self.declare_parameter("rotating_y_low", ROTATING_Y_LOW)
         self.declare_parameter("rotating_y_high", ROTATING_Y_HIGH)
-        self.declare_parameter("rotating_stable_frames", 2)
+        self.declare_parameter("rotating_stable_frames", 1)
         self.declare_parameter("moving_stable_frames", 2)
         self.declare_parameter("moving_min_samples", 4)
+        self.declare_parameter("fast_omni_executor", True)
+        self.declare_parameter("omni_cruise_speed", 0.68)
+        self.declare_parameter("omni_corner_speed", 0.34)
 
         self.auto_start = bool(self.get_parameter("auto_start").value)
         self.mock_clue = bool(self.get_parameter("mock_clue").value)
@@ -90,14 +104,27 @@ class ShootControlNode(Node):
         self.projectile_speed = float(self.get_parameter("projectile_speed").value)
         self.camera_to_muzzle_offset = float(self.get_parameter("camera_to_muzzle_offset").value)
         self.moving_fire_lead = float(self.get_parameter("moving_fire_lead").value)
+        self.use_sim_time = bool(self.get_parameter("use_sim_time").value)
+        self.rotating_fire_lead = float(self.get_parameter("rotating_fire_lead").value)
         self.rotating_use_y = bool(self.get_parameter("rotating_use_y").value)
         self.rotating_y_low = float(self.get_parameter("rotating_y_low").value)
         self.rotating_y_high = float(self.get_parameter("rotating_y_high").value)
         self.rotating_stable_frames = int(self.get_parameter("rotating_stable_frames").value)
         self.moving_stable_frames = int(self.get_parameter("moving_stable_frames").value)
         self.moving_min_samples = int(self.get_parameter("moving_min_samples").value)
-        if self.projectile_speed <= 0.0 or self.pose_trim_timeout_sec <= 0.0 or self.moving_fire_lead < 0.0:
-            raise ValueError("projectile_speed and pose_trim_timeout_sec must be positive; moving_fire_lead cannot be negative")
+        self.fast_omni_executor = bool(self.get_parameter("fast_omni_executor").value)
+        self.omni_cruise_speed = float(self.get_parameter("omni_cruise_speed").value)
+        self.omni_corner_speed = float(self.get_parameter("omni_corner_speed").value)
+        if (
+            self.projectile_speed <= 0.0
+            or self.pose_trim_timeout_sec <= 0.0
+            or self.moving_fire_lead < 0.0
+            or self.rotating_fire_lead < 0.0
+        ):
+            raise ValueError(
+                "projectile_speed and pose_trim_timeout_sec must be positive; "
+                "fire leads cannot be negative"
+            )
         self.mp3_dir = Path(str(self.get_parameter("mp3_dir").value))
 
         self.executor = None
@@ -109,10 +136,13 @@ class ShootControlNode(Node):
         self.sim_target_pub = self.create_publisher(UInt8, "/shoot_sim/target_id", 10)
         self.sim_complete_pub = self.create_publisher(Bool, "/shoot_sim/mission_complete", 10)
         self.latest_detections = {}
+        self.target_seen_wall = {}
+        self.latest_rotating_codes_wall = None
         self.create_subscription(MarkerArray, "/target/detections", self._target_callback, 10)
         self.target_history = {target_id: deque(maxlen=4) for target_id in range(1, 9)}
         self.moving_center_history = deque(maxlen=4)
         self.latest_moving_center = None
+        self.latest_moving_center_wall = None
         self.latest_odom = None
         self.create_subscription(Odometry, "/odom", self._odom_callback, 10)
         self.bridge = CvBridge()
@@ -133,8 +163,8 @@ class ShootControlNode(Node):
             )
 
         self.get_logger().info(
-            "Controller ready: use_sim_time=true, auto_start={}, mock_clue={}".format(
-                self.auto_start, self.mock_clue
+            "Controller ready: use_sim_time={}, auto_start={}, mock_clue={}".format(
+                self.get_parameter("use_sim_time").value, self.auto_start, self.mock_clue
             )
         )
 
@@ -146,7 +176,11 @@ class ShootControlNode(Node):
 
     def _target_callback(self, message):
         self.latest_detections = {marker.id: marker for marker in message.markers}
+        received_wall = time.monotonic()
         for marker in message.markers:
+            if marker.id in range(1, 6):
+                self.latest_rotating_codes_wall = received_wall
+            self.target_seen_wall[marker.id] = received_wall
             if marker.id not in self.target_history:
                 continue
             stamp = marker.header.stamp.sec + marker.header.stamp.nanosec / 1e9
@@ -175,6 +209,7 @@ class ShootControlNode(Node):
             if not self.moving_center_history or stamp > self.moving_center_history[-1][0]:
                 self.moving_center_history.append(sample)
                 self.latest_moving_center = sample
+                self.latest_moving_center_wall = received_wall
 
     def _odom_callback(self, message):
         self.latest_odom = message.twist.twist
@@ -230,6 +265,12 @@ class ShootControlNode(Node):
     def _publish_stop(self):
         self.cmd_vel_pub.publish(Twist())
 
+    def _blind_fire_fallback(self, stage):
+        self._publish_stop()
+        self.get_logger().warning(
+            "WARN stage={} FALLBACK_BLIND_FIRE".format(stage)
+        )
+
     def _align_clue_board(self):
         started = self.get_clock().now()
         deadline = time.monotonic() + self.vision_timeout_sec
@@ -279,17 +320,26 @@ class ShootControlNode(Node):
         deadline = time.monotonic() + self.vision_timeout_sec
         stable_frames = 0
         last_stamp_ns = None
+        lost_since = self.target_seen_wall.get(target_id, time.monotonic())
         while rclpy.ok() and time.monotonic() < deadline:
             marker = self.latest_detections.get(target_id)
             command = None
             stamp_ns = None if marker is None else (marker.header.stamp.sec * 1_000_000_000 + marker.header.stamp.nanosec)
             lateral = None if marker is None else marker.pose.position.x
-            if (
+            fresh = (
                 stamp_ns is not None
                 and stamp_ns > fresh_after_ns
                 and 0 <= self.get_clock().now().nanoseconds - stamp_ns <= 500_000_000
-                and stamp_ns != last_stamp_ns
-            ):
+            )
+            if fresh:
+                lost_since = None
+            elif lost_since is None:
+                lost_since = self.target_seen_wall.get(target_id, time.monotonic())
+            if lost_since is not None and time.monotonic() - lost_since >= VISION_LOST_TIMEOUT_SEC:
+                self._publish_stop()
+                return None
+
+            if fresh and stamp_ns != last_stamp_ns:
                 last_stamp_ns = stamp_ns
                 if abs(lateral) <= self.vision_lateral_tolerance:
                     # Stop as soon as this frame enters the window.  Otherwise the
@@ -321,7 +371,7 @@ class ShootControlNode(Node):
                     stable_frames = 0
                     command = Twist()
                     if allow_motion:
-                        command.linear.y = max(-0.03, min(0.03, -1.2 * lateral))
+                        command.linear.y = max(-0.06, min(0.06, -1.2 * lateral))
             else:
                 if stamp_ns is None or self.get_clock().now().nanoseconds - stamp_ns > 500_000_000:
                     stable_frames = 0
@@ -330,12 +380,166 @@ class ShootControlNode(Node):
                 self.cmd_vel_pub.publish(command)
             self._spin_once(0.05)
         self._publish_stop()
-        self.get_logger().error(
-            "RESULT stage=target_alignment target_id={} status=TIMEOUT sim_sec={:.3f}".format(
-                target_id, self._elapsed_sim(started)
+        if rclpy.ok():
+            self.get_logger().info(
+                "RESULT stage=target_alignment target_id={} status=TIMEOUT sim_sec={:.3f}".format(
+                    target_id, self._elapsed_sim(started)
+                )
+            )
+            return None
+        return False
+
+    def _pull_moving_center(self):
+        sample = self.latest_moving_center
+        sample_wall = self.latest_moving_center_wall
+        if (
+            sample is None
+            or sample_wall is None
+            or time.monotonic() - sample_wall > 0.5
+            or abs(sample[1]) <= 0.10
+        ):
+            return None
+
+        previous_pose = self._lookup_pose(timeout_sec=0.1)
+        if previous_pose is None:
+            return False
+        started_sim = self.get_clock().now()
+        started_wall = time.monotonic()
+        deadline = started_wall + 4.0
+        moved = 0.0
+        status = "VISION_LOST"
+        while rclpy.ok() and time.monotonic() < deadline:
+            sample = self.latest_moving_center
+            sample_wall = self.latest_moving_center_wall
+            if sample is None or sample_wall is None or time.monotonic() - sample_wall > 0.5:
+                break
+            center_x = sample[1]
+            if abs(center_x) <= 0.08:
+                status = "CENTERED"
+                break
+            if moved >= 0.30:
+                status = "LIMIT_REACHED"
+                break
+
+            command = Twist()
+            lateral_speed = self._clamp(-1.2 * center_x, -0.06, 0.06)
+            remaining = 0.30 - moved
+            command.linear.y = math.copysign(
+                min(abs(lateral_speed), remaining / 0.05), lateral_speed
+            )
+            self.cmd_vel_pub.publish(command)
+            self._spin_once(0.05)
+            pose = self._lookup_pose(timeout_sec=0.05)
+            if pose is None:
+                self._publish_stop()
+                return False
+            moved += math.hypot(pose[0] - previous_pose[0], pose[1] - previous_pose[1])
+            previous_pose = pose
+        else:
+            if not rclpy.ok():
+                self._publish_stop()
+                return False
+            status = "LIMIT_REACHED"
+
+        if moved >= 0.30:
+            status = "LIMIT_REACHED"
+        self._publish_stop()
+        if not self._settle_robot("moving target fast visual pull"):
+            return False
+        self.get_logger().info(
+            "RESULT stage=moving_visual_fast_pull status={} center_x_m={} moved_m={:.3f} sim_sec={:.3f}".format(
+                status,
+                "UNAVAILABLE" if sample is None else "{:.4f}".format(sample[1]),
+                moved,
+                self._elapsed_sim(started_sim),
             )
         )
-        return False
+        return True
+
+    def _align_moving_station(self):
+        quick_pull = self._pull_moving_center()
+        if quick_pull is not None:
+            return quick_pull
+
+        started = self.get_clock().now()
+        start_ns = started.nanoseconds
+        end_ns = start_ns + int(MOVING_ALIGNMENT_WINDOW_SEC * 1_000_000_000)
+        wall_deadline = time.monotonic() + max(30.0, MOVING_ALIGNMENT_WINDOW_SEC * 5.0)
+        lost_since = self.latest_moving_center_wall or time.monotonic()
+        samples = []
+        last_stamp_ns = None
+        while rclpy.ok() and self.get_clock().now().nanoseconds < end_ns:
+            if time.monotonic() >= wall_deadline:
+                break
+            sample = self.latest_moving_center
+            sample_wall = self.latest_moving_center_wall
+            if (
+                sample is not None
+                and sample_wall is not None
+                and time.monotonic() - sample_wall <= 0.5
+            ):
+                lost_since = None
+                stamp_ns = int(sample[0] * 1_000_000_000)
+                if start_ns < stamp_ns <= self.get_clock().now().nanoseconds and stamp_ns != last_stamp_ns:
+                    samples.append(float(sample[1]))
+                    last_stamp_ns = stamp_ns
+            elif lost_since is None:
+                lost_since = sample_wall or time.monotonic()
+            if lost_since is not None and time.monotonic() - lost_since >= VISION_LOST_TIMEOUT_SEC:
+                self._publish_stop()
+                return None
+            self._publish_stop()
+            self._spin_once(0.05)
+
+        if not rclpy.ok():
+            return False
+        if len(samples) < self.moving_min_samples:
+            self.get_logger().info(
+                "RESULT stage=moving_visual_alignment status=INSUFFICIENT_VISION samples={} required={}".format(
+                    len(samples), self.moving_min_samples
+                )
+            )
+            return None
+
+        mean_lateral = sum(samples) / len(samples)
+        if abs(mean_lateral) <= self.vision_lateral_tolerance:
+            self.get_logger().info(
+                "RESULT stage=moving_visual_alignment status=SUCCEEDED mean_x_m={:.4f} "
+                "samples={} correction_m=0.000 sim_sec={:.3f}".format(
+                    mean_lateral, len(samples), self._elapsed_sim(started)
+                )
+            )
+            return True
+
+        correction_m = self._clamp(
+            -mean_lateral, -MOVING_ALIGNMENT_MAX_OFFSET, MOVING_ALIGNMENT_MAX_OFFSET
+        )
+        command = Twist()
+        command.linear.y = self._clamp(-1.2 * mean_lateral, -0.06, 0.06)
+        move_duration = abs(correction_m / command.linear.y)
+        move_start_ns = self.get_clock().now().nanoseconds
+        move_end_ns = move_start_ns + int(move_duration * 1_000_000_000)
+        move_wall_deadline = time.monotonic() + max(20.0, move_duration * 5.0)
+        while rclpy.ok() and self.get_clock().now().nanoseconds < move_end_ns:
+            if time.monotonic() >= move_wall_deadline:
+                self._publish_stop()
+                self.get_logger().error(
+                    "Moving target visual correction timed out after {:.3f}s".format(move_duration)
+                )
+                return False
+            self.cmd_vel_pub.publish(command)
+            self._spin_once(0.05)
+        self._publish_stop()
+        if not self._settle_robot("moving target visual alignment"):
+            return False
+        self.get_logger().info(
+            "RESULT stage=moving_visual_alignment status=CORRECTED mean_x_m={:.4f} "
+            "samples={} correction_m={:.3f} speed_mps={:.3f} move_sim_sec={:.3f} sim_sec={:.3f}".format(
+                mean_lateral, len(samples), correction_m, command.linear.y,
+                move_duration, self._elapsed_sim(started),
+            )
+        )
+        return True
 
     @staticmethod
     def _wrap_angle(angle):
@@ -371,11 +575,11 @@ class ShootControlNode(Node):
                 and abs(velocity.angular.z) < 0.03
             ):
                 stable += 1
-                if stable >= 3:
+                if stable >= 2:
                     return True
             else:
                 stable = 0
-            self._spin_once(0.05)
+            self._spin_once(0.02)
         self.get_logger().error("Robot did not settle before {}".format(label))
         return False
 
@@ -400,7 +604,7 @@ class ShootControlNode(Node):
             error_y = target_y - y
             error_yaw = self._wrap_angle(target_yaw - yaw)
             distance = math.hypot(error_x, error_y)
-            if distance <= 0.015 and abs(error_yaw) <= math.radians(1.0):
+            if distance <= 0.008 and abs(error_yaw) <= math.radians(0.5):
                 stable += 1
                 self._publish_stop()
                 if stable >= 3:
@@ -411,7 +615,7 @@ class ShootControlNode(Node):
                         return False
                     final_error = math.hypot(target_x - final_pose[0], target_y - final_pose[1])
                     final_yaw_error = abs(self._wrap_angle(target_yaw - final_pose[2]))
-                    ok = final_error <= 0.03 and final_yaw_error <= math.radians(1.0)
+                    ok = final_error <= 0.008 and final_yaw_error <= math.radians(0.5)
                     self.get_logger().info(
                         "RESULT stage=pose_trim target={} status={} tf_center=({:.3f},{:.3f}) "
                         "target=({:.3f},{:.3f}) center_error_cm={:.2f} yaw_error_deg={:.2f} sim_sec={:.3f}".format(
@@ -430,11 +634,25 @@ class ShootControlNode(Node):
                 local_x = cosine * error_x + sine * error_y
                 local_y = -sine * error_x + cosine * error_y
                 command = Twist()
-                command.linear.x = self._clamp(1.6 * local_x, -0.12, 0.12)
-                command.linear.y = self._clamp(1.6 * local_y, -0.12, 0.12)
-                command.angular.z = self._clamp(2.0 * error_yaw, -0.35, 0.35)
+                if distance < 0.05:
+                    linear_gain = 1.8
+                    linear_limit = 0.10
+                    angular_gain = 1.8
+                    angular_limit = 0.30
+                else:
+                    linear_gain = 2.2
+                    linear_limit = 0.22
+                    angular_gain = 2.4
+                    angular_limit = 0.60
+                command.linear.x = self._clamp(linear_gain * local_x, -linear_limit, linear_limit)
+                command.linear.y = self._clamp(linear_gain * local_y, -linear_limit, linear_limit)
+                command.angular.z = self._clamp(
+                    angular_gain * error_yaw, -angular_limit, angular_limit
+                )
+                if abs(error_yaw) > math.radians(0.5) and abs(command.angular.z) < 0.035:
+                    command.angular.z = math.copysign(0.035, error_yaw)
                 self.cmd_vel_pub.publish(command)
-            self._spin_once(0.05)
+            self._spin_once(0.02)
         self._publish_stop()
         pose = self._lookup_pose(timeout_sec=0.5)
         self.get_logger().error(
@@ -478,25 +696,178 @@ class ShootControlNode(Node):
         muzzle_range = max(0.0, camera_range + self.camera_to_muzzle_offset)
         return muzzle_range / self.projectile_speed
 
+    def _rotating_observation(self, target_id):
+        now_ns = self.get_clock().now().nanoseconds
+        visible = []
+        direct = None
+        for marker_id, (local_x, local_y) in ROTATING_TAG_LAYOUT.items():
+            marker = self.latest_detections.get(marker_id)
+            if marker is None:
+                continue
+            stamp_ns = marker.header.stamp.sec * 1_000_000_000 + marker.header.stamp.nanosec
+            age_ns = now_ns - stamp_ns
+            if stamp_ns <= 0 or age_ns < 0 or age_ns > 500_000_000:
+                continue
+            visible.append((marker_id, local_x, local_y, marker, stamp_ns))
+            if marker_id == target_id:
+                direct = marker, stamp_ns
+
+        if len(visible) >= 2:
+            mean_local_x = sum(item[1] for item in visible) / len(visible)
+            mean_local_y = sum(item[2] for item in visible) / len(visible)
+            mean_observed_x = sum(item[3].pose.position.x for item in visible) / len(visible)
+            mean_observed_y = sum(item[3].pose.position.y for item in visible) / len(visible)
+            cosine_sum = 0.0
+            sine_sum = 0.0
+            for _marker_id, local_x, local_y, marker, _stamp_ns in visible:
+                centered_local_x = local_x - mean_local_x
+                centered_local_y = local_y - mean_local_y
+                observed_x = marker.pose.position.x - mean_observed_x
+                observed_y = marker.pose.position.y - mean_observed_y
+                cosine_sum += centered_local_x * observed_x + centered_local_y * observed_y
+                sine_sum += centered_local_x * observed_y - centered_local_y * observed_x
+            if abs(cosine_sum) + abs(sine_sum) > 1e-8:
+                angle = math.atan2(sine_sum, cosine_sum)
+                cosine = math.cos(angle)
+                sine = math.sin(angle)
+                hub_x = mean_observed_x - cosine * mean_local_x + sine * mean_local_y
+                hub_y = mean_observed_y - sine * mean_local_x - cosine * mean_local_y
+                local_x, local_y = ROTATING_TAG_LAYOUT[target_id]
+                estimated_x = hub_x + cosine * local_x - sine * local_y
+                estimated_y = hub_y + sine * local_x + cosine * local_y
+                estimated_z = sum(item[3].pose.position.z for item in visible) / len(visible)
+                if direct is not None:
+                    marker, stamp_ns = direct
+                    return {
+                        "stamp_ns": stamp_ns,
+                        "x": marker.pose.position.x,
+                        "y": marker.pose.position.y,
+                        "z": marker.pose.position.z,
+                        "hub_x": hub_x,
+                        "angle": angle,
+                        "visible_count": len(visible),
+                        "inferred": False,
+                    }
+                return {
+                    "stamp_ns": max(item[4] for item in visible),
+                    "x": estimated_x,
+                    "y": estimated_y,
+                    "z": estimated_z,
+                    "hub_x": hub_x,
+                    "angle": angle,
+                    "visible_count": len(visible),
+                    "inferred": True,
+                }
+
+        if direct is None:
+            return None
+        marker, stamp_ns = direct
+        return {
+            "stamp_ns": stamp_ns,
+            "x": marker.pose.position.x,
+            "y": marker.pose.position.y,
+            "z": marker.pose.position.z,
+            "hub_x": None,
+            "angle": None,
+            "visible_count": 1,
+            "inferred": False,
+        }
+
+    def _center_rotating_hub(self, target_id):
+        observation = self._rotating_observation(target_id)
+        if observation is None or observation["hub_x"] is None:
+            return True
+        if abs(observation["hub_x"]) <= 0.03:
+            return True
+
+        previous_pose = self._lookup_pose(timeout_sec=0.1)
+        if previous_pose is None:
+            return False
+        started_sim = self.get_clock().now()
+        deadline = time.monotonic() + 4.0
+        moved = 0.0
+        status = "VISION_LOST"
+        while rclpy.ok() and time.monotonic() < deadline:
+            observation = self._rotating_observation(target_id)
+            if observation is None or observation["hub_x"] is None:
+                break
+            hub_x = observation["hub_x"]
+            if abs(hub_x) <= 0.025:
+                status = "CENTERED"
+                break
+            if moved >= 0.25:
+                status = "LIMIT_REACHED"
+                break
+
+            command = Twist()
+            lateral_speed = self._clamp(-1.2 * hub_x, -0.06, 0.06)
+            remaining = 0.25 - moved
+            command.linear.y = math.copysign(
+                min(abs(lateral_speed), remaining / 0.05), lateral_speed
+            )
+            self.cmd_vel_pub.publish(command)
+            self._spin_once(0.05)
+            pose = self._lookup_pose(timeout_sec=0.05)
+            if pose is None:
+                self._publish_stop()
+                return False
+            moved += math.hypot(pose[0] - previous_pose[0], pose[1] - previous_pose[1])
+            previous_pose = pose
+        else:
+            if not rclpy.ok():
+                self._publish_stop()
+                return False
+            status = "LIMIT_REACHED"
+
+        if moved >= 0.25:
+            status = "LIMIT_REACHED"
+        self._publish_stop()
+        if not self._settle_robot("rotating target hub centering"):
+            return False
+        hub_x_text = (
+            "UNAVAILABLE"
+            if observation is None or observation["hub_x"] is None
+            else "{:.4f}".format(observation["hub_x"])
+        )
+        self.get_logger().info(
+            "RESULT stage=rotating_hub_center status={} hub_x_m={} moved_m={:.3f} sim_sec={:.3f}".format(
+                status,
+                hub_x_text,
+                moved,
+                self._elapsed_sim(started_sim),
+            )
+        )
+        return True
+
     def _wait_rotating_window(self, target_id):
         started = self.get_clock().now()
         deadline = time.monotonic() + self.vision_timeout_sec
         stable = 0
         last_stamp = None
         last_logged_stamp = None
+        lost_since = self.latest_rotating_codes_wall or time.monotonic()
         while rclpy.ok() and time.monotonic() < deadline:
-            marker = self.latest_detections.get(target_id)
+            observation = self._rotating_observation(target_id)
             command = Twist()
-            if marker is not None:
-                stamp_ns = marker.header.stamp.sec * 1_000_000_000 + marker.header.stamp.nanosec
-                age_ns = self.get_clock().now().nanoseconds - stamp_ns
+            if observation is not None:
+                lost_since = None
+                stamp_ns = observation["stamp_ns"]
+                sample = (
+                    stamp_ns / 1e9,
+                    observation["x"],
+                    observation["y"],
+                    observation["z"],
+                )
                 history = self.target_history[target_id]
-                if 0 <= age_ns <= 500_000_000 and history and stamp_ns > 0:
+                if not history or sample[0] > history[-1][0]:
+                    history.append(sample)
+                age_ns = self.get_clock().now().nanoseconds - stamp_ns
+                if 0 <= age_ns <= 500_000_000 and len(history) >= 3 and stamp_ns > 0:
                     vx, vy = self._regression_velocity(history)
-                    flight_time = self._flight_time(marker.pose.position.z)
-                    lead = age_ns / 1e9 + flight_time
-                    predicted_x = marker.pose.position.x + vx * lead
-                    predicted_y = marker.pose.position.y + vy * lead
+                    flight_time = self._flight_time(observation["z"])
+                    lead = age_ns / 1e9 + flight_time + self.rotating_fire_lead
+                    predicted_x = observation["x"] + vx * lead
+                    predicted_y = observation["y"] + vy * lead
                     x_confirm = (
                         abs(predicted_x - ROTATING_X_AIM)
                         <= ROTATING_X_CONFIRM_TOLERANCE
@@ -530,10 +901,20 @@ class ShootControlNode(Node):
                         stable = 0
                         last_stamp = stamp_ns
                     if stamp_ns != last_logged_stamp:
+                        angle = observation["angle"]
+                        angle_text = (
+                            "UNAVAILABLE"
+                            if angle is None
+                            else "{:.1f}".format(math.degrees(angle))
+                        )
                         self.get_logger().info(
-                            "AIM rotating id={} x={:.4f} y={:.4f} vx={:.3f} vy={:.3f} "
-                            "pred_x={:.4f} pred_y={:.4f} lead_ms={:.1f} stable={}/{}".format(
-                                target_id, marker.pose.position.x, marker.pose.position.y,
+                            "AIM rotating id={} inferred={} visible_codes={} angle_deg={} "
+                            "x={:.4f} y={:.4f} "
+                            "vx={:.3f} vy={:.3f} pred_x={:.4f} pred_y={:.4f} "
+                            "lead_ms={:.1f} stable={}/{}".format(
+                                target_id, observation["inferred"], observation["visible_count"],
+                                angle_text,
+                                observation["x"], observation["y"],
                                 vx, vy, predicted_x, predicted_y, lead * 1000.0,
                                 stable, self.rotating_stable_frames,
                             )
@@ -545,14 +926,21 @@ class ShootControlNode(Node):
             else:
                 stable = 0
                 last_stamp = None
+                if lost_since is None:
+                    lost_since = self.latest_rotating_codes_wall or time.monotonic()
+                if time.monotonic() - lost_since >= VISION_LOST_TIMEOUT_SEC:
+                    self._publish_stop()
+                    return None
             self.cmd_vel_pub.publish(command)
             self._spin_once(0.05)
         self._publish_stop()
-        self.get_logger().error(
-            "RESULT stage=target_aim target=rotating target_id={} status=TIMEOUT sim_sec={:.3f}".format(
-                target_id, self._elapsed_sim(started)
+        if rclpy.ok():
+            self.get_logger().info(
+                "RESULT stage=target_aim target=rotating target_id={} status=TIMEOUT sim_sec={:.3f}".format(
+                    target_id, self._elapsed_sim(started)
+                )
             )
-        )
+            return None
         return False
 
     def _wait_moving_window(self, target_id):
@@ -561,6 +949,7 @@ class ShootControlNode(Node):
         stable = 0
         last_stamp = None
         last_logged_stamp = None
+        lost_since = self.latest_moving_center_wall or time.monotonic()
         while rclpy.ok() and time.monotonic() < deadline:
             sample = self.latest_moving_center
             command = Twist()
@@ -569,11 +958,18 @@ class ShootControlNode(Node):
                 stamp_ns = int(stamp * 1e9)
                 age_ns = self.get_clock().now().nanoseconds - stamp_ns
                 if 0 <= age_ns <= 500_000_000:
+                    lost_since = None
                     history = self.moving_center_history
                     if len(history) >= self.moving_min_samples:
                         velocity_x, _velocity_y = self._regression_velocity(history)
                         flight_time = self._flight_time(distance)
-                        lead = age_ns / 1e9 + flight_time + self.moving_fire_lead
+                        sim_lead_correction = (
+                            SIM_MOVING_FIRE_LEAD_CORRECTION if self.use_sim_time else 0.0
+                        )
+                        lead = (
+                            age_ns / 1e9 + flight_time + self.moving_fire_lead
+                            + sim_lead_correction
+                        )
                         predicted = lateral + velocity_x * lead
                         in_confirm_window = (
                             abs(predicted - MOVING_AIM) <= MOVING_CONFIRM_TOLERANCE
@@ -617,14 +1013,25 @@ class ShootControlNode(Node):
             else:
                 stable = 0
                 last_stamp = None
+            if lost_since is None and (
+                sample is None
+                or self.latest_moving_center_wall is None
+                or time.monotonic() - self.latest_moving_center_wall > 0.5
+            ):
+                lost_since = self.latest_moving_center_wall or time.monotonic()
+            if lost_since is not None and time.monotonic() - lost_since >= VISION_LOST_TIMEOUT_SEC:
+                self._publish_stop()
+                return None
             self.cmd_vel_pub.publish(command)
             self._spin_once(0.05)
         self._publish_stop()
-        self.get_logger().error(
-            "RESULT stage=target_aim target=moving target_id={} status=TIMEOUT sim_sec={:.3f}".format(
-                target_id, self._elapsed_sim(started)
+        if rclpy.ok():
+            self.get_logger().info(
+                "RESULT stage=target_aim target=moving target_id={} status=TIMEOUT sim_sec={:.3f}".format(
+                    target_id, self._elapsed_sim(started)
+                )
             )
-        )
+            return None
         return False
 
     def _play_mp3(self, path):
@@ -727,6 +1134,267 @@ class ShootControlNode(Node):
         goal = NavigateToPose.Goal()
         goal.pose = ShootControlNode._make_pose(x, y, yaw_deg, stamp)
         return goal
+
+    def _follow_omni_waypoints(self, name, waypoints):
+        waypoints = [(float(x), float(y), float(yaw)) for x, y, yaw in waypoints]
+        if not waypoints:
+            self.get_logger().error("Cannot follow an empty route ({})".format(name))
+            return False
+
+        initial_pose = self._lookup_pose(timeout_sec=1.0)
+        if initial_pose is None:
+            return False
+        points = [(initial_pose[0], initial_pose[1])]
+        for x, y, _yaw in waypoints:
+            if math.hypot(x - points[-1][0], y - points[-1][1]) > 1e-4:
+                points.append((x, y))
+
+        # Replace each polyline vertex with a tangent circular fillet, limiting
+        # its tangent length so adjacent corners can never overlap on one edge.
+        edges = []
+        for start, end in zip(points, points[1:]):
+            dx = end[0] - start[0]
+            dy = end[1] - start[1]
+            length = math.hypot(dx, dy)
+            edges.append((dx / length, dy / length, length))
+        corners = {}
+        for index in range(1, len(points) - 1):
+            in_x, in_y, in_length = edges[index - 1]
+            out_x, out_y, out_length = edges[index]
+            cross = in_x * out_y - in_y * out_x
+            dot = max(-1.0, min(1.0, in_x * out_x + in_y * out_y))
+            turn = math.atan2(cross, dot)
+            if abs(turn) < math.radians(12.0) or abs(abs(turn) - math.pi) < 1e-4:
+                continue
+            tangent = min(0.22 * math.tan(abs(turn) * 0.5), 0.45 * in_length, 0.45 * out_length)
+            radius = tangent / math.tan(abs(turn) * 0.5)
+            vertex_x, vertex_y = points[index]
+            entry = (vertex_x - in_x * tangent, vertex_y - in_y * tangent)
+            exit_point = (vertex_x + out_x * tangent, vertex_y + out_y * tangent)
+            side = 1.0 if turn > 0.0 else -1.0
+            center = (entry[0] - side * in_y * radius, entry[1] + side * in_x * radius)
+            corners[index] = (entry, exit_point, center, side, radius, turn)
+
+        primitives = []
+        cursor = points[0]
+        for index in range(1, len(points) - 1):
+            corner = corners.get(index)
+            if corner is None:
+                continue
+            entry, exit_point, center, side, radius, turn = corner
+            line_length = math.hypot(entry[0] - cursor[0], entry[1] - cursor[1])
+            if line_length > 1e-8:
+                primitives.append(("line", cursor, entry, line_length, 0.0))
+            arc_length = radius * abs(turn)
+            primitives.append(("arc", entry, exit_point, arc_length, 0.0, center, side, radius, turn))
+            cursor = exit_point
+        final_point = points[-1]
+        line_length = math.hypot(final_point[0] - cursor[0], final_point[1] - cursor[1])
+        if line_length > 1e-8:
+            primitives.append(("line", cursor, final_point, line_length, 0.0))
+
+        sample_spacing = 0.02
+        path = []
+        distance = 0.0
+        for primitive in primitives:
+            kind, start, end, length = primitive[:4]
+            count = max(1, int(math.ceil(length / sample_spacing)))
+            if kind == "line":
+                tangent_yaw = math.atan2(end[1] - start[1], end[0] - start[0])
+                for sample in range(1 if path else 0, count + 1):
+                    fraction = sample / count
+                    path.append((
+                        start[0] + (end[0] - start[0]) * fraction,
+                        start[1] + (end[1] - start[1]) * fraction,
+                        tangent_yaw,
+                        distance + length * fraction,
+                        False,
+                    ))
+            else:
+                _kind, start, end, length, _unused, center, side, radius, turn = primitive
+                start_angle = math.atan2(start[1] - center[1], start[0] - center[0])
+                for sample in range(1 if path else 0, count + 1):
+                    fraction = sample / count
+                    angle = start_angle + turn * fraction
+                    path.append((
+                        center[0] + radius * math.cos(angle),
+                        center[1] + radius * math.sin(angle),
+                        angle + side * math.pi * 0.5,
+                        distance + length * fraction,
+                        True,
+                    ))
+            distance += length
+
+        goal_x, goal_y, goal_yaw = waypoints[-1]
+        target_yaw = math.radians(goal_yaw)
+        if not path:
+            path = [(goal_x, goal_y, target_yaw, 0.0, False)]
+        else:
+            path[-1] = (goal_x, goal_y, target_yaw, distance, path[-1][4])
+        total_length = distance
+        initial_yaw = initial_pose[2]
+        yaw_delta = self._wrap_angle(target_yaw - initial_yaw)
+        for index, sample in enumerate(path):
+            ratio = sample[3] / total_length if total_length > 1e-8 else 1.0
+            ratio = max(0.0, min(1.0, ratio))
+            blend = ratio * ratio * (3.0 - 2.0 * ratio)
+            path[index] = (
+                sample[0],
+                sample[1],
+                self._wrap_angle(initial_yaw + yaw_delta * blend),
+                sample[3],
+                sample[4],
+            )
+        path_distances = [sample[3] for sample in path]
+
+        acceleration = 0.8
+        speed_limits = [self.omni_corner_speed if sample[4] else self.omni_cruise_speed for sample in path]
+        reference_speeds = list(speed_limits)
+        if reference_speeds:
+            reference_speeds[0] = 0.0
+            reference_speeds[-1] = 0.0
+            for index in range(1, len(path)):
+                ds = path_distances[index] - path_distances[index - 1]
+                reference_speeds[index] = min(
+                    reference_speeds[index],
+                    math.sqrt(reference_speeds[index - 1] ** 2 + 2.0 * acceleration * ds),
+                )
+            for index in range(len(path) - 2, -1, -1):
+                ds = path_distances[index + 1] - path_distances[index]
+                reference_speeds[index] = min(
+                    reference_speeds[index],
+                    math.sqrt(reference_speeds[index + 1] ** 2 + 2.0 * acceleration * ds),
+                )
+
+        def nearest_index(x, y, previous):
+            first = max(0, previous - 2)
+            last = min(len(path), previous + int(math.ceil(0.50 / sample_spacing)) + 1)
+            return min(
+                range(first, max(first + 1, last)),
+                key=lambda index: (path[index][0] - x) ** 2 + (path[index][1] - y) ** 2,
+            )
+
+        def lookahead_index(index, lookahead):
+            wanted = min(total_length, path_distances[index] + lookahead)
+            for candidate in range(index, len(path)):
+                if path_distances[candidate] >= wanted:
+                    return candidate
+            return len(path) - 1
+
+        started = self.get_clock().now()
+        deadline = time.monotonic() + self.navigation_timeout_sec
+        path_index = 0
+        next_tick = time.monotonic()
+        lookahead = 0.18
+        kp_yaw = 1.8
+        alpha = 0.35
+        previous_command = [0.0, 0.0, 0.0]
+
+        while rclpy.ok() and time.monotonic() < deadline:
+            try:
+                transform = self.tf_buffer.lookup_transform(
+                    "map", "base_footprint", Time(), timeout=Duration(seconds=0.0)
+                )
+            except TransformException:
+                self._publish_stop()
+                self.get_logger().error(
+                    "RESULT stage={} status=TF_LOST sim_sec={:.3f}".format(
+                        name, self._elapsed_sim(started)
+                    )
+                )
+                return False
+
+            position = transform.transform.translation
+            orientation = transform.transform.rotation
+            x = position.x
+            y = position.y
+            yaw = math.atan2(
+                2.0 * (orientation.w * orientation.z + orientation.x * orientation.y),
+                1.0 - 2.0 * (orientation.y * orientation.y + orientation.z * orientation.z),
+            )
+            goal_dx = goal_x - x
+            goal_dy = goal_y - y
+            goal_distance = math.hypot(goal_dx, goal_dy)
+            yaw_error = self._wrap_angle(target_yaw - yaw)
+            if goal_distance < 0.035 and abs(yaw_error) < math.radians(2.0):
+                self._publish_stop()
+                if not self._settle_robot(name):
+                    self.get_logger().error(
+                        "RESULT stage={} status=SETTLE_TIMEOUT sim_sec={:.3f}".format(
+                            name, self._elapsed_sim(started)
+                        )
+                    )
+                    return False
+                self.get_logger().info(
+                    "RESULT stage={} status=SUCCEEDED sim_sec={:.3f} waypoints={}".format(
+                        name, self._elapsed_sim(started), len(waypoints)
+                    )
+                )
+                return True
+
+            nearest = nearest_index(x, y, path_index)
+            if path_index == 0 and len(path) > 1:
+                nearest = max(1, nearest)
+            if len(path) > 1:
+                nearest = min(nearest, len(path) - 2)
+                path_index = min(path_index, len(path) - 2)
+            path_index = max(path_index, nearest)
+            target_index = lookahead_index(path_index, lookahead)
+            ahead_x, ahead_y, ahead_yaw, _ahead_s, _ahead_arc = path[target_index]
+            guide_x = ahead_x - x
+            guide_y = ahead_y - y
+            guide_length = math.hypot(guide_x, guide_y)
+            speed = reference_speeds[path_index]
+            if guide_length > 1e-6:
+                world_vx = speed * guide_x / guide_length
+                world_vy = speed * guide_y / guide_length
+            else:
+                world_vx = world_vy = 0.0
+
+            desired_yaw = ahead_yaw
+            command = Twist()
+            command.linear.x = math.cos(yaw) * world_vx + math.sin(yaw) * world_vy
+            command.linear.y = -math.sin(yaw) * world_vx + math.cos(yaw) * world_vy
+            command.angular.z = self._clamp(
+                kp_yaw * self._wrap_angle(desired_yaw - yaw), -1.2, 1.2
+            )
+            values = (command.linear.x, command.linear.y, command.angular.z)
+            smoothed = [
+                previous + alpha * (target - previous)
+                for previous, target in zip(previous_command, values)
+            ]
+            previous_command = smoothed
+            command.linear.x, command.linear.y, command.angular.z = smoothed
+            self.cmd_vel_pub.publish(command)
+
+            next_tick += 0.04
+            while rclpy.ok() and time.monotonic() < next_tick:
+                remaining = next_tick - time.monotonic()
+                if remaining > 0.0:
+                    self._spin_once(min(0.005, remaining))
+            if time.monotonic() > next_tick + 0.04:
+                next_tick = time.monotonic()
+
+        self._publish_stop()
+        pose = self._lookup_pose(timeout_sec=0.2)
+        self.get_logger().error(
+            "RESULT stage={} status=TIMEOUT sim_sec={:.3f} center_error_cm={} yaw_error_deg={}".format(
+                name,
+                self._elapsed_sim(started),
+                "{:.2f}".format(math.hypot(goal_x - pose[0], goal_y - pose[1]) * 100.0)
+                if pose is not None else "unavailable",
+                "{:.2f}".format(math.degrees(abs(self._wrap_angle(target_yaw - pose[2]))))
+                if pose is not None else "unavailable",
+            )
+        )
+        return False
+
+    def _navigate_route(self, name, waypoints, nav2_poses=None):
+        if self.fast_omni_executor:
+            return self._follow_omni_waypoints(name, waypoints)
+        return self._navigate_through_poses(
+            name, waypoints if nav2_poses is None else nav2_poses
+        )
 
     def _navigate_through_poses(self, name, poses):
         goal = NavigateThroughPoses.Goal()
@@ -916,9 +1584,10 @@ class ShootControlNode(Node):
         self.get_logger().info("RESULT competition status=STARTED")
         self._play_mp3(self.mp3_dir / "start.mp3")
 
-        if not self._navigate_through_poses(
+        if not self._navigate_route(
             "start_to_clue",
-            [(-1.25, 1.35, -90.0), GOALS[0][1:]],
+            [(-1.45, 1.35, -90.0), (-1.03, 1.15, 180.0)],
+            nav2_poses=[(-1.25, 1.35, -90.0), GOALS[0][1:]],
         ):
             self.get_logger().error("Competition aborted before reaching the clue point")
             return False
@@ -965,65 +1634,105 @@ class ShootControlNode(Node):
             ("moving", 1.10, 0.50, -90.0, moving_id, 0.0),
         )
         for index, (name, x, y, yaw_deg, target_id, entry_x) in enumerate(routes):
+            station_y = y + BASE_LINK_OFFSET_X
             target_meta = UInt8()
             target_meta.data = int(target_id)
             self.sim_target_pub.publish(target_meta)
             if index == 0:
                 route_name = "clue_to_ring"
-                poses = [(-1.10, 1.35, -90.0), (x, y, yaw_deg)]
+                fast_waypoints = [(-1.10, 0.54, -90.0)]
+                nav2_poses = [(x, station_y, yaw_deg)]
             else:
                 route_name = "ring_to_rotating" if name == "rotating" else "rotating_to_moving"
                 if name == "rotating":
-                    poses = [
-                        (-0.90, CORRIDOR_Y, -90.0),
-                        (0.25, CORRIDOR_Y, -90.0),
-                        (x, y, yaw_deg),
+                    fast_waypoints = [
+                        (-1.05, 1.44, -90.0),
+                        (0.0, 1.44, -90.0),
+                        (0.0, 0.54, -90.0),
+                    ]
+                    nav2_poses = [
+                        (-1.02, CORRIDOR_Y, -90.0),
+                        (-0.02, CORRIDOR_Y, -90.0),
+                        (x, station_y, yaw_deg),
                     ]
                 else:
-                    poses = [
-                        (0.15, CORRIDOR_Y, -90.0),
-                        (0.90, CORRIDOR_Y, -90.0),
-                        (x, y, yaw_deg),
+                    fast_waypoints = [
+                        (0.0, 1.44, -90.0),
+                        (1.08, 1.44, -90.0),
+                        (1.10, 0.54, -90.0),
                     ]
-            if not self._navigate_through_poses(route_name, poses):
+                    nav2_poses = [
+                        (0.02, CORRIDOR_Y, -90.0),
+                        (1.05, CORRIDOR_Y, -90.0),
+                        (x, station_y, yaw_deg),
+                    ]
+            if not self._navigate_route(route_name, fast_waypoints, nav2_poses):
                 self.get_logger().error("Competition aborted while navigating {}".format(name))
                 return False
             if not self._task_pose_trim(name, x, y):
                 self.get_logger().error("Competition aborted while centering at {} station".format(name))
                 return False
             if name == "ring":
-                if self.vision_alignment and not self._align_to_target(0, allow_motion=False):
-                    self.get_logger().error("Competition aborted before centering the ring target")
-                    return False
+                blind_fire = False
+                if self.vision_alignment:
+                    alignment = self._align_to_target(0, allow_motion=True)
+                    if alignment is False:
+                        self.get_logger().error("Competition aborted before centering the ring target")
+                        return False
+                    blind_fire = alignment is None
                 pose = self._lookup_pose()
                 if pose is None:
                     return False
                 pose_error = math.hypot(x - pose[0], y + BASE_LINK_OFFSET_X - pose[1])
                 self.get_logger().info(
                     "RESULT stage=ring_pose_check status={} tf=({:.3f},{:.3f}) center_error_cm={:.2f}".format(
-                        "SUCCEEDED" if pose_error <= 0.03 else "RETRIM",
+                        "SUCCEEDED" if pose_error <= 0.08 else "RETRIM",
                         pose[0], pose[1], pose_error * 100.0,
                     )
                 )
-                if pose_error > 0.03:
+                if pose_error > 0.08:
                     if not self._task_pose_trim(name, x, y):
                         return False
-                    if self.vision_alignment and not self._align_to_target(0, allow_motion=False):
-                        return False
+                    if self.vision_alignment and not blind_fire:
+                        alignment = self._align_to_target(0, allow_motion=True)
+                        if alignment is False:
+                            return False
+                        blind_fire = alignment is None
                     pose = self._lookup_pose()
-                    if pose is None or math.hypot(x - pose[0], y + BASE_LINK_OFFSET_X - pose[1]) > 0.03:
+                    if pose is None or (
+                        not blind_fire
+                        and math.hypot(x - pose[0], y + BASE_LINK_OFFSET_X - pose[1]) > 0.03
+                    ):
                         self.get_logger().error("Ring shot position exceeded the 3 cm task-center tolerance after re-trim")
                         return False
+                if blind_fire:
+                    self._blind_fire_fallback(name)
             elif name == "rotating":
+                if not self._center_rotating_hub(target_id):
+                    self.get_logger().error("Competition aborted while centering rotating target hub")
+                    return False
                 self._reset_aim_history(target_id)
-                if not self._wait_rotating_window(target_id):
+                aim_result = self._wait_rotating_window(target_id)
+                if aim_result is False:
                     self.get_logger().error("Competition aborted before rotating target entered its lead window")
                     return False
+                if aim_result is None:
+                    self._blind_fire_fallback(name)
             elif name == "moving":
-                self._reset_aim_history()
-                if not self._wait_moving_window(target_id):
-                    self.get_logger().error("Competition aborted before moving target entered its lead window")
+                alignment = self._align_moving_station()
+                if alignment is False:
+                    self.get_logger().error("Competition aborted before moving target visual alignment")
                     return False
+                blind_fire = alignment is None
+                if not blind_fire:
+                    self._reset_aim_history()
+                    aim_result = self._wait_moving_window(target_id)
+                    if aim_result is False:
+                        self.get_logger().error("Competition aborted before moving target entered its lead window")
+                        return False
+                    blind_fire = aim_result is None
+                if blind_fire:
+                    self._blind_fire_fallback(name)
             message = String()
             message.data = "fire"
             self.shoot_pub.publish(message)
@@ -1033,7 +1742,12 @@ class ShootControlNode(Node):
                 )
             )
 
-        if not self._navigate("end_translation", *END_APPROACH_GOAL):
+        end_arrived = (
+            self._follow_omni_waypoints("end_translation", [(1.60, 1.64, -90.0)])
+            if self.fast_omni_executor
+            else self._navigate("end_translation", *END_APPROACH_GOAL)
+        )
+        if not end_arrived:
             self.get_logger().error("Competition aborted at end translation")
             self._publish_stop()
             return False

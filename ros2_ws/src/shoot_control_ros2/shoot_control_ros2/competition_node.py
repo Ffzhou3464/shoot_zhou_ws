@@ -1149,58 +1149,146 @@ class ShootControlNode(Node):
             if math.hypot(x - points[-1][0], y - points[-1][1]) > 1e-4:
                 points.append((x, y))
 
-        segments = []
-        cumulative = [0.0]
-        for index in range(len(points) - 1):
-            x0, y0 = points[index]
-            x1, y1 = points[index + 1]
-            dx = x1 - x0
-            dy = y1 - y0
+        # Replace each polyline vertex with a tangent circular fillet, limiting
+        # its tangent length so adjacent corners can never overlap on one edge.
+        edges = []
+        for start, end in zip(points, points[1:]):
+            dx = end[0] - start[0]
+            dy = end[1] - start[1]
             length = math.hypot(dx, dy)
-            segments.append((x0, y0, dx / length, dy / length, length))
-            cumulative.append(cumulative[-1] + length)
-        total_length = cumulative[-1]
-
-        corner_positions = []
+            edges.append((dx / length, dy / length, length))
+        corners = {}
         for index in range(1, len(points) - 1):
-            before = segments[index - 1]
-            after = segments[index]
-            cross = before[2] * after[3] - before[3] * after[2]
-            dot = before[2] * after[2] + before[3] * after[3]
-            if abs(math.atan2(cross, dot)) >= math.radians(12.0):
-                corner_positions.append(cumulative[index])
+            in_x, in_y, in_length = edges[index - 1]
+            out_x, out_y, out_length = edges[index]
+            cross = in_x * out_y - in_y * out_x
+            dot = max(-1.0, min(1.0, in_x * out_x + in_y * out_y))
+            turn = math.atan2(cross, dot)
+            if abs(turn) < math.radians(12.0) or abs(abs(turn) - math.pi) < 1e-4:
+                continue
+            tangent = min(0.22 * math.tan(abs(turn) * 0.5), 0.45 * in_length, 0.45 * out_length)
+            radius = tangent / math.tan(abs(turn) * 0.5)
+            vertex_x, vertex_y = points[index]
+            entry = (vertex_x - in_x * tangent, vertex_y - in_y * tangent)
+            exit_point = (vertex_x + out_x * tangent, vertex_y + out_y * tangent)
+            side = 1.0 if turn > 0.0 else -1.0
+            center = (entry[0] - side * in_y * radius, entry[1] + side * in_x * radius)
+            corners[index] = (entry, exit_point, center, side, radius, turn)
 
-        def point_at(distance):
-            if not segments:
-                return points[-1]
-            for index, segment in enumerate(segments):
-                x0, y0, ux, uy, length = segment
-                if distance <= cumulative[index + 1]:
-                    offset = max(0.0, min(length, distance - cumulative[index]))
-                    return x0 + ux * offset, y0 + uy * offset
-            return points[-1]
+        primitives = []
+        cursor = points[0]
+        for index in range(1, len(points) - 1):
+            corner = corners.get(index)
+            if corner is None:
+                continue
+            entry, exit_point, center, side, radius, turn = corner
+            line_length = math.hypot(entry[0] - cursor[0], entry[1] - cursor[1])
+            if line_length > 1e-8:
+                primitives.append(("line", cursor, entry, line_length, 0.0))
+            arc_length = radius * abs(turn)
+            primitives.append(("arc", entry, exit_point, arc_length, 0.0, center, side, radius, turn))
+            cursor = exit_point
+        final_point = points[-1]
+        line_length = math.hypot(final_point[0] - cursor[0], final_point[1] - cursor[1])
+        if line_length > 1e-8:
+            primitives.append(("line", cursor, final_point, line_length, 0.0))
 
-        def project(index, x, y):
-            x0, y0, ux, uy, length = segments[index]
-            along = max(0.0, min(length, (x - x0) * ux + (y - y0) * uy))
-            foot_x = x0 + ux * along
-            foot_y = y0 + uy * along
-            cross_track = math.hypot(x - foot_x, y - foot_y)
-            return along, foot_x, foot_y, cross_track
+        sample_spacing = 0.02
+        path = []
+        distance = 0.0
+        for primitive in primitives:
+            kind, start, end, length = primitive[:4]
+            count = max(1, int(math.ceil(length / sample_spacing)))
+            if kind == "line":
+                tangent_yaw = math.atan2(end[1] - start[1], end[0] - start[0])
+                for sample in range(1 if path else 0, count + 1):
+                    fraction = sample / count
+                    path.append((
+                        start[0] + (end[0] - start[0]) * fraction,
+                        start[1] + (end[1] - start[1]) * fraction,
+                        tangent_yaw,
+                        distance + length * fraction,
+                        False,
+                    ))
+            else:
+                _kind, start, end, length, _unused, center, side, radius, turn = primitive
+                start_angle = math.atan2(start[1] - center[1], start[0] - center[0])
+                for sample in range(1 if path else 0, count + 1):
+                    fraction = sample / count
+                    angle = start_angle + turn * fraction
+                    path.append((
+                        center[0] + radius * math.cos(angle),
+                        center[1] + radius * math.sin(angle),
+                        angle + side * math.pi * 0.5,
+                        distance + length * fraction,
+                        True,
+                    ))
+            distance += length
 
         goal_x, goal_y, goal_yaw = waypoints[-1]
         target_yaw = math.radians(goal_yaw)
+        if not path:
+            path = [(goal_x, goal_y, target_yaw, 0.0, False)]
+        else:
+            path[-1] = (goal_x, goal_y, target_yaw, distance, path[-1][4])
+        total_length = distance
+        initial_yaw = initial_pose[2]
+        yaw_delta = self._wrap_angle(target_yaw - initial_yaw)
+        for index, sample in enumerate(path):
+            ratio = sample[3] / total_length if total_length > 1e-8 else 1.0
+            ratio = max(0.0, min(1.0, ratio))
+            blend = ratio * ratio * (3.0 - 2.0 * ratio)
+            path[index] = (
+                sample[0],
+                sample[1],
+                self._wrap_angle(initial_yaw + yaw_delta * blend),
+                sample[3],
+                sample[4],
+            )
+        path_distances = [sample[3] for sample in path]
+
+        acceleration = 0.8
+        speed_limits = [self.omni_corner_speed if sample[4] else self.omni_cruise_speed for sample in path]
+        reference_speeds = list(speed_limits)
+        if reference_speeds:
+            reference_speeds[0] = 0.0
+            reference_speeds[-1] = 0.0
+            for index in range(1, len(path)):
+                ds = path_distances[index] - path_distances[index - 1]
+                reference_speeds[index] = min(
+                    reference_speeds[index],
+                    math.sqrt(reference_speeds[index - 1] ** 2 + 2.0 * acceleration * ds),
+                )
+            for index in range(len(path) - 2, -1, -1):
+                ds = path_distances[index + 1] - path_distances[index]
+                reference_speeds[index] = min(
+                    reference_speeds[index],
+                    math.sqrt(reference_speeds[index + 1] ** 2 + 2.0 * acceleration * ds),
+                )
+
+        def nearest_index(x, y, previous):
+            first = max(0, previous - 2)
+            last = min(len(path), previous + int(math.ceil(0.50 / sample_spacing)) + 1)
+            return min(
+                range(first, max(first + 1, last)),
+                key=lambda index: (path[index][0] - x) ** 2 + (path[index][1] - y) ** 2,
+            )
+
+        def lookahead_index(index, lookahead):
+            wanted = min(total_length, path_distances[index] + lookahead)
+            for candidate in range(index, len(path)):
+                if path_distances[candidate] >= wanted:
+                    return candidate
+            return len(path) - 1
+
         started = self.get_clock().now()
         deadline = time.monotonic() + self.navigation_timeout_sec
-        segment_index = 0
+        path_index = 0
         next_tick = time.monotonic()
-        lookahead = 0.12
-        kp_xy = 2.6
-        kd_xy = 0.65
-        kp_yaw = 2.8
-        deceleration_distance = 0.45
-        deceleration_acceleration = 0.85
-        terminal_velocity_damping = 0.85
+        lookahead = 0.18
+        kp_yaw = 1.8
+        alpha = 0.35
+        previous_command = [0.0, 0.0, 0.0]
 
         while rclpy.ok() and time.monotonic() < deadline:
             try:
@@ -1244,90 +1332,47 @@ class ShootControlNode(Node):
                 )
                 return True
 
-            if segments:
-                while segment_index < len(segments) - 1:
-                    along, _foot_x, _foot_y, _cross_track = project(segment_index, x, y)
-                    segment_length = segments[segment_index][4]
-                    if along >= segment_length:
-                        segment_index += 1
-                    else:
-                        break
-
-                along, foot_x, foot_y, _cross_track = project(segment_index, x, y)
-                progress = cumulative[segment_index] + along
-                ahead_x, ahead_y = point_at(min(total_length, progress + lookahead))
-                guide_x = ahead_x - foot_x
-                guide_y = ahead_y - foot_y
-                guide_length = math.hypot(guide_x, guide_y)
-                if guide_length > 1e-6:
-                    tangent_x = guide_x / guide_length
-                    tangent_y = guide_y / guide_length
-                else:
-                    tangent_x = segments[segment_index][2]
-                    tangent_y = segments[segment_index][3]
-                normal_x = -tangent_y
-                normal_y = tangent_x
-                cross_error = (x - foot_x) * normal_x + (y - foot_y) * normal_y
-                in_corner = any(
-                    abs(progress - corner_s) <= 0.22
-                    for corner_s in corner_positions
-                )
+            nearest = nearest_index(x, y, path_index)
+            if path_index == 0 and len(path) > 1:
+                nearest = max(1, nearest)
+            if len(path) > 1:
+                nearest = min(nearest, len(path) - 2)
+                path_index = min(path_index, len(path) - 2)
+            path_index = max(path_index, nearest)
+            target_index = lookahead_index(path_index, lookahead)
+            ahead_x, ahead_y, ahead_yaw, _ahead_s, _ahead_arc = path[target_index]
+            guide_x = ahead_x - x
+            guide_y = ahead_y - y
+            guide_length = math.hypot(guide_x, guide_y)
+            speed = reference_speeds[path_index]
+            if guide_length > 1e-6:
+                world_vx = speed * guide_x / guide_length
+                world_vy = speed * guide_y / guide_length
             else:
-                progress = 0.0
-                tangent_x = tangent_y = 0.0
-                normal_x = normal_y = 0.0
-                cross_error = 0.0
-                in_corner = False
+                world_vx = world_vy = 0.0
 
-            speed_limit = self.omni_corner_speed if in_corner else self.omni_cruise_speed
-            odom = self.latest_odom
-            map_vx = map_vy = 0.0
-            if odom is not None:
-                body_vx = odom.linear.x
-                body_vy = odom.linear.y
-                map_vx = math.cos(yaw) * body_vx - math.sin(yaw) * body_vy
-                map_vy = math.sin(yaw) * body_vx + math.cos(yaw) * body_vy
-            if goal_distance <= deceleration_distance:
-                speed = min(
-                    speed_limit,
-                    math.sqrt(2.0 * deceleration_acceleration * goal_distance),
-                )
-                if goal_distance > 1e-6:
-                    world_vx = speed * goal_dx / goal_distance
-                    world_vy = speed * goal_dy / goal_distance
-                else:
-                    world_vx = world_vy = 0.0
-                world_vx -= terminal_velocity_damping * map_vx
-                world_vy -= terminal_velocity_damping * map_vy
-            else:
-                world_vx = speed_limit * tangent_x
-                world_vy = speed_limit * tangent_y
-                if odom is not None:
-                    normal_velocity = map_vx * normal_x + map_vy * normal_y
-                    correction = -kp_xy * cross_error - kd_xy * normal_velocity
-                    world_vx += correction * normal_x
-                    world_vy += correction * normal_y
-
-            command_speed = math.hypot(world_vx, world_vy)
-            if command_speed > speed_limit:
-                scale = speed_limit / command_speed
-                world_vx *= scale
-                world_vy *= scale
+            desired_yaw = ahead_yaw
             command = Twist()
             command.linear.x = math.cos(yaw) * world_vx + math.sin(yaw) * world_vy
             command.linear.y = -math.sin(yaw) * world_vx + math.cos(yaw) * world_vy
-            yaw_command_error = (
-                yaw_error if goal_distance <= deceleration_distance else 0.0
+            command.angular.z = self._clamp(
+                kp_yaw * self._wrap_angle(desired_yaw - yaw), -1.2, 1.2
             )
-            command.angular.z = self._clamp(kp_yaw * yaw_command_error, -1.8, 1.8)
+            values = (command.linear.x, command.linear.y, command.angular.z)
+            smoothed = [
+                previous + alpha * (target - previous)
+                for previous, target in zip(previous_command, values)
+            ]
+            previous_command = smoothed
+            command.linear.x, command.linear.y, command.angular.z = smoothed
             self.cmd_vel_pub.publish(command)
 
-            next_tick += 0.02
+            next_tick += 0.04
             while rclpy.ok() and time.monotonic() < next_tick:
                 remaining = next_tick - time.monotonic()
                 if remaining > 0.0:
                     self._spin_once(min(0.005, remaining))
-            if time.monotonic() > next_tick + 0.02:
+            if time.monotonic() > next_tick + 0.04:
                 next_tick = time.monotonic()
 
         self._publish_stop()

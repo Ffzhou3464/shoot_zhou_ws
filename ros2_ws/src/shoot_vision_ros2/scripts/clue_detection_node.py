@@ -202,12 +202,38 @@ class ClueDetectionNode(Node):
 
         def local_answer(text):
             text = re.sub(r"\s+", "", text or "")
+            chinese_digits = {
+                "零": 0, "一": 1, "二": 2, "两": 2, "三": 3,
+                "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9,
+            }
+
+            def replace_chinese_number(match):
+                number = match.group(0)
+                if "十" not in number:
+                    return str(chinese_digits[number])
+                tens, ones = number.split("十", 1)
+                return str((chinese_digits[tens] if tens else 1) * 10 + (chinese_digits[ones] if ones else 0))
+
+            text = re.sub(
+                r"[一二两三四五六七八九]?十[一二两三四五六七八九]?|[零一二两三四五六七八九]",
+                replace_chinese_number,
+                text,
+            )
+            expression = re.search(r"(?<!\d)(\d{1,2})([+-])(\d{1,2})(?!\d)", text)
+            if expression:
+                first_value = int(expression.group(1))
+                second_value = int(expression.group(3))
+                result = first_value + second_value if expression.group(2) == "+" else first_value - second_value
+                if result in range(1, 6):
+                    return result
+
             units = r"(?:个|只|支|辆|朵|颗|本|件|块|根|瓶|张|条|棵|把|枚|双|盒|头|匹|尾|粒|株|片)"
             counts = list(re.finditer(r"(?<!\d)(\d{1,2})" + units, text))
             if not counts:
                 return None
 
             subtraction = r"(?:送给|送走|吃掉|吃了|拿走|取走|摘走|飞走|开走|用掉|用去|剪掉|减去|拿出|取出|带走)"
+            addition = r"(?:买来|买了|飞来|开来|增加|加上|又来|多了|放入|放进|收到)"
             no_action = re.search(
                 r"(?:没有|没|未)(?:[\u4e00-\u9fff]{0,8})?(?:拿走|取走|吃掉|送走|送给|摘走|飞走|开走|用掉|带走)",
                 text,
@@ -217,8 +243,13 @@ class ClueDetectionNode(Node):
                 return value if value in range(1, 6) else None
 
             for first, second in zip(counts, counts[1:]):
-                if re.search(subtraction, text[first.end():second.start()]):
+                operation = text[first.end():second.start()]
+                if re.search(subtraction, operation):
                     result = int(first.group(1)) - int(second.group(1))
+                    if result in range(1, 6):
+                        return result
+                elif re.search(addition, operation):
+                    result = int(first.group(1)) + int(second.group(1))
                     if result in range(1, 6):
                         return result
             return None

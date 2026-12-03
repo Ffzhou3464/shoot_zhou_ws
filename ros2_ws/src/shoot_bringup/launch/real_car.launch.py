@@ -7,8 +7,11 @@ from launch.actions import (
     IncludeLaunchDescription,
     SetEnvironmentVariable,
 )
+from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
+from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 
 
 def generate_launch_description():
@@ -30,7 +33,7 @@ def generate_launch_description():
             "map": LaunchConfiguration("map"),
             "params_file": str(bringup_share / "config" / "nav2_params_real.yaml"),
             "use_sim_time": "false",
-            "slam": "False",
+            "slam": LaunchConfiguration("use_slam"),
             "autostart": "true",
             "use_composition": "False",
         }.items(),
@@ -47,6 +50,38 @@ def generate_launch_description():
         }.items(),
     )
 
+    lidar = Node(
+        package="rplidar_ros",
+        executable="rplidar_composition",
+        name="rplidar_node",
+        output="screen",
+        parameters=[{
+            "serial_port": LaunchConfiguration("serial_port"),
+            "serial_baudrate": ParameterValue(
+                LaunchConfiguration("serial_baudrate"), value_type=int
+            ),
+            "frame_id": LaunchConfiguration("lidar_frame"),
+            "inverted": False,
+            "angle_compensate": True,
+        }],
+        condition=IfCondition(LaunchConfiguration("use_lidar")),
+    )
+    camera = Node(
+        package="v4l2_camera",
+        executable="v4l2_camera_node",
+        name="v4l2_camera",
+        output="screen",
+        parameters=[{
+            "video_device": LaunchConfiguration("video_device"),
+            "image_size": [640, 480],
+        }],
+        remappings=[
+            ("image_raw", "/camera/image_raw"),
+            ("camera_info", "/camera/camera_info"),
+        ],
+        condition=IfCondition(LaunchConfiguration("use_camera")),
+    )
+
     return LaunchDescription([
         SetEnvironmentVariable(
             "FASTRTPS_DEFAULT_PROFILES_FILE",
@@ -55,7 +90,16 @@ def generate_launch_description():
         DeclareLaunchArgument("map", default_value=""),
         DeclareLaunchArgument("base_port", default_value="/dev/abot"),
         DeclareLaunchArgument("shoot_port", default_value="/dev/shoot"),
+        DeclareLaunchArgument("use_lidar", default_value="true"),
+        DeclareLaunchArgument("serial_port", default_value="/dev/rplidar"),
+        DeclareLaunchArgument("serial_baudrate", default_value="115200"),
+        DeclareLaunchArgument("lidar_frame", default_value="laser_link"),
+        DeclareLaunchArgument("use_camera", default_value="true"),
+        DeclareLaunchArgument("video_device", default_value="/dev/video0"),
+        DeclareLaunchArgument("use_slam", default_value="false"),
         hardware_launch,
+        lidar,
+        camera,
         navigation,
         vision,
     ])

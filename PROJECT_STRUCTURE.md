@@ -13,6 +13,7 @@ shoot_zhou_ws/
 ├── REAL_CAR_DEPLOY.md
 ├── OVERNIGHT_REPORT.md
 ├── PROJECT_STRUCTURE.md
+├── run_sim.sh                              # 本地仿真一键入口
 ├── overnight_comparison.png
 ├── overnight_stability.png
 ├── full_run_*.mp4                         # 本地比赛录屏，不纳入 Git
@@ -78,7 +79,7 @@ shoot_zhou_ws/
 ## 启动与配置职责
 
 - `abot_driver_ros2/launch/hardware.launch.py`：真实底盘串口、IMU 和硬件 EKF；`rplidar_ros2_template.launch.py`：RPLIDAR 串口驱动模板。
-- `shoot_bringup/launch/sim.launch.py`：Gazebo 仿真世界与车体；`nav.launch.py`：仿真导航；`slam.launch.py`：仿真建图；`real_car.launch.py`：实车硬件、Nav2 与视觉组合入口。
+- `shoot_bringup/launch/sim.launch.py`：Gazebo 仿真世界与车体；`nav.launch.py`：仿真导航；`slam.launch.py`：仿真建图；`real_car.launch.py`：实车硬件、A1 雷达、USB 相机、Nav2/SLAM 与视觉组合入口（雷达/相机可关，`use_slam:=true` 时 Nav2 不启动 AMCL）。
 - `shoot_control_ros2/launch/shoot_control.launch.py`：比赛控制节点及自动开始、实/仿真时间和控制参数。
 - `shoot_vision_ros2/launch/vision.launch.py`：相机、线索识别和目标检测节点。
 - `abot_driver_ros2/config/driver.yaml`：底盘/IMU驱动参数；`hardware_ekf.yaml`：实车里程计融合。
@@ -90,7 +91,8 @@ shoot_zhou_ws/
 
 - `docker/Dockerfile.real`：目标平台 `linux/amd64`；安装 ROS Jazzy 导航、驱动、视觉依赖，优先安装 apt 的 `ros-jazzy-rplidar-ros`（ROS 包名 `rplidar_ros`），若不可用则构建 Slamtec 官方 `sllidar_ros2`；复制 `ros2_ws/src` 并执行非软链全量 `colcon build`，预缓存 RapidOCR 模型。
 - `docker/entrypoint.sh`：source ROS Jazzy 与 overlay，并设置 `FASTRTPS_DEFAULT_PROFILES_FILE`。
-- `docker/run_real_car.sh`：host 网络/IPC、设备访问、实车地图挂载，以及 `nav`、`lidar`、`control`、`shell` 子命令。
+- `docker/run_real_car.sh`：host 网络/IPC、设备访问、实车地图挂载；`start` 一键启动实车导航/视觉并在 Nav2 active 后等待比赛输入，`slam` 在线建图并在 Ctrl+C 保存地图；保留 `nav`、`lidar`、`control`、`shell` 独立子命令。
+- `run_sim.sh`：本地一键仿真，默认无头，传入 `gui` 显示 Gazebo；等待 Nav2 active 后前台等待比赛输入，Ctrl+C 清理启动进程。
 - `docker/README_DOCKER.md`：镜像构建、相机固定曝光和脚本运行说明。
 
 离线镜像包导入与运行（假设仓库和镜像包已复制到实车主机）：
@@ -107,14 +109,19 @@ v4l2-ctl -d /dev/video0 --set-fmt-video=width=640,height=480,pixelformat=MJPG
 v4l2-ctl -d /dev/video0 --set-ctrl=exposure_auto=1,exposure_absolute=100
 ```
 
-确认相机曝光控制按现场设备读回固定后，终端 1 启动导航/视觉，终端 2 启动比赛控制：
+确认相机曝光控制按现场设备读回固定，并将真场地地图保存为 `real_maps/map.yaml` 后，一键启动实车完整链路：
 
 ```bash
-./docker/run_real_car.sh nav
-./docker/run_real_car.sh control use_sim_time:=false auto_start:=true mock_clue:=false fast_omni_executor:=true omni_cruise_speed:=0.40 omni_corner_speed:=0.20
+./docker/run_real_car.sh start
 ```
 
-需要单独检查雷达时使用 `./docker/run_real_car.sh lidar`；串口名、地图位置等可在对应子命令后追加 launch 参数。
+在线建图并在 Ctrl+C 时保存到 `real_maps/map.yaml` 和 `real_maps/map.pgm`：
+
+```bash
+./docker/run_real_car.sh slam
+```
+
+仿真一键入口为 `./run_sim.sh`（无头）或 `./run_sim.sh gui`。需要分开调试时仍可单独使用 `nav`、`lidar`、`control`、`shell` 子命令；串口名、地图路径等 launch 参数可追加到对应子命令。
 
 ## 已知边界与当前验证状态
 
@@ -122,4 +129,4 @@ v4l2-ctl -d /dev/video0 --set-ctrl=exposure_auto=1,exposure_absolute=100
 - 实车导航与感知入口不启动仿真专用业务节点；需由用户提供真实地图、设备节点和相机标定，并进行现场标定。
 - Docker Hub 当前不存在 `osrf/ros:jazzy-ros-base` 标签；Dockerfile 使用可拉取的 amd64 `ros:jazzy-ros-base`。
 - 当前 ROS apt 仓库中的 `ros-jazzy-nav2-bringup` 硬依赖 `ros-jazzy-ros-gz-sim` 及 Gazebo Sim vendor 包，与“镜像不含任何 Gazebo 组件”要求存在依赖冲突；Dockerfile 暂未绕过该硬依赖。
-- 由于 PyPI 下载轮子连续出现 SHA256 不匹配，镜像构建在 pip 阶段未完成；容器内四项冒烟、安装资源检查及离线 tar 导出因此尚未执行。本文档不将这些步骤描述为已通过。
+- Docker 离线镜像面向 `linux/amd64`；PyPI 清华/阿里云源失败时安装脚本会继续回退到官方 PyPI。

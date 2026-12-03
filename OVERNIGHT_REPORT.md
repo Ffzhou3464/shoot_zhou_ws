@@ -1,7 +1,7 @@
 # 通宵仿真优化报告
 
 生成时间：2026-12-03 08:49（北京时间）
-分支：`feat/overnight-marathon-opt`  
+分支：`feat/overnight-marathon-opt`
 基线：`ffc3e22e`；所有工作均在独立分支，未改 `main`。
 
 ## 结论

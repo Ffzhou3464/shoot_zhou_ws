@@ -114,9 +114,9 @@ controller_server:
       vx_std: 0.2
       vy_std: 0.2
       wz_std: 0.4
-      vx_max: 0.88
+      vx_max: 0.79
       vx_min: -0.88
-      vy_max: 0.88
+      vy_max: 0.79
       vy_min: -0.88
       wz_max: 2.4
       iteration_count: 1
@@ -210,7 +210,7 @@ local_costmap:
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
         cost_scaling_factor: 10.0
-        inflation_radius: 0.34
+        inflation_radius: 0.38
       obstacle_layer:
         plugin: "nav2_costmap_2d::ObstacleLayer"
         enabled: True
@@ -261,7 +261,7 @@ global_costmap:
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
         cost_scaling_factor: 10.0
-        inflation_radius: 0.34
+        inflation_radius: 0.38
       always_send_full_costmap: True
 
 # The yaml_filename does not need to be specified since it going to be set by defaults in launch.

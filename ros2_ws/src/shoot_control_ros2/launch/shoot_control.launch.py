@@ -33,6 +33,8 @@ def generate_launch_description():
             DeclareLaunchArgument("vision_timeout_sec", default_value="20.0"),
             DeclareLaunchArgument("moving_fire_lead", default_value="0.0"),
             DeclareLaunchArgument("rotating_fire_lead", default_value="0.0"),
+            DeclareLaunchArgument("omni_cruise_speed", default_value="0.68"),
+            DeclareLaunchArgument("omni_corner_speed", default_value="0.34"),
             DeclareLaunchArgument("fast_omni_executor", default_value="true"),
             Node(
                 package="shoot_control_ros2",
@@ -67,6 +69,12 @@ def generate_launch_description():
                         ),
                         "rotating_fire_lead": ParameterValue(
                             LaunchConfiguration("rotating_fire_lead"), value_type=float
+                        ),
+                        "omni_cruise_speed": ParameterValue(
+                            LaunchConfiguration("omni_cruise_speed"), value_type=float
+                        ),
+                        "omni_corner_speed": ParameterValue(
+                            LaunchConfiguration("omni_corner_speed"), value_type=float
                         ),
                         "fast_omni_executor": ParameterValue(
                             LaunchConfiguration("fast_omni_executor"), value_type=bool

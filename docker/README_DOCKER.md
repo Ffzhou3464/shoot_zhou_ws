@@ -35,7 +35,7 @@ exit
 ./docker/run_real_car.sh start
 ```
 
-也可运行仓库根目录的 `./启动实车控制台.sh` 打开本机 `http://127.0.0.1:8765` 控制台。页面提供设备/地图状态、建图/校准/射击/比赛控制、简化地图与实时相机。遥测桥监听 `8766`，界面端口为 `8765`；启动比赛后点击“发送 1 起跑”。
+宿主机先安装系统 PyQt5：`sudo apt-get install python3-pyqt5`，再运行 `./install_desktop_shortcut.sh`。脚本会在桌面与应用菜单创建四个原生控制台入口：`一键跑全程.desktop`、`一键建图.desktop`、`射击测试.desktop`、`IMU校准.desktop`；也可直接运行 `./启动实车控制台.sh [race|slam|shoot|imu]`。比赛/建图界面绘制遥测地图并显示相机，射击界面带中心准星，IMU 界面提供 60 秒进度与校准日志。程序启动时会检查 `docker info` 权限；无权限时顶部显示红色提示。各按钮仍调用现有 `docker/run_real_car.sh`，遥测桥监听 `8766`。
 
 开始在线建图并在按 Ctrl+C 时保存或覆盖为 `real_maps/field_map.yaml` 与 `real_maps/field_map.pgm`：
 

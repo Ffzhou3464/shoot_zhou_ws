@@ -14,11 +14,12 @@ shoot_zhou_ws/
 ├── OVERNIGHT_REPORT.md
 ├── PROJECT_STRUCTURE.md
 ├── run_sim.sh                              # 本地仿真一键入口
-├── real_car_ui.py                          # 标准库实车遥测/控制台 HTTP 服务
-├── 启动实车控制台.sh                        # 本地一键打开实车控制台
+├── real_car_desktop_ui.py                  # PyQt5 原生实车控制台（race/slam/shoot/imu）
+├── install_desktop_shortcut.sh             # 创建四种桌面与应用菜单快捷方式
+├── 启动实车控制台.sh                        # 默认启动 race 模式的桌面入口
+├── icons/shootcar-console.svg               # 桌面图标
 ├── overnight_comparison.png
 ├── overnight_stability.png
-├── full_run_*.mp4                         # 本地比赛录屏，不纳入 Git
 ├── shoot_zhou_real_jazzy.tar.gz           # 构建成功后生成的本地离线包，不纳入 Git
 ├── docker/
 │   ├── Dockerfile.real
@@ -94,9 +95,10 @@ shoot_zhou_ws/
 - `docker/Dockerfile.real`：目标平台 `linux/amd64`；安装 ROS Jazzy 导航、驱动、视觉依赖，优先安装 apt 的 `ros-jazzy-rplidar-ros`（ROS 包名 `rplidar_ros`），若不可用则构建 Slamtec 官方 `sllidar_ros2`；复制 `ros2_ws/src` 并执行非软链全量 `colcon build`，预缓存 RapidOCR 模型。
 - `docker/entrypoint.sh`：source ROS Jazzy 与 overlay，并设置 `FASTRTPS_DEFAULT_PROFILES_FILE`。
 - `docker/run_real_car.sh`：host 网络/IPC、设备访问、地图和日志挂载；`start` 启动实车导航/视觉并等待比赛输入，`slam` 在线建图并在 Ctrl+C 保存地图，`imu-cal` 执行强制校准，`shoot` 独立测试射击串口；日志按模块存于 `real_logs/`。
-- `shoot_bringup/scripts/web_telemetry_bridge.py`：8766 端口提供地图、扫描、路径、TF 位姿 JSON 和优先目标检测图像的 MJPEG 流。`real_car_ui.py` 提供仅标准库的本地网页控制台（8765），地图画布、相机和模块日志页签。
+- `shoot_bringup/scripts/web_telemetry_bridge.py`：8766 端口提供地图、扫描、路径、TF 位姿 JSON 和优先目标检测图像的 MJPEG 流。`real_car_desktop_ui.py` 是 PyQt5 原生桌面控制台，使用 `--mode race|slam|shoot|imu` 展示比赛、建图、射击或 IMU 校准界面；比赛/建图模式绘制地图、扫描、路径并显示相机流，日志按模块分窗。
 - `run_sim.sh`：本地一键仿真，默认无头，传入 `gui` 显示 Gazebo；等待 Nav2 active 后前台等待比赛输入，Ctrl+C 清理启动进程。
-- `docker/README_DOCKER.md`：镜像构建、相机固定曝光和脚本运行说明。
+- `启动实车控制台.sh`：使用系统 `/usr/bin/python3` 启动默认 race 原生 Qt 界面，也可追加 `slam`、`shoot` 或 `imu`。首次运行 `./install_desktop_shortcut.sh` 会在桌面和应用菜单创建四种模式快捷方式；宿主机依赖为 apt 包 `python3-pyqt5`。各模式按钮通过 PTY 调用现有 `docker/run_real_car.sh`。
+- `docker/README_DOCKER.md`：镜像构建、相机固定曝光、Docker 子命令及原生桌面控制台安装/运行说明。
 
 离线镜像包导入与运行（假设仓库和镜像包已复制到实车主机）：
 
@@ -131,7 +133,7 @@ v4l2-ctl -d /dev/video0 --set-ctrl=exposure_auto=1,exposure_absolute=100
 ./docker/run_real_car.sh shoot /dev/ttyUSB1 9600
 ```
 
-IMU 首次自动静止校准 60 秒并保存到 `real_maps/imu_calibration.yaml`；强制重新校准使用 `./docker/run_real_car.sh imu-cal`。实车控制台使用 `./启动实车控制台.sh`，浏览器打开 `http://127.0.0.1:8765`；控制台的遥测/视频接口使用 `8766` 端口。
+IMU 首次自动静止校准 60 秒并保存到 `real_maps/imu_calibration.yaml`；强制重新校准使用 `./docker/run_real_car.sh imu-cal`。实车原生桌面控制台安装系统 `python3-pyqt5` 后运行 `./install_desktop_shortcut.sh`，可从桌面选择比赛、建图、射击或 IMU 校准专用入口；遥测/视频接口使用 `8766` 端口。
 
 驱动就绪后按回车或输入 `1` 发射，输入 `q` 退出。
 

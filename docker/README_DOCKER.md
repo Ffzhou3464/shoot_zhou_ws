@@ -25,7 +25,7 @@ v4l2-ctl -d /dev/video0 --set-ctrl=exposure_auto=1,exposure_absolute=100
 exit
 ```
 
-`exposure_absolute` 应按现场光照调整并固定；若摄像头控制名称不同，以 `--list-ctrls` 输出为准。将实车地图 YAML 与对应图像放入 `real_maps/`，地图文件名用 `map.yaml`，并确认雷达软链接 `/dev/rplidar`、底盘 `/dev/abot` 和射击器 `/dev/shoot` 存在且容器映射可见。
+`exposure_absolute` 应按现场光照调整并固定；若摄像头控制名称不同，以 `--list-ctrls` 输出为准。实车地图默认保存并读取 `./real_maps/field_map.yaml`（配套 `field_map.pgm`），并确认雷达软链接 `/dev/rplidar`、底盘 `/dev/abot` 和射击器 `/dev/shoot` 存在且容器映射可见。
 
 完整实车入口会在同一容器中启动底盘/IMU/EKF、A1 雷达、USB 相机、Nav2 和 50Hz 视觉；等待 `/bt_navigator` 进入 active 后，前台启动比赛控制并停在“输入 1 起跑”。在仓库根目录运行：
 
@@ -33,12 +33,21 @@ exit
 ./docker/run_real_car.sh start
 ```
 
-开始在线建图并在按 Ctrl+C 时保存为 `real_maps/map.yaml` 与 `real_maps/map.pgm`：
+开始在线建图并在按 Ctrl+C 时保存或覆盖为 `real_maps/field_map.yaml` 与 `real_maps/field_map.pgm`：
 
 ```bash
 ./docker/run_real_car.sh slam
 ```
 
+`start` 和单独导航 `nav` 会自动加载 `./real_maps/field_map.yaml`；地图尚未生成时会提示并使用包内默认地图。单独测试射击器时只启动射击驱动，不启动底盘、雷达或 Nav2；默认串口为 `/dev/shoot`、波特率为 `9600`，可按位置参数覆盖：
+
+```bash
+./docker/run_real_car.sh shoot
+./docker/run_real_car.sh shoot /dev/ttyUSB1 9600
+```
+
+驱动就绪后按回车或输入 `1` 发射一发，输入 `q` 退出并清理驱动。
+
 仿真一键入口也在仓库根目录：`./run_sim.sh` 无头运行，`./run_sim.sh gui` 显示 Gazebo；Nav2 就绪后均以前台控制节点等待输入 `1`，Ctrl+C 会结束整套启动进程。
 
-单独调试仍可使用 `./docker/run_real_car.sh nav`、`lidar`、`control` 或 `shell`。Docker 容器使用 host 网络/IPC、设备映射和 `--privileged`；`start`、`slam` 的额外 launch 参数可追加在子命令后。
+单独调试仍可使用 `./docker/run_real_car.sh nav`、`lidar`、`control` 或 `shell`。Docker 容器使用 host 网络/IPC、设备映射和 `--privileged`；`start`、`slam`、`nav` 的额外 launch 参数可追加在子命令后。

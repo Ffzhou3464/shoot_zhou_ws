@@ -91,7 +91,7 @@ shoot_zhou_ws/
 
 - `docker/Dockerfile.real`：目标平台 `linux/amd64`；安装 ROS Jazzy 导航、驱动、视觉依赖，优先安装 apt 的 `ros-jazzy-rplidar-ros`（ROS 包名 `rplidar_ros`），若不可用则构建 Slamtec 官方 `sllidar_ros2`；复制 `ros2_ws/src` 并执行非软链全量 `colcon build`，预缓存 RapidOCR 模型。
 - `docker/entrypoint.sh`：source ROS Jazzy 与 overlay，并设置 `FASTRTPS_DEFAULT_PROFILES_FILE`。
-- `docker/run_real_car.sh`：host 网络/IPC、设备访问、实车地图挂载；`start` 一键启动实车导航/视觉并在 Nav2 active 后等待比赛输入，`slam` 在线建图并在 Ctrl+C 保存地图；保留 `nav`、`lidar`、`control`、`shell` 独立子命令。
+- `docker/run_real_car.sh`：host 网络/IPC、设备访问、实车地图挂载；`start` 一键启动实车导航/视觉并在 Nav2 active 后等待比赛输入，`slam` 在线建图并在 Ctrl+C 保存地图，`shoot` 独立测试射击串口；保留 `nav`、`lidar`、`control`、`shell` 子命令。
 - `run_sim.sh`：本地一键仿真，默认无头，传入 `gui` 显示 Gazebo；等待 Nav2 active 后前台等待比赛输入，Ctrl+C 清理启动进程。
 - `docker/README_DOCKER.md`：镜像构建、相机固定曝光和脚本运行说明。
 
@@ -102,26 +102,35 @@ cd ~/shoot_zhou_ws
 sudo docker load -i shoot_zhou_real_jazzy.tar.gz
 docker image inspect shoot_zhou_real:jazzy
 mkdir -p real_maps
-# 放入实车地图 YAML 与图像，并命名地图 YAML 为 real_maps/map.yaml
+# 建图后自动生成 real_maps/field_map.yaml 与 field_map.pgm
 ls -l /dev/abot /dev/shoot /dev/rplidar /dev/video0
 v4l2-ctl -d /dev/video0 --list-formats-ext
 v4l2-ctl -d /dev/video0 --set-fmt-video=width=640,height=480,pixelformat=MJPG
 v4l2-ctl -d /dev/video0 --set-ctrl=exposure_auto=1,exposure_absolute=100
 ```
 
-确认相机曝光控制按现场设备读回固定，并将真场地地图保存为 `real_maps/map.yaml` 后，一键启动实车完整链路：
+确认相机曝光控制按现场设备读回固定后，一键启动实车完整链路。若 `real_maps/field_map.yaml` 存在则自动加载，否则提示并回退包内默认地图：
 
 ```bash
 ./docker/run_real_car.sh start
 ```
 
-在线建图并在 Ctrl+C 时保存到 `real_maps/map.yaml` 和 `real_maps/map.pgm`：
+在线建图并在 Ctrl+C 时保存或覆盖到 `real_maps/field_map.yaml` 和 `real_maps/field_map.pgm`：
 
 ```bash
 ./docker/run_real_car.sh slam
 ```
 
-仿真一键入口为 `./run_sim.sh`（无头）或 `./run_sim.sh gui`。需要分开调试时仍可单独使用 `nav`、`lidar`、`control`、`shell` 子命令；串口名、地图路径等 launch 参数可追加到对应子命令。
+单独测试射击器（默认 `/dev/shoot`、`9600`；可选指定串口和波特率）：
+
+```bash
+./docker/run_real_car.sh shoot
+./docker/run_real_car.sh shoot /dev/ttyUSB1 9600
+```
+
+驱动就绪后按回车或输入 `1` 发射，输入 `q` 退出。
+
+仿真一键入口为 `./run_sim.sh`（无头）或 `./run_sim.sh gui`。需要分开调试时仍可单独使用 `nav`、`lidar`、`control`、`shoot`、`shell` 子命令；串口名、地图路径等参数可追加到对应子命令。
 
 ## 已知边界与当前验证状态
 

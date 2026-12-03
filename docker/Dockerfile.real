@@ -39,24 +39,32 @@ RUN apt-get update \
     fi \
  && rm -rf /var/lib/apt/lists/*
 
-RUN python3 -m pip install --break-system-packages --no-cache-dir --retries 5 --timeout 60 \
-      -i https://pypi.tuna.tsinghua.edu.cn/simple \
-      -r src/shoot_vision_ros2/requirements.txt \
-      "numpy<2" opencv-contrib-python-headless==4.10.0.84 \
+RUN install_python_dependencies() { \
+      local package_index="$1"; shift; \
+      python3 -m pip install --break-system-packages --no-cache-dir --retries 5 --timeout 60 \
+        -i "$package_index" "$@"; \
+    } \
+ && install_python_dependencies https://pypi.tuna.tsinghua.edu.cn/simple \
+      onnxruntime openai "numpy<2" opencv-contrib-python-headless==4.10.0.84 \
+      pyclipper shapely pillow tqdm \
  || { \
       echo "Tsinghua PyPI mirror failed; retrying with Aliyun."; \
-      python3 -m pip install --break-system-packages --no-cache-dir --retries 5 --timeout 60 \
-        -i https://mirrors.aliyun.com/pypi/simple/ \
-        -r src/shoot_vision_ros2/requirements.txt \
-        "numpy<2" opencv-contrib-python-headless==4.10.0.84 \
+      install_python_dependencies https://mirrors.aliyun.com/pypi/simple/ \
+        onnxruntime openai "numpy<2" opencv-contrib-python-headless==4.10.0.84 \
+        pyclipper shapely pillow tqdm \
       || { \
         echo "Aliyun PyPI mirror failed; retrying with official PyPI."; \
-        python3 -m pip install --break-system-packages --no-cache-dir --retries 5 --timeout 60 \
-          -i https://pypi.org/simple/ \
-          -r src/shoot_vision_ros2/requirements.txt \
-          "numpy<2" opencv-contrib-python-headless==4.10.0.84; \
+        install_python_dependencies https://pypi.org/simple/ \
+          onnxruntime openai "numpy<2" opencv-contrib-python-headless==4.10.0.84 \
+          pyclipper shapely pillow tqdm; \
       }; \
-    }
+    } \
+ && python3 -m pip install --break-system-packages --no-cache-dir --retries 5 --timeout 60 \
+      --no-deps -i https://pypi.tuna.tsinghua.edu.cn/simple rapidocr-onnxruntime \
+    || python3 -m pip install --break-system-packages --no-cache-dir --retries 5 --timeout 60 \
+      --no-deps -i https://mirrors.aliyun.com/pypi/simple/ rapidocr-onnxruntime \
+    || python3 -m pip install --break-system-packages --no-cache-dir --retries 5 --timeout 60 \
+      --no-deps -i https://pypi.org/simple/ rapidocr-onnxruntime
 
 RUN python3 -c "import cv2, onnxruntime; from rapidocr_onnxruntime import RapidOCR; assert hasattr(cv2, 'aruco'); RapidOCR(use_cls=False)"
 

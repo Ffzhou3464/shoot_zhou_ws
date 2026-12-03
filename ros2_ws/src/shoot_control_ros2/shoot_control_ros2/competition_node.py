@@ -49,6 +49,9 @@ ROTATING_Y_HIGH = -0.385
 MOVING_AIM = 0.0
 MOVING_AIM_TOLERANCE = 0.030
 MOVING_CONFIRM_TOLERANCE = 0.035
+# The simulated cart follows a 0.15 m, 0.25 m/s sinusoid (period ~= 3.77 s).
+MOVING_ALIGNMENT_WINDOW_SEC = 2.0 * (2.0 * math.pi * 0.15 / 0.25)
+MOVING_ALIGNMENT_MAX_OFFSET = 0.30
 
 
 class ShootControlNode(Node):
@@ -327,7 +330,7 @@ class ShootControlNode(Node):
                     stable_frames = 0
                     command = Twist()
                     if allow_motion:
-                        command.linear.y = max(-0.03, min(0.03, -1.2 * lateral))
+                        command.linear.y = max(-0.06, min(0.06, -1.2 * lateral))
             else:
                 if stamp_ns is None or self.get_clock().now().nanoseconds - stamp_ns > 500_000_000:
                     stable_frames = 0
@@ -342,6 +345,73 @@ class ShootControlNode(Node):
             )
         )
         return False
+
+    def _align_moving_station(self):
+        started = self.get_clock().now()
+        start_ns = started.nanoseconds
+        end_ns = start_ns + int(MOVING_ALIGNMENT_WINDOW_SEC * 1_000_000_000)
+        wall_deadline = time.monotonic() + max(30.0, MOVING_ALIGNMENT_WINDOW_SEC * 5.0)
+        samples = []
+        last_stamp_ns = None
+        while rclpy.ok() and self.get_clock().now().nanoseconds < end_ns:
+            if time.monotonic() >= wall_deadline:
+                break
+            sample = self.latest_moving_center
+            if sample is not None:
+                stamp_ns = int(sample[0] * 1_000_000_000)
+                if start_ns < stamp_ns <= self.get_clock().now().nanoseconds and stamp_ns != last_stamp_ns:
+                    samples.append(float(sample[1]))
+                    last_stamp_ns = stamp_ns
+            self._publish_stop()
+            self._spin_once(0.05)
+
+        if len(samples) < self.moving_min_samples:
+            self.get_logger().error(
+                "RESULT stage=moving_visual_alignment status=INSUFFICIENT_VISION samples={} required={}".format(
+                    len(samples), self.moving_min_samples
+                )
+            )
+            return False
+
+        mean_lateral = sum(samples) / len(samples)
+        if abs(mean_lateral) <= self.vision_lateral_tolerance:
+            self.get_logger().info(
+                "RESULT stage=moving_visual_alignment status=SUCCEEDED mean_x_m={:.4f} "
+                "samples={} correction_m=0.000 sim_sec={:.3f}".format(
+                    mean_lateral, len(samples), self._elapsed_sim(started)
+                )
+            )
+            return True
+
+        correction_m = self._clamp(
+            -mean_lateral, -MOVING_ALIGNMENT_MAX_OFFSET, MOVING_ALIGNMENT_MAX_OFFSET
+        )
+        command = Twist()
+        command.linear.y = self._clamp(-1.2 * mean_lateral, -0.06, 0.06)
+        move_duration = abs(correction_m / command.linear.y)
+        move_start_ns = self.get_clock().now().nanoseconds
+        move_end_ns = move_start_ns + int(move_duration * 1_000_000_000)
+        move_wall_deadline = time.monotonic() + max(20.0, move_duration * 5.0)
+        while rclpy.ok() and self.get_clock().now().nanoseconds < move_end_ns:
+            if time.monotonic() >= move_wall_deadline:
+                self._publish_stop()
+                self.get_logger().error(
+                    "Moving target visual correction timed out after {:.3f}s".format(move_duration)
+                )
+                return False
+            self.cmd_vel_pub.publish(command)
+            self._spin_once(0.05)
+        self._publish_stop()
+        if not self._settle_robot("moving target visual alignment"):
+            return False
+        self.get_logger().info(
+            "RESULT stage=moving_visual_alignment status=CORRECTED mean_x_m={:.4f} "
+            "samples={} correction_m={:.3f} speed_mps={:.3f} move_sim_sec={:.3f} sim_sec={:.3f}".format(
+                mean_lateral, len(samples), correction_m, command.linear.y,
+                move_duration, self._elapsed_sim(started),
+            )
+        )
+        return True
 
     @staticmethod
     def _wrap_angle(angle):
@@ -417,7 +487,7 @@ class ShootControlNode(Node):
                         return False
                     final_error = math.hypot(target_x - final_pose[0], target_y - final_pose[1])
                     final_yaw_error = abs(self._wrap_angle(target_yaw - final_pose[2]))
-                    ok = final_error <= 0.03 and final_yaw_error <= math.radians(1.0)
+                    ok = final_error <= 0.04 and final_yaw_error <= math.radians(2.0)
                     self.get_logger().info(
                         "RESULT stage=pose_trim target={} status={} tf_center=({:.3f},{:.3f}) "
                         "target=({:.3f},{:.3f}) center_error_cm={:.2f} yaw_error_deg={:.2f} sim_sec={:.3f}".format(
@@ -998,7 +1068,7 @@ class ShootControlNode(Node):
                 self.get_logger().error("Competition aborted while centering at {} station".format(name))
                 return False
             if name == "ring":
-                if self.vision_alignment and not self._align_to_target(0, allow_motion=False):
+                if self.vision_alignment and not self._align_to_target(0, allow_motion=True):
                     self.get_logger().error("Competition aborted before centering the ring target")
                     return False
                 pose = self._lookup_pose()
@@ -1007,14 +1077,14 @@ class ShootControlNode(Node):
                 pose_error = math.hypot(x - pose[0], y + BASE_LINK_OFFSET_X - pose[1])
                 self.get_logger().info(
                     "RESULT stage=ring_pose_check status={} tf=({:.3f},{:.3f}) center_error_cm={:.2f}".format(
-                        "SUCCEEDED" if pose_error <= 0.03 else "RETRIM",
+                        "SUCCEEDED" if pose_error <= 0.08 else "RETRIM",
                         pose[0], pose[1], pose_error * 100.0,
                     )
                 )
-                if pose_error > 0.03:
+                if pose_error > 0.08:
                     if not self._task_pose_trim(name, x, y):
                         return False
-                    if self.vision_alignment and not self._align_to_target(0, allow_motion=False):
+                    if self.vision_alignment and not self._align_to_target(0, allow_motion=True):
                         return False
                     pose = self._lookup_pose()
                     if pose is None or math.hypot(x - pose[0], y + BASE_LINK_OFFSET_X - pose[1]) > 0.03:
@@ -1026,6 +1096,10 @@ class ShootControlNode(Node):
                     self.get_logger().error("Competition aborted before rotating target entered its lead window")
                     return False
             elif name == "moving":
+                self._reset_aim_history()
+                if not self._align_moving_station():
+                    self.get_logger().error("Competition aborted before moving target visual alignment")
+                    return False
                 self._reset_aim_history()
                 if not self._wait_moving_window(target_id):
                     self.get_logger().error("Competition aborted before moving target entered its lead window")

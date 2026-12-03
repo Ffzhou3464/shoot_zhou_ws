@@ -31,7 +31,7 @@ def generate_launch_description():
             DeclareLaunchArgument("navigation_timeout_sec", default_value="180.0"),
             DeclareLaunchArgument("vision_alignment", default_value="true"),
             DeclareLaunchArgument("vision_timeout_sec", default_value="20.0"),
-            DeclareLaunchArgument("moving_fire_lead", default_value="0.03"),
+            DeclareLaunchArgument("moving_fire_lead", default_value="0.0"),
             DeclareLaunchArgument("rotating_fire_lead", default_value="0.0"),
             DeclareLaunchArgument("fast_omni_executor", default_value="true"),
             Node(

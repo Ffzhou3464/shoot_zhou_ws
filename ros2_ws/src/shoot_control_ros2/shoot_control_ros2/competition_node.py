@@ -40,7 +40,7 @@ END_APPROACH_GOAL = (1.50, 1.50, -90.0)
 CORRIDOR_Y = 1.44
 BASE_LINK_OFFSET_X = 0.04
 ROTATING_X_AIM = 0.0
-ROTATING_X_TOLERANCE = 0.020
+ROTATING_X_TOLERANCE = 0.012
 ROTATING_X_CONFIRM_TOLERANCE = 0.035
 # In the calibrated 640x480 Gazebo camera, tag 1 reaches the upper firing
 # crossing at y≈-0.415 m while its lead-predicted x passes through the muzzle axis.
@@ -73,11 +73,11 @@ class ShootControlNode(Node):
         self.declare_parameter("navigation_timeout_sec", 180.0)
         self.declare_parameter("vision_alignment", True)
         self.declare_parameter("vision_timeout_sec", 20.0)
-        self.declare_parameter("vision_lateral_tolerance", 0.025)
+        self.declare_parameter("vision_lateral_tolerance", 0.010)
         self.declare_parameter("pose_trim_timeout_sec", 12.0)
         self.declare_parameter("projectile_speed", 15.0)
         self.declare_parameter("camera_to_muzzle_offset", 0.21)
-        self.declare_parameter("moving_fire_lead", 0.03)
+        self.declare_parameter("moving_fire_lead", 0.0)
         self.declare_parameter("rotating_fire_lead", 0.0)
         self.declare_parameter("rotating_use_y", True)
         self.declare_parameter("rotating_y_low", ROTATING_Y_LOW)
@@ -340,7 +340,7 @@ class ShootControlNode(Node):
                     # accumulate and the chassis coasts past its task-center limit.
                     command = Twist()
                     stable_frames += 1
-                    if stable_frames >= 2:
+                    if stable_frames >= 3:
                         self._publish_stop()
                         if not self._settle_robot("ring vision alignment"):
                             return False
@@ -597,10 +597,10 @@ class ShootControlNode(Node):
             error_y = target_y - y
             error_yaw = self._wrap_angle(target_yaw - yaw)
             distance = math.hypot(error_x, error_y)
-            if distance <= 0.015 and abs(error_yaw) <= math.radians(1.0):
+            if distance <= 0.008 and abs(error_yaw) <= math.radians(0.5):
                 stable += 1
                 self._publish_stop()
-                if stable >= 2:
+                if stable >= 3:
                     if not self._settle_robot(label):
                         return False
                     final_pose = self._lookup_pose(timeout_sec=0.5)
@@ -608,7 +608,7 @@ class ShootControlNode(Node):
                         return False
                     final_error = math.hypot(target_x - final_pose[0], target_y - final_pose[1])
                     final_yaw_error = abs(self._wrap_angle(target_yaw - final_pose[2]))
-                    ok = final_error <= 0.04 and final_yaw_error <= math.radians(2.0)
+                    ok = final_error <= 0.008 and final_yaw_error <= math.radians(0.5)
                     self.get_logger().info(
                         "RESULT stage=pose_trim target={} status={} tf_center=({:.3f},{:.3f}) "
                         "target=({:.3f},{:.3f}) center_error_cm={:.2f} yaw_error_deg={:.2f} sim_sec={:.3f}".format(
@@ -627,9 +627,23 @@ class ShootControlNode(Node):
                 local_x = cosine * error_x + sine * error_y
                 local_y = -sine * error_x + cosine * error_y
                 command = Twist()
-                command.linear.x = self._clamp(2.2 * local_x, -0.22, 0.22)
-                command.linear.y = self._clamp(2.2 * local_y, -0.22, 0.22)
-                command.angular.z = self._clamp(2.4 * error_yaw, -0.60, 0.60)
+                if distance < 0.05:
+                    linear_gain = 1.8
+                    linear_limit = 0.10
+                    angular_gain = 1.8
+                    angular_limit = 0.30
+                else:
+                    linear_gain = 2.2
+                    linear_limit = 0.22
+                    angular_gain = 2.4
+                    angular_limit = 0.60
+                command.linear.x = self._clamp(linear_gain * local_x, -linear_limit, linear_limit)
+                command.linear.y = self._clamp(linear_gain * local_y, -linear_limit, linear_limit)
+                command.angular.z = self._clamp(
+                    angular_gain * error_yaw, -angular_limit, angular_limit
+                )
+                if abs(error_yaw) > math.radians(0.5) and abs(command.angular.z) < 0.035:
+                    command.angular.z = math.copysign(0.035, error_yaw)
                 self.cmd_vel_pub.publish(command)
             self._spin_once(0.02)
         self._publish_stop()
@@ -1167,10 +1181,13 @@ class ShootControlNode(Node):
         deadline = time.monotonic() + self.navigation_timeout_sec
         segment_index = 0
         next_tick = time.monotonic()
-        lookahead = 0.18
+        lookahead = 0.12
         kp_xy = 2.6
-        kd_xy = 0.20
+        kd_xy = 0.65
         kp_yaw = 2.8
+        deceleration_distance = 0.45
+        deceleration_acceleration = 0.85
+        terminal_velocity_damping = 0.85
 
         while rclpy.ok() and time.monotonic() < deadline:
             try:
@@ -1249,23 +1266,30 @@ class ShootControlNode(Node):
                 cross_error = 0.0
                 in_corner = False
 
-            speed_limit = 0.45 if in_corner else 0.78
-            if goal_distance <= 0.30:
-                speed = min(speed_limit, math.sqrt(2.0 * 1.2 * goal_distance))
+            speed_limit = 0.34 if in_corner else 0.68
+            odom = self.latest_odom
+            map_vx = map_vy = 0.0
+            if odom is not None:
+                body_vx = odom.linear.x
+                body_vy = odom.linear.y
+                map_vx = math.cos(yaw) * body_vx - math.sin(yaw) * body_vy
+                map_vy = math.sin(yaw) * body_vx + math.cos(yaw) * body_vy
+            if goal_distance <= deceleration_distance:
+                speed = min(
+                    speed_limit,
+                    math.sqrt(2.0 * deceleration_acceleration * goal_distance),
+                )
                 if goal_distance > 1e-6:
                     world_vx = speed * goal_dx / goal_distance
                     world_vy = speed * goal_dy / goal_distance
                 else:
                     world_vx = world_vy = 0.0
+                world_vx -= terminal_velocity_damping * map_vx
+                world_vy -= terminal_velocity_damping * map_vy
             else:
                 world_vx = speed_limit * tangent_x
                 world_vy = speed_limit * tangent_y
-                odom = self.latest_odom
                 if odom is not None:
-                    body_vx = odom.linear.x
-                    body_vy = odom.linear.y
-                    map_vx = math.cos(yaw) * body_vx - math.sin(yaw) * body_vy
-                    map_vy = math.sin(yaw) * body_vx + math.cos(yaw) * body_vy
                     normal_velocity = map_vx * normal_x + map_vy * normal_y
                     correction = -kp_xy * cross_error - kd_xy * normal_velocity
                     world_vx += correction * normal_x
@@ -1279,7 +1303,10 @@ class ShootControlNode(Node):
             command = Twist()
             command.linear.x = math.cos(yaw) * world_vx + math.sin(yaw) * world_vy
             command.linear.y = -math.sin(yaw) * world_vx + math.cos(yaw) * world_vy
-            command.angular.z = self._clamp(kp_yaw * yaw_error, -1.8, 1.8)
+            yaw_command_error = (
+                yaw_error if goal_distance <= deceleration_distance else 0.0
+            )
+            command.angular.z = self._clamp(kp_yaw * yaw_command_error, -1.8, 1.8)
             self.cmd_vel_pub.publish(command)
 
             next_tick += 0.02
@@ -1501,7 +1528,7 @@ class ShootControlNode(Node):
 
         if not self._navigate_route(
             "start_to_clue",
-            [(-1.03, 1.15, 180.0)],
+            [(-1.45, 1.35, -90.0), (-1.03, 1.15, 180.0)],
             nav2_poses=[(-1.25, 1.35, -90.0), GOALS[0][1:]],
         ):
             self.get_logger().error("Competition aborted before reaching the clue point")

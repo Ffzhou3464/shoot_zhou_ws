@@ -168,7 +168,7 @@ cleanup() {
 trap cleanup EXIT
 trap "exit 130" INT TERM
 if [[ -e /dev/video0 ]]; then
-  setsid ros2 launch shoot_bringup real_car.launch.py use_hardware:=false use_navigation:=false use_lidar:=false use_camera:=true use_vision:=false >>/ws/real_logs/vision.log 2>&1 &
+  setsid ros2 launch shoot_bringup real_car.launch.py use_hardware:=false use_navigation:=false use_lidar:=false use_camera:=true use_vision:=true use_slam:=false >>/ws/real_logs/vision.log 2>&1 &
   pids+=("$!")
   setsid ros2 run shoot_bringup web_telemetry_bridge.py >>/ws/real_logs/bridge.log 2>&1 &
   pids+=("$!")

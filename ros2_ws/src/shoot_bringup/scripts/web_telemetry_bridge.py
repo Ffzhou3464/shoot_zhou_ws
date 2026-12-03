@@ -41,7 +41,11 @@ class WebTelemetryBridge(Node):
         self.create_subscription(OccupancyGrid, "/map", self.on_map, map_qos)
         self.create_subscription(LaserScan, "/scan", self.on_scan, qos_profile_sensor_data)
         self.create_subscription(Path, "/plan", self.on_path, 10)
-        self.create_subscription(Image, "/target/detection_image", self.on_detection_image, qos_profile_sensor_data)
+        detection_image_qos = QoSProfile(
+            depth=10,
+            reliability=ReliabilityPolicy.RELIABLE,
+        )
+        self.create_subscription(Image, "/target/detection_image", self.on_detection_image, detection_image_qos)
         self.create_subscription(Image, "/camera/image_raw", self.on_camera_image, qos_profile_sensor_data)
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
@@ -128,6 +132,11 @@ class WebTelemetryBridge(Node):
                 "scan": self.scan_points,
                 "path": self.path_points,
                 "camera_source": self.jpeg_source,
+                "image_source": (
+                    "detection" if self.jpeg_source == "/target/detection_image"
+                    else "raw" if self.jpeg_source == "/camera/image_raw"
+                    else None
+                ),
                 "camera_age_s": None if not self.jpeg_stamp else round(time.monotonic() - self.jpeg_stamp, 2),
             }
 

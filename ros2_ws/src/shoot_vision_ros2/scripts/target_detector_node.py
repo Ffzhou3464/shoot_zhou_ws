@@ -38,6 +38,28 @@ def detect_aruco(gray, dictionary, parameters):
     return cv2.aruco.detectMarkers(gray, dictionary, parameters=parameters)
 
 
+def draw_detection_overlay(image, cx, cy, aruco_items, ring=None):
+    center = (int(cx), int(cy))
+    cv2.drawMarker(image, center, (255, 255, 0), cv2.MARKER_CROSS, 28, 2)
+    for marker_corners, target_id, tx, tz in aruco_items:
+        polygon = np.asarray(marker_corners, dtype=np.int32).reshape((-1, 1, 2))
+        cv2.polylines(image, [polygon], True, (0, 255, 0), 4, cv2.LINE_AA)
+        x, y = polygon.reshape((-1, 2))[0]
+        label = "ID:{} dx:{:+.1f}cm z:{:.2f}m".format(target_id, tx * 100.0, tz)
+        cv2.putText(
+            image, label, (int(x), max(22, int(y) - 10)),
+            cv2.FONT_HERSHEY_SIMPLEX, 0.58, (0, 255, 0), 2, cv2.LINE_AA,
+        )
+    if ring is not None:
+        px, py, lateral, _vertical, _distance, score = ring
+        cv2.circle(image, (int(px), int(py)), 8, (0, 165, 255), 2)
+        cv2.putText(
+            image, "RING dx:{:+.1f}cm {:.2f}".format(lateral * 100.0, score),
+            (int(px) + 8, int(py)), cv2.FONT_HERSHEY_SIMPLEX, 0.55,
+            (0, 165, 255), 2, cv2.LINE_AA,
+        )
+
+
 class TargetDetector(Node):
     def __init__(self):
         super().__init__("shoot_target_detector")
@@ -235,6 +257,7 @@ class TargetDetector(Node):
         corners, ids, _rejected = detect_aruco(
             gray, self.dictionary, self.detector_parameters
         )
+        aruco_items = []
         if ids is not None and len(ids):
             rvecs, tvecs, _ = cv2.aruco.estimatePoseSingleMarkers(
                 corners, self.tag_size, self.camera_matrix, self.distortion
@@ -246,7 +269,7 @@ class TargetDetector(Node):
                 tx, ty, tz = tvecs[index][0]
                 output.markers.append(self._marker(target_id, message.header.stamp, tx, ty, tz, self.tag_size, (0.15, 0.85, 0.25)))
                 if annotated is not None:
-                    cv2.aruco.drawDetectedMarkers(annotated, [corners[index]], np.asarray([[target_id]], dtype=np.int32))
+                    aruco_items.append((corners[index], target_id, tx, tz))
                     cv2.drawFrameAxes(annotated, self.camera_matrix, self.distortion, rvecs[index], tvecs[index], self.tag_size * 0.45)
 
         ring = None
@@ -255,9 +278,8 @@ class TargetDetector(Node):
         if ring is not None:
             px, py, lateral, vertical, distance, score = ring
             output.markers.append(self._marker(0, message.header.stamp, lateral, vertical, distance, 0.45, (0.95, 0.35, 0.15)))
-            if annotated is not None:
-                cv2.circle(annotated, (int(px), int(py)), 8, (0, 80, 255), 2)
-                cv2.putText(annotated, "RING {:.2f}".format(score), (int(px) + 8, int(py)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 80, 255), 2)
+        if annotated is not None:
+            draw_detection_overlay(annotated, self.cx, self.cy, aruco_items, ring)
         self.detections_pub.publish(output)
         self.get_logger().debug(
             "TIMING target_preprocess_ms={:.2f} enabled={}".format(

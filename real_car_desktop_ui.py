@@ -213,12 +213,15 @@ class MainWindow(QMainWindow):
             split.setStretchFactor(1, 2)
             layout.addWidget(split, 3)
             self.telemetry = TelemetryWorker()
-            self.telemetry.received.connect(self.map_canvas.set_telemetry)
+            self.telemetry.received.connect(self.update_telemetry)
             self.telemetry.start()
         elif mode == "shoot":
             camera_panel = self.make_camera_panel()
             self.camera.setMinimumSize(720, 430)
             layout.addWidget(camera_panel, 1)
+            self.telemetry = TelemetryWorker()
+            self.telemetry.received.connect(self.update_telemetry)
+            self.telemetry.start()
         else:
             self.countdown_label = QLabel("等待校准启动")
             self.countdown_label.setObjectName("section")
@@ -303,15 +306,24 @@ class MainWindow(QMainWindow):
     def make_camera_panel(self):
         camera_box = QWidget()
         camera_layout = QVBoxLayout(camera_box)
-        camera_title = QLabel("LIVE CAMERA  /  /camera/image_raw")
-        camera_title.setObjectName("section")
+        self.camera_title = QLabel("LIVE CAMERA  /  等待图像源")
+        self.camera_title.setObjectName("section")
         self.camera = CrosshairCamera("等待相机画面")
         self.camera.setAlignment(Qt.AlignCenter)
         self.camera.setMinimumSize(420, 320)
         self.camera.setStyleSheet("background:#0b1016;border:1px solid #293746;color:#94a3b8")
-        camera_layout.addWidget(camera_title)
+        camera_layout.addWidget(self.camera_title)
         camera_layout.addWidget(self.camera)
         return camera_box
+
+    def update_telemetry(self, data):
+        if hasattr(self, "map_canvas"):
+            self.map_canvas.set_telemetry(data)
+        source = data.get("image_source")
+        source_label = {"detection": "/target/detection_image · 视觉框选", "raw": "/camera/image_raw · 原图"}.get(
+            source, "等待图像源"
+        )
+        self.camera_title.setText("LIVE CAMERA  /  " + source_label)
 
     def badge(self, label, state):
         colors = {"ready": "#53d68a", "running": "#f6c85f", "offline": "#f07178", "unknown": "#91a2b3"}

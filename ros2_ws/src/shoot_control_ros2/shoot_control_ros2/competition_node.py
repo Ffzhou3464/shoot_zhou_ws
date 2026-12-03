@@ -21,7 +21,6 @@ from rclpy.action import ActionClient
 from rclpy.duration import Duration
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
-from rclpy.parameter import Parameter
 from rclpy.qos import qos_profile_sensor_data
 from rclpy.time import Time
 from sensor_msgs.msg import Image
@@ -54,10 +53,7 @@ MOVING_CONFIRM_TOLERANCE = 0.035
 
 class ShootControlNode(Node):
     def __init__(self):
-        super().__init__(
-            "shoot_control_ros2",
-            parameter_overrides=[Parameter("use_sim_time", value=True)],
-        )
+        super().__init__("shoot_control_ros2")
         self.declare_parameter("auto_start", False)
         self.declare_parameter("mock_clue", True)
         self.declare_parameter("clue_settle", 0.35)
@@ -70,6 +66,7 @@ class ShootControlNode(Node):
         self.declare_parameter("projectile_speed", 15.0)
         self.declare_parameter("camera_to_muzzle_offset", 0.21)
         self.declare_parameter("moving_fire_lead", 0.03)
+        self.declare_parameter("rotating_fire_lead", 0.0)
         self.declare_parameter("rotating_use_y", True)
         self.declare_parameter("rotating_y_low", ROTATING_Y_LOW)
         self.declare_parameter("rotating_y_high", ROTATING_Y_HIGH)
@@ -90,14 +87,23 @@ class ShootControlNode(Node):
         self.projectile_speed = float(self.get_parameter("projectile_speed").value)
         self.camera_to_muzzle_offset = float(self.get_parameter("camera_to_muzzle_offset").value)
         self.moving_fire_lead = float(self.get_parameter("moving_fire_lead").value)
+        self.rotating_fire_lead = float(self.get_parameter("rotating_fire_lead").value)
         self.rotating_use_y = bool(self.get_parameter("rotating_use_y").value)
         self.rotating_y_low = float(self.get_parameter("rotating_y_low").value)
         self.rotating_y_high = float(self.get_parameter("rotating_y_high").value)
         self.rotating_stable_frames = int(self.get_parameter("rotating_stable_frames").value)
         self.moving_stable_frames = int(self.get_parameter("moving_stable_frames").value)
         self.moving_min_samples = int(self.get_parameter("moving_min_samples").value)
-        if self.projectile_speed <= 0.0 or self.pose_trim_timeout_sec <= 0.0 or self.moving_fire_lead < 0.0:
-            raise ValueError("projectile_speed and pose_trim_timeout_sec must be positive; moving_fire_lead cannot be negative")
+        if (
+            self.projectile_speed <= 0.0
+            or self.pose_trim_timeout_sec <= 0.0
+            or self.moving_fire_lead < 0.0
+            or self.rotating_fire_lead < 0.0
+        ):
+            raise ValueError(
+                "projectile_speed and pose_trim_timeout_sec must be positive; "
+                "fire leads cannot be negative"
+            )
         self.mp3_dir = Path(str(self.get_parameter("mp3_dir").value))
 
         self.executor = None
@@ -133,8 +139,8 @@ class ShootControlNode(Node):
             )
 
         self.get_logger().info(
-            "Controller ready: use_sim_time=true, auto_start={}, mock_clue={}".format(
-                self.auto_start, self.mock_clue
+            "Controller ready: use_sim_time={}, auto_start={}, mock_clue={}".format(
+                self.get_parameter("use_sim_time").value, self.auto_start, self.mock_clue
             )
         )
 
@@ -494,7 +500,7 @@ class ShootControlNode(Node):
                 if 0 <= age_ns <= 500_000_000 and history and stamp_ns > 0:
                     vx, vy = self._regression_velocity(history)
                     flight_time = self._flight_time(marker.pose.position.z)
-                    lead = age_ns / 1e9 + flight_time
+                    lead = age_ns / 1e9 + flight_time + self.rotating_fire_lead
                     predicted_x = marker.pose.position.x + vx * lead
                     predicted_y = marker.pose.position.y + vy * lead
                     x_confirm = (

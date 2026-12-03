@@ -39,9 +39,24 @@ RUN apt-get update \
     fi \
  && rm -rf /var/lib/apt/lists/*
 
-RUN python3 -m pip install --break-system-packages --no-cache-dir --retries 8 --timeout 120 \
+RUN python3 -m pip install --break-system-packages --no-cache-dir --retries 5 --timeout 60 \
+      -i https://pypi.tuna.tsinghua.edu.cn/simple \
       -r src/shoot_vision_ros2/requirements.txt \
-      "numpy<2" opencv-contrib-python-headless==4.10.0.84
+      "numpy<2" opencv-contrib-python-headless==4.10.0.84 \
+ || { \
+      echo "Tsinghua PyPI mirror failed; retrying with Aliyun."; \
+      python3 -m pip install --break-system-packages --no-cache-dir --retries 5 --timeout 60 \
+        -i https://mirrors.aliyun.com/pypi/simple/ \
+        -r src/shoot_vision_ros2/requirements.txt \
+        "numpy<2" opencv-contrib-python-headless==4.10.0.84 \
+      || { \
+        echo "Aliyun PyPI mirror failed; retrying with official PyPI."; \
+        python3 -m pip install --break-system-packages --no-cache-dir --retries 5 --timeout 60 \
+          -i https://pypi.org/simple/ \
+          -r src/shoot_vision_ros2/requirements.txt \
+          "numpy<2" opencv-contrib-python-headless==4.10.0.84; \
+      }; \
+    }
 
 RUN python3 -c "import cv2, onnxruntime; from rapidocr_onnxruntime import RapidOCR; assert hasattr(cv2, 'aruco'); RapidOCR(use_cls=False)"
 

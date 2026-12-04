@@ -31,6 +31,9 @@ public:
       RCLCPP_FATAL(get_logger(), "Shooter serial initialization failed: %s", error.c_str());
       throw std::runtime_error(error);
     }
+    if (!serial_.write_bytes(stop_command_)) {
+      RCLCPP_WARN(get_logger(), "Failed writing initial stop-shoot serial frame during startup");
+    }
     subscription_ = create_subscription<std_msgs::msg::String>(
       "/shoot", 10, std::bind(&AbotShootDriver::shoot_callback, this, std::placeholders::_1));
     timer_ = create_wall_timer(10ms, std::bind(&AbotShootDriver::advance_shot, this));
@@ -41,7 +44,7 @@ public:
   ~AbotShootDriver() override
   {
     timer_.reset();
-    if (stage_ == 1 && !serial_.write_bytes(stop_command_)) {
+    if (!serial_.write_bytes(stop_command_)) {
       RCLCPP_ERROR(get_logger(), "Failed writing stop-shoot serial frame during shutdown");
     }
   }
@@ -74,9 +77,9 @@ private:
     const auto elapsed = std::chrono::steady_clock::now() - stage_time_;
     if (stage_ == 1 && elapsed >= std::chrono::milliseconds(fire_pulse_ms_)) {
       if (!serial_.write_bytes(stop_command_)) {
-        busy_ = false;
-        stage_ = 0;
-        RCLCPP_ERROR(get_logger(), "Failed writing stop-shoot serial frame");
+        RCLCPP_ERROR_THROTTLE(
+          get_logger(), *get_clock(), 500,
+          "Failed writing stop-shoot serial frame; retrying");
         return;
       }
       stage_ = 2;

@@ -1,4 +1,7 @@
 from pathlib import Path
+import tempfile
+
+import yaml
 
 from ament_index_python.packages import get_package_share_directory, get_packages_with_prefixes
 from launch import LaunchDescription
@@ -50,11 +53,33 @@ def generate_launch_description():
                     "use_lifecycle_manager": "false",
                 }.items(),
             )]
+        params_file = str(bringup_share / "config" / "nav2_params_real.yaml")
+        map_path = LaunchConfiguration("map").perform(context).strip()
+        if Path(map_path).name == "field_map.yaml":
+            params_data = yaml.safe_load(Path(params_file).read_text(encoding="utf-8"))
+            amcl_pose = (
+                params_data.setdefault("amcl", {})
+                .setdefault("ros__parameters", {})
+                .setdefault("initial_pose", {})
+            )
+            amcl_pose["x"] = 0.0
+            amcl_pose["y"] = 0.0
+            amcl_pose["z"] = 0.0
+            amcl_pose["yaw"] = 0.0
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                prefix="nav2_params_field_",
+                suffix=".yaml",
+                delete=False,
+                encoding="utf-8",
+            ) as rewritten:
+                yaml.safe_dump(params_data, rewritten, sort_keys=False)
+                params_file = rewritten.name
         return [IncludeLaunchDescription(
             PythonLaunchDescriptionSource(str(nav2_share / "launch" / "bringup_launch.py")),
             launch_arguments={
                 "map": LaunchConfiguration("map"),
-                "params_file": str(bringup_share / "config" / "nav2_params_real.yaml"),
+                "params_file": params_file,
                 "use_sim_time": "false",
                 "slam": "false",
                 "autostart": "true",
@@ -127,23 +152,36 @@ def generate_launch_description():
         vision_share / "config" / "camera_calibration.yaml"
     ).resolve()
     camera_calibration_url = "file://" + str(camera_calibration_path)
-    camera = Node(
-        package="v4l2_camera",
-        executable="v4l2_camera_node",
-        name="v4l2_camera",
-        output="screen",
-        parameters=[{
-            "video_device": LaunchConfiguration("video_device"),
+    def build_camera(context, *args, **kwargs):
+        if LaunchConfiguration("use_camera").perform(context).lower() != "true":
+            return []
+        params = {
+            "video_device": LaunchConfiguration("video_device").perform(context),
             "image_size": [640, 480],
             "camera_name": "usb_cam",
             "camera_info_url": camera_calibration_url,
-        }],
-        remappings=[
-            ("image_raw", "/camera/image_raw"),
-            ("camera_info", "/camera/camera_info"),
-        ],
-        condition=IfCondition(LaunchConfiguration("use_camera")),
-    )
+        }
+        pixel_format = LaunchConfiguration("camera_pixel_format").perform(context).strip()
+        if pixel_format:
+            params["pixel_format"] = pixel_format
+        fps_text = LaunchConfiguration("camera_fps").perform(context).strip()
+        if fps_text:
+            fps = int(fps_text)
+            if fps > 0:
+                params["time_per_frame"] = [1, fps]
+        return [Node(
+            package="v4l2_camera",
+            executable="v4l2_camera_node",
+            name="v4l2_camera",
+            output="screen",
+            parameters=[params],
+            remappings=[
+                ("image_raw", "/camera/image_raw"),
+                ("camera_info", "/camera/camera_info"),
+            ],
+        )]
+
+    camera = OpaqueFunction(function=build_camera)
 
     return LaunchDescription([
         SetEnvironmentVariable(
@@ -170,8 +208,10 @@ def generate_launch_description():
         DeclareLaunchArgument("lidar_frame", default_value="laser_link"),
         DeclareLaunchArgument("use_camera", default_value="true"),
         DeclareLaunchArgument("video_device", default_value="/dev/video0"),
+        DeclareLaunchArgument("camera_pixel_format", default_value="MJPG"),
+        DeclareLaunchArgument("camera_fps", default_value="60"),
         DeclareLaunchArgument("use_slam", default_value="false"),
-        DeclareLaunchArgument("target_processing_rate", default_value="15.0"),
+        DeclareLaunchArgument("target_processing_rate", default_value="50.0"),
         DeclareLaunchArgument("target_tag_size", default_value="0.07"),
         hardware_launch,
         lidar,

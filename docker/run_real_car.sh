@@ -127,7 +127,14 @@ cleanup() {
     trap - EXIT INT TERM
     if [[ "$save_map_on_exit" == true ]]; then
         echo "Saving map to /ws/real_maps/field_map.yaml and field_map.pgm (overwriting existing files)."
-        if ! ros2 run nav2_map_server map_saver_cli -f /ws/real_maps/field_map >>/ws/real_logs/nav.log 2>&1; then
+        rm -f /ws/real_maps/.field_map_tmp.yaml /ws/real_maps/.field_map_tmp.pgm
+        if ros2 run nav2_map_server map_saver_cli -f /ws/real_maps/.field_map_tmp >>/ws/real_logs/nav.log 2>&1 \
+            && [[ -s /ws/real_maps/.field_map_tmp.yaml && -s /ws/real_maps/.field_map_tmp.pgm ]]; then
+            sed -i "s|image:.*|image: field_map.pgm|" /ws/real_maps/.field_map_tmp.yaml
+            mv -f /ws/real_maps/.field_map_tmp.pgm /ws/real_maps/field_map.pgm
+            mv -f /ws/real_maps/.field_map_tmp.yaml /ws/real_maps/field_map.yaml
+        else
+            rm -f /ws/real_maps/.field_map_tmp.yaml /ws/real_maps/.field_map_tmp.pgm
             echo "Map save failed; inspect /ws/real_logs/nav.log." >&2
             status=1
         fi
@@ -145,7 +152,7 @@ launch_logged() {
 }
 wait_for_active() {
     node="$1"
-    for ((elapsed = 0; elapsed < 180; elapsed += 2)); do
+    for ((tick = 0; tick < 360; tick++)); do
         state="$(ros2 lifecycle get "$node" 2>/dev/null || true)"
         if [[ "$state" == active* ]]; then echo "$node is active"; return 0; fi
         if [[ -n "$nav_pid" ]] && ! kill -0 "$nav_pid" 2>/dev/null; then
@@ -153,22 +160,26 @@ wait_for_active() {
             echo "Navigation launch exited before $node became active; inspect nav.log." >&2
             return 1
         fi
-        sleep 2
+        sleep 0.5
     done
     echo "Timed out waiting for $node; inspect /ws/real_logs/nav.log." >&2
     return 1
 }
+shooter_enabled=false
+if [[ "$mode" == start ]]; then shooter_enabled=true; fi
 launch_logged hardware ros2 launch abot_driver_ros2 hardware.launch.py \
     perform_calibration:=false imu_calibration_file:=/ws/real_maps/imu_calibration.yaml \
-    use_shooter:=true use_ekf:=true fire_pulse_ms:="${SHOOT_PULSE_MS:-180}"
+    "use_shooter:=$shooter_enabled" use_ekf:=true fire_pulse_ms:="${SHOOT_PULSE_MS:-180}"
 slam_enabled=false
 if [[ "$mode" == slam ]]; then slam_enabled=true; fi
 nav_args=(ros2 launch shoot_bringup real_car.launch.py \
     use_hardware:=false use_navigation:=true use_vision:=false \
     use_lidar:=true use_camera:=false "use_slam:=$slam_enabled" \
     "video_device:=${VIDEO_DEVICE:-/dev/video0}" \
+    "camera_pixel_format:=${CAMERA_PIXEL_FORMAT:-MJPG}" \
+    "camera_fps:=${CAMERA_FPS:-60}" \
     "target_tag_size:=${TAG_SIZE:-0.07}" \
-    "target_processing_rate:=${TARGET_RATE:-15.0}")
+    "target_processing_rate:=${TARGET_RATE:-50.0}")
 if [[ -n "$map_arg" ]]; then nav_args+=("$map_arg"); fi
 nav_args+=("$@")
 launch_logged nav "${nav_args[@]}"
@@ -178,8 +189,10 @@ launch_logged vision ros2 launch shoot_bringup real_car.launch.py \
     use_hardware:=false use_navigation:=false use_lidar:=false \
     use_camera:=true use_vision:=true use_slam:=false \
     "video_device:=${VIDEO_DEVICE:-/dev/video0}" \
+    "camera_pixel_format:=${CAMERA_PIXEL_FORMAT:-MJPG}" \
+    "camera_fps:=${CAMERA_FPS:-60}" \
     "target_tag_size:=${TAG_SIZE:-0.07}" \
-    "target_processing_rate:=${TARGET_RATE:-15.0}"
+    "target_processing_rate:=${TARGET_RATE:-50.0}"
 launch_logged bridge ros2 run shoot_bringup web_telemetry_bridge.py
 if [[ "$mode" == slam ]]; then
     wait_for_active /slam_toolbox
@@ -357,7 +370,7 @@ configure_camera() {
 }
 if [[ -e "${VIDEO_DEVICE:-/dev/video0}" ]]; then
   configure_camera
-  setsid ros2 launch shoot_bringup real_car.launch.py use_hardware:=false use_navigation:=false use_lidar:=false use_camera:=true use_vision:=true use_slam:=false video_device:="${VIDEO_DEVICE:-/dev/video0}" target_tag_size:="${TAG_SIZE:-0.07}" target_processing_rate:="${TARGET_RATE:-15.0}" >>/ws/real_logs/vision.log 2>&1 &
+  setsid ros2 launch shoot_bringup real_car.launch.py use_hardware:=false use_navigation:=false use_lidar:=false use_camera:=true use_vision:=true use_slam:=false video_device:="${VIDEO_DEVICE:-/dev/video0}" camera_pixel_format:="${CAMERA_PIXEL_FORMAT:-MJPG}" camera_fps:="${CAMERA_FPS:-60}" target_tag_size:="${TAG_SIZE:-0.07}" target_processing_rate:="${TARGET_RATE:-50.0}" >>/ws/real_logs/vision.log 2>&1 &
   pids+=("$!")
   setsid ros2 run shoot_bringup web_telemetry_bridge.py >>/ws/real_logs/bridge.log 2>&1 &
   pids+=("$!")
@@ -371,7 +384,7 @@ setsid ros2 run abot_driver_ros2 abot_shoot_driver --ros-args \
   >>/ws/real_logs/control.log 2>&1 &
 driver_pid=$!
 pids+=("$driver_pid")
-sleep 1.5
+sleep 0.6
 if ! kill -0 "$driver_pid" 2>/dev/null; then
   wait "$driver_pid" || true
   echo "Shoot driver exited before becoming ready; inspect control.log." >&2
@@ -424,7 +437,9 @@ docker_args=(
     -v "$ROOT/real_logs:/ws/real_logs"
     -e "VIDEO_DEVICE=${VIDEO_DEVICE:-/dev/video0}"
     -e "TAG_SIZE=${TAG_SIZE:-0.07}"
-    -e "TARGET_RATE=${TARGET_RATE:-15.0}"
+    -e "TARGET_RATE=${TARGET_RATE:-50.0}"
+    -e "CAMERA_PIXEL_FORMAT=${CAMERA_PIXEL_FORMAT:-MJPG}"
+    -e "CAMERA_FPS=${CAMERA_FPS:-60}"
     -e "SHOOT_CONTROL_ARGS=${SHOOT_CONTROL_ARGS:-}"
     -e "SHOOT_PULSE_MS=${SHOOT_PULSE_MS:-180}"
     -e "CAMERA_APPLY_V4L2=${CAMERA_APPLY_V4L2:-0}"

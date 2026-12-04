@@ -90,7 +90,7 @@ class WebTelemetryBridge(Node):
             )
             if not detection and detection_is_fresh:
                 return
-            if stamp - self.last_jpeg_encode_wall < 0.125:
+            if stamp - self.last_jpeg_encode_wall < 0.066:
                 return
             self.last_jpeg_encode_wall = stamp
         image = self.bridge.imgmsg_to_cv2(msg, desired_encoding="bgr8")
@@ -203,7 +203,7 @@ class TelemetryHandler(BaseHTTPRequestHandler):
                             + str(len(frame)).encode() + b"\r\n\r\n" + frame + b"\r\n"
                         )
                         last_frame = frame
-                    time.sleep(0.08)
+                    time.sleep(0.04)
             except (BrokenPipeError, ConnectionResetError, OSError):
                 return
         self.send_error(404)

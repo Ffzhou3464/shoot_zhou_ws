@@ -36,7 +36,7 @@ ROOT = Path(__file__).resolve().parent
 BRIDGE = "http://127.0.0.1:8766"
 VISION_SETTINGS_PATH = ROOT / "real_maps" / "vision_settings.json"
 DEFAULT_VISION_SETTINGS = {
-    "video_device": "/dev/video0", "tag_size": 0.07, "target_rate": 15.0,
+    "video_device": "/dev/video0", "tag_size": 0.07, "target_rate": 50.0,
     "apply_v4l2": False, "exposure_mode": "", "exposure_absolute": 156,
     "show_crosshair": True, "crosshair_offset_x": 0, "crosshair_offset_y": 0,
 }
@@ -86,7 +86,7 @@ def normalize_vision_settings(values):
     return {
         "video_device": device or "/dev/video0",
         "tag_size": _bounded_float(values.get("tag_size"), 0.07, 0.0200, 0.2000),
-        "target_rate": _bounded_float(values.get("target_rate"), 15.0, 5.0, 30.0),
+        "target_rate": _bounded_float(values.get("target_rate"), 50.0, 5.0, 60.0),
         "apply_v4l2": False if apply_v4l2 is None else apply_v4l2,
         "exposure_mode": mode,
         "exposure_absolute": _bounded_int(values.get("exposure_absolute"), 156, 1, 5000),
@@ -213,17 +213,57 @@ class TelemetryWorker(QThread):
     def __init__(self, bridge_url=BRIDGE, parent=None):
         super().__init__(parent)
         self.bridge_url = bridge_url.rstrip("/")
+        self._stop_event = threading.Event()
+        self._active_event = threading.Event()
+        self._lock = threading.Lock()
+        self._response = None
+
+    def set_active(self, active):
+        if active:
+            self._active_event.set()
+        else:
+            self._active_event.clear()
+            self._close_response()
+
+    def _close_response(self):
+        with self._lock:
+            resp = self._response
+            self._response = None
+        if resp is not None:
+            try:
+                resp.close()
+            except Exception:
+                pass
+
+    def stop(self):
+        self.requestInterruption()
+        self._stop_event.set()
+        self._active_event.set()
+        self._close_response()
 
     def run(self):
         map_version = None
         cached_map = None
-        while not self.isInterruptionRequested():
+        while not self.isInterruptionRequested() and not self._stop_event.is_set():
+            if not self._active_event.is_set():
+                map_version = None
+                cached_map = None
+                self._stop_event.wait(0.25)
+                continue
             try:
                 url = self.bridge_url + "/api/telemetry"
                 if map_version is not None:
                     url += "?map_version={}".format(map_version)
-                with urllib.request.urlopen(url, timeout=1.2) as response:
-                    data = json.loads(response.read())
+                response = urllib.request.urlopen(url, timeout=1.2)
+                with self._lock:
+                    self._response = response
+                try:
+                    raw = response.read()
+                finally:
+                    self._close_response()
+                if self._stop_event.is_set():
+                    break
+                data = json.loads(raw)
                 current_version = data.get("map_version")
                 if current_version is not None and current_version != map_version:
                     map_version = current_version
@@ -235,7 +275,7 @@ class TelemetryWorker(QThread):
             except Exception:
                 map_version = None
                 cached_map = None
-            self.msleep(500)
+            self._stop_event.wait(0.5)
 
 
 class CameraWorker(QThread):
@@ -245,18 +285,52 @@ class CameraWorker(QThread):
     def __init__(self, bridge_url=BRIDGE, parent=None):
         super().__init__(parent)
         self.bridge_url = bridge_url.rstrip("/")
+        self._stop_event = threading.Event()
+        self._active_event = threading.Event()
+        self._lock = threading.Lock()
+        self._response = None
+
+    def set_active(self, active):
+        if active:
+            self._active_event.set()
+        else:
+            self._active_event.clear()
+            self._close_response()
+
+    def _close_response(self):
+        with self._lock:
+            resp = self._response
+            self._response = None
+        if resp is not None:
+            try:
+                resp.close()
+            except Exception:
+                pass
+
+    def stop(self):
+        self.requestInterruption()
+        self._stop_event.set()
+        self._active_event.set()
+        self._close_response()
 
     def run(self):
-        while not self.isInterruptionRequested():
+        while not self.isInterruptionRequested() and not self._stop_event.is_set():
+            if not self._active_event.is_set():
+                self._stop_event.wait(0.25)
+                continue
             try:
                 self.state.emit("正在连接遥测桥相机流…")
-                with urllib.request.urlopen(self.bridge_url + "/stream/camera.mjpg", timeout=5) as response:
+                response = urllib.request.urlopen(self.bridge_url + "/stream/camera.mjpg", timeout=2.5)
+                with self._lock:
+                    self._response = response
+                try:
                     buf = bytearray()
-                    while not self.isInterruptionRequested():
+                    while not self.isInterruptionRequested() and not self._stop_event.is_set() and self._active_event.is_set():
                         chunk = response.read(4096)
                         if not chunk:
                             break
                         buf.extend(chunk)
+                        latest_jpeg = None
                         while True:
                             start = buf.find(b"\xff\xd8")
                             end = buf.find(b"\xff\xd9", start + 2) if start >= 0 else -1
@@ -268,11 +342,17 @@ class CameraWorker(QThread):
                                 if start:
                                     del buf[:start]
                                 break
-                            self.frame.emit(bytes(buf[start:end + 2]))
+                            latest_jpeg = bytes(buf[start:end + 2])
                             del buf[:end + 2]
+                        if latest_jpeg is not None:
+                            self.frame.emit(latest_jpeg)
+                finally:
+                    self._close_response()
             except Exception:
+                if self._stop_event.is_set() or not self._active_event.is_set():
+                    continue
                 self.state.emit(f"等待相机/遥测桥（{self.bridge_url}）")
-                self.msleep(1500)
+                self._stop_event.wait(1.0)
 
 
 class ImuMonitorPanel(QWidget):
@@ -290,6 +370,7 @@ class ImuMonitorPanel(QWidget):
         self.frame_count = 0
         self.window_seconds = 10
         self.paused = False
+        self._last_ui_refresh = 0.0
         self.metric_values = {}
 
         layout = QVBoxLayout(self)
@@ -410,8 +491,10 @@ class ImuMonitorPanel(QWidget):
         self.samples.append((now, self.roll, self.pitch, self.yaw_unwrapped, gx_deg, gy_deg, gz_deg))
         while self.samples and now - self.samples[0][0] > 60.0:
             self.samples.popleft()
-        self._refresh_values()
-        self._refresh_waveform()
+        if now - self._last_ui_refresh >= 0.10:
+            self._last_ui_refresh = now
+            self._refresh_values()
+            self._refresh_waveform()
 
     def _refresh_values(self):
         now = time.monotonic()
@@ -855,6 +938,7 @@ class MainWindow(QMainWindow):
         self.calibration_started_at = None
         self._process_stdout_buffer = ""
         self.process_stop_requested = False
+        self.race_ready_for_go = False
         self.imu_calibration_status = "未校准"
         self.docker_ok, self.docker_error = self.check_docker()
         root = QWidget()
@@ -1101,10 +1185,12 @@ class MainWindow(QMainWindow):
             self.imu_calibration_status = "已校准"
             self.imu_panel.set_calibration_status(self.imu_calibration_status)
             self.countdown_label.setText("60s 校准完成并已保存 · 实时监控中")
-        if self.ui_mode == "race" and self.auto_start_pending and "Enter 1 in the foreground" in self.readiness_text:
-            self.auto_start_pending = False
-            target_process = self.process
-            QTimer.singleShot(1200, lambda process=target_process: self._send_start_signal(process))
+        if self.ui_mode == "race" and "Enter 1 in the foreground" in self.readiness_text:
+            self.race_ready_for_go = True
+            if self.auto_start_pending:
+                self.auto_start_pending = False
+                target_process = self.process
+                QTimer.singleShot(400, lambda process=target_process: self._send_start_signal(process))
 
     def add_action_buttons(self, parent):
         row = QHBoxLayout()
@@ -1178,7 +1264,7 @@ class MainWindow(QMainWindow):
         self.tag_size_spin.setToolTip("实测 ArUco 黑框外缘边长，不含白边")
         device_form.addRow("TAG_SIZE (m)", self.tag_size_spin)
         self.target_rate_spin = QDoubleSpinBox()
-        self.target_rate_spin.setRange(5.0, 30.0)
+        self.target_rate_spin.setRange(5.0, 60.0)
         self.target_rate_spin.setDecimals(1)
         self.target_rate_spin.setSingleStep(1.0)
         self.target_rate_spin.setSuffix(" Hz")
@@ -1520,8 +1606,17 @@ class MainWindow(QMainWindow):
             self.countdown_label.setText("60s 静止采样已满 · 等待保存确认" if elapsed >= 60
                                          else f"60s 静止校准中 · 剩余 {60 - elapsed}s")
 
+    def _sync_bridge_workers(self):
+        process_active = self.process is not None and self.process.state() != QProcess.NotRunning
+        bridge_active = process_active or (self.is_remote and self.remote_status.get("container") == "true")
+        if hasattr(self, "telemetry"):
+            self.telemetry.set_active(bridge_active)
+        if hasattr(self, "camera_worker"):
+            self.camera_worker.set_active(bridge_active)
+
     def refresh_status_and_logs(self):
         self._drain_container_stop_messages()
+        self._sync_bridge_workers()
         if self.is_remote:
             self._refresh_remote_status()
             return
@@ -1847,7 +1942,7 @@ class MainWindow(QMainWindow):
         env = QProcessEnvironment.systemEnvironment()
         values = self.apply_vision_environment(env, self._vision_settings_for_start())
         values["SHOOT_ZHOU_CONTAINER_NAME"] = self.container_name
-        for passthrough_key in ("SHOOT_PULSE_MS", "SHOOT_CONTROL_ARGS"):
+        for passthrough_key in ("SHOOT_PULSE_MS", "SHOOT_CONTROL_ARGS", "CAMERA_PIXEL_FORMAT", "CAMERA_FPS"):
             passthrough_value = os.environ.get(passthrough_key, "").strip()
             if passthrough_value:
                 values[passthrough_key] = passthrough_value
@@ -1860,6 +1955,7 @@ class MainWindow(QMainWindow):
         self.process = QProcess(self)
         self._process_stdout_buffer = ""
         self.process_stop_requested = False
+        self.race_ready_for_go = False
         self.process.setProcessEnvironment(env)
         self.process.setWorkingDirectory(str(ROOT))
         self.process.setProgram(args[0])
@@ -1911,6 +2007,7 @@ class MainWindow(QMainWindow):
         self.process = QProcess(self)
         self._process_stdout_buffer = ""
         self.process_stop_requested = False
+        self.race_ready_for_go = False
         self.process.setWorkingDirectory(str(ROOT))
         env = self.process.processEnvironment()
         env.insert("TERM", "xterm-256color")
@@ -1981,15 +2078,18 @@ class MainWindow(QMainWindow):
                     self.imu_calibration_status = "已校准"
                     self.imu_panel.set_calibration_status(self.imu_calibration_status)
                     self.countdown_label.setText("60s 校准完成并已保存 · 实时监控中")
-                if self.ui_mode == "race" and self.auto_start_pending and "Enter 1 in the foreground" in self.readiness_text:
-                    self.auto_start_pending = False
-                    target_process = self.process
-                    QTimer.singleShot(1200, lambda process=target_process: self._send_start_signal(process))
+                if self.ui_mode == "race" and "Enter 1 in the foreground" in self.readiness_text:
+                    self.race_ready_for_go = True
+                    if self.auto_start_pending:
+                        self.auto_start_pending = False
+                        target_process = self.process
+                        QTimer.singleShot(400, lambda process=target_process: self._send_start_signal(process))
 
     def _process_finished(self, code, status):
         completed_action = self.action_mode
         stop_requested = self.process_stop_requested
         self.process_stop_requested = False
+        self.race_ready_for_go = False
         self.auto_start_pending = False
         self.readiness_text = ""
         if self.ui_mode == "imu":
@@ -2078,7 +2178,7 @@ class MainWindow(QMainWindow):
         elif key == "go":
             if not self.process or self.process.state() == QProcess.NotRunning:
                 self.append_log("请先启动系统，再一键起跑。")
-            elif "Enter 1 in the foreground" in self.readiness_text:
+            elif self.race_ready_for_go or "Enter 1 in the foreground" in self.readiness_text:
                 self.send_input(b"1\n")
                 self.append_log("已发送起跑信号 1。")
             else:
@@ -2094,6 +2194,7 @@ class MainWindow(QMainWindow):
             target_proc = self.process
             self.process_stop_requested = True
             self.auto_start_pending = False
+            self.race_ready_for_go = False
             self.readiness_text = ""
             if self.ui_mode == "imu":
                 self.calibration_started_at = None
@@ -2269,55 +2370,62 @@ class MainWindow(QMainWindow):
             self.timer.stop()
         self.remote_start_cancelled = True
         self.remote_start_pending = False
-        if self.remote_start_worker is not None:
-            self.remote_start_worker.stop()
-            if self.remote_start_worker.isRunning():
-                self.remote_start_worker.wait(1500)
-        for worker in (self.remote_status_worker, self.remote_tunnel_worker):
-            if worker is not None:
-                worker.stop()
-        for worker in (self.remote_status_worker, self.remote_tunnel_worker):
-            if worker is not None and worker.isRunning():
-                worker.wait(1500)
-        if hasattr(self, "telemetry"):
-            self.telemetry.requestInterruption()
-            self.telemetry.wait(1500)
-        if hasattr(self, "camera_worker"):
-            self.camera_worker.requestInterruption()
-            self.camera_worker.wait(5500)
+        process_running = self.process is not None and self.process.state() != QProcess.NotRunning
+        container_running = self.remote_status.get("container") == "true"
+        stoppable = [
+            worker for worker in (
+                self.remote_start_worker,
+                self.remote_status_worker,
+                self.remote_tunnel_worker,
+                getattr(self, "telemetry", None),
+                getattr(self, "camera_worker", None),
+            )
+            if worker is not None
+        ]
+        for worker in stoppable:
+            worker.stop()
+        for worker in stoppable:
+            if worker.isRunning():
+                worker.wait(600)
         for worker in self._vision_workers:
-            worker.wait(11000)
+            if worker.isRunning():
+                worker.wait(1500)
         for worker in list(self.remote_workers):
             if worker.isRunning():
-                worker.wait(9000)
-        timeout = 15 if self.ui_mode == "slam" and self.process and self.process.state() != QProcess.NotRunning else 2
-        self._stop_named_container(minimal_blocking=True, stop_timeout=timeout)
+                worker.wait(1000)
+        if process_running or container_running:
+            timeout = 15 if self.ui_mode == "slam" and process_running else 2
+            self._stop_named_container(minimal_blocking=True, stop_timeout=timeout)
         if self.process and self.process.state() != QProcess.NotRunning:
-            self.process.waitForFinished(500)
+            self.process.waitForFinished(400)
             if self.process.state() != QProcess.NotRunning:
                 self.process.terminate()
-                self.process.waitForFinished(1000)
+                self.process.waitForFinished(600)
             if self.process.state() != QProcess.NotRunning:
                 self.process.kill()
-                self.process.waitForFinished(1000)
+                self.process.waitForFinished(500)
         event.accept()
 
     def closeEvent(self, event):
         if self.is_remote:
             self._close_remote(event)
             return
-        if hasattr(self, "telemetry"):
-            self.telemetry.requestInterruption()
-            self.telemetry.wait(1500)
-        if hasattr(self, "camera_worker"):
-            self.camera_worker.requestInterruption()
-            self.camera_worker.wait(5500)
+        if hasattr(self, "timer"):
+            self.timer.stop()
+        process_running = self.process is not None and self.process.state() != QProcess.NotRunning
+        for worker in (getattr(self, "telemetry", None), getattr(self, "camera_worker", None)):
+            if worker is not None:
+                worker.stop()
+        for worker in (getattr(self, "telemetry", None), getattr(self, "camera_worker", None)):
+            if worker is not None and worker.isRunning():
+                worker.wait(600)
         for worker in self._vision_workers:
-            worker.wait(11000)
-        if self.process and self.process.state() != QProcess.NotRunning:
+            if worker.isRunning():
+                worker.wait(1500)
+        if process_running:
             self.send_input(b"\x03")
             self.process.waitForFinished(2500)
-        self._stop_named_container(minimal_blocking=True)
+            self._stop_named_container(minimal_blocking=True)
         if self.process and self.process.state() != QProcess.NotRunning:
             self.process.waitForFinished(1500)
             if self.process.state() != QProcess.NotRunning:

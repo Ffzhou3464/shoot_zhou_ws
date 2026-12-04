@@ -155,7 +155,7 @@ def build_remote_status_script(remote_dir, video_device, container_name):
         '    if [[ -f "$path" ]]; then value=1; else value=0; fi',
         "    printf 'S\\t%s\\t%s\\n' \"$key\" \"$value\"",
         "  done",
-        "  if (( frame_n == 1 || frame_n % 4 == 0 )); then",
+        "  if (( frame_n == 1 || frame_n % 10 == 0 )); then",
         "    if docker info >/dev/null 2>&1; then docker_state=ready; else docker_state=offline; fi",
         "  fi",
         '  running=$(docker inspect --format \'{{.State.Running}}\' "$container_name" 2>/dev/null || true)', 
@@ -177,7 +177,7 @@ def build_remote_status_script(remote_dir, video_device, container_name):
         "    else offsets[$name]=$offset; fi",
         "  done",
         "  printf 'END\\n' || exit 0",
-        "  sleep 1.5",
+        "  sleep 0.6",
         "done",
     ]
     return "\n".join(lines)

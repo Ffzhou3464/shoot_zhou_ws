@@ -149,6 +149,17 @@ private:
 
   void command_callback(const geometry_msgs::msg::Twist::SharedPtr message)
   {
+    if (!std::isfinite(message->linear.x) || !std::isfinite(message->linear.y) ||
+      !std::isfinite(message->angular.z))
+    {
+      target_x_ = 0.0;
+      target_y_ = 0.0;
+      target_z_ = 0.0;
+      RCLCPP_WARN_THROTTLE(
+        get_logger(), *get_clock(), 3000,
+        "Ignoring non-finite /cmd_vel command; forcing zero velocity");
+      return;
+    }
     target_x_ = std::clamp(message->linear.x * 100.0, -static_cast<double>(max_speed_x_), static_cast<double>(max_speed_x_));
     target_y_ = std::clamp(message->linear.y * 100.0, -static_cast<double>(max_speed_y_), static_cast<double>(max_speed_y_));
     target_z_ = std::clamp(message->angular.z * 100.0, -static_cast<double>(max_speed_z_), static_cast<double>(max_speed_z_));
@@ -259,7 +270,7 @@ private:
   {
     abot_driver_ros2::Frame response;
     if (!serial_.transact(abot_driver_ros2::ID_GET_IMU_DATA, response, 60) ||
-      response.id != abot_driver_ros2::ID_GET_IMU_DATA || response.payload.size() < sizeof(float) * 9)
+      response.id != abot_driver_ros2::ID_GET_IMU_DATA || response.payload_size < sizeof(float) * 9)
     {
       RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 3000, "Base IMU response timed out or was malformed");
       return;

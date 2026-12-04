@@ -2,7 +2,9 @@
 """ROS 2 competition flow for clue detection and placeholder shooting."""
 
 import math
+import os
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -1135,31 +1137,51 @@ class ShootControlNode(Node):
             return None
         return False
     def _play_mp3(self, path):
+        return self._play_mp3_sequence([path])
+
+    def _play_mp3_sequence(self, paths):
         self._stop_audio_process()
-        path = Path(path)
-        if not path.is_file():
-            self.get_logger().warning("Audio file missing; continuing: {}".format(path))
+        valid_paths = []
+        for raw_path in paths:
+            path = Path(raw_path)
+            if not path.is_file():
+                self.get_logger().warning("Audio file missing; continuing: {}".format(path))
+                continue
+            valid_paths.append(path)
+        if not valid_paths:
             return False
 
         player = shutil.which("mplayer")
         if player:
-            command = [player, "-nolirc", "-really-quiet", str(path)]
+            command = [player, "-nolirc", "-really-quiet", *(str(p) for p in valid_paths)]
         else:
             player = shutil.which("ffplay")
             if not player:
                 self.get_logger().warning(
-                    "Neither mplayer nor ffplay is installed; skipping {}".format(path.name)
+                    "Neither mplayer nor ffplay is installed; skipping {}".format(
+                        ", ".join(p.name for p in valid_paths)
+                    )
                 )
                 return False
-            command = [
-                player,
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-nodisp",
-                "-autoexit",
-                str(path),
-            ]
+            if len(valid_paths) == 1:
+                command = [
+                    player,
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-nodisp",
+                    "-autoexit",
+                    str(valid_paths[0]),
+                ]
+            else:
+                command = [
+                    "sh",
+                    "-c",
+                    'player="$1"; shift; for f in "$@"; do "$player" -hide_banner -loglevel error -nodisp -autoexit "$f"; done',
+                    "_",
+                    player,
+                    *(str(p) for p in valid_paths),
+                ]
 
         try:
             self.audio_process = subprocess.Popen(
@@ -1179,18 +1201,24 @@ class ShootControlNode(Node):
         self.audio_process = None
         if process is None or process.poll() is not None:
             return
-        process.terminate()
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+        except OSError:
+            process.terminate()
         try:
             process.wait(timeout=0.5)
         except subprocess.TimeoutExpired:
-            process.kill()
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except OSError:
+                process.kill()
             process.wait()
 
     def destroy_node(self):
         self._stop_audio_process()
         return super().destroy_node()
 
-    def _announce_target(self, kind, target_id):
+    def _resolve_target_audio(self, kind, target_id):
         self.get_logger().info("Target identified: {} {}".format(kind, target_id))
         candidates = (
             self.mp3_dir / ("spin" if kind == "rotating" else "move") / "{}.mp3".format(target_id),
@@ -1200,8 +1228,22 @@ class ShootControlNode(Node):
         audio = next((candidate for candidate in candidates if candidate.is_file()), None)
         if audio is None:
             self.get_logger().warning("No target audio found for {}".format(target_id))
-            return
-        self._play_mp3(audio)
+        return audio
+
+    def _announce_target(self, kind, target_id):
+        audio = self._resolve_target_audio(kind, target_id)
+        if audio is not None:
+            self._play_mp3(audio)
+
+    def _announce_targets(self, *targets):
+        audios = [
+            audio
+            for kind, target_id in targets
+            for audio in (self._resolve_target_audio(kind, target_id),)
+            if audio is not None
+        ]
+        if audios:
+            self._play_mp3_sequence(audios)
 
     def _wait_for_nav_server(self, timeout_sec=120.0):
         deadline = time.monotonic() + timeout_sec
@@ -1747,8 +1789,7 @@ class ShootControlNode(Node):
             self._publish_stop()
             return False
         rotating_id, moving_id = target_ids
-        self._announce_target("rotating", rotating_id)
-        self._announce_target("moving", moving_id)
+        self._announce_targets(("rotating", rotating_id), ("moving", moving_id))
 
         routes = (
             ("ring", -1.10, 0.50, -90.0, 0, None),
@@ -1824,8 +1865,12 @@ class ShootControlNode(Node):
                         return False
                     alignment = self._align_to_target(0, allow_motion=True)
                     if alignment is not True:
-                        self.get_logger().error("Ring target lost during re-trim; refusing blind fire")
-                        return False
+                        if not self.allow_ring_blind_fire:
+                            self.get_logger().error("Ring target lost during re-trim; refusing blind fire")
+                            return False
+                        self.get_logger().warning(
+                            "Ring visual alignment unavailable after re-trim; allow_ring_blind_fire=true permits the shot"
+                        )
                     pose = self._lookup_pose()
                     expected_x, expected_y, _ = self._field_pose(
                         x, y + BASE_LINK_OFFSET_X, yaw_deg
@@ -1845,6 +1890,11 @@ class ShootControlNode(Node):
                     self.get_logger().error("Competition aborted before rotating target entered its lead window")
                     return False
                 if aim_result is None:
+                    if not self.allow_ring_blind_fire:
+                        self.get_logger().error(
+                            "Competition aborted: rotating target was not visually aligned; refusing blind fire"
+                        )
+                        return False
                     self._blind_fire_fallback(name)
             elif name == "moving":
                 alignment = self._align_moving_station()
@@ -1860,6 +1910,11 @@ class ShootControlNode(Node):
                         return False
                     blind_fire = aim_result is None
                 if blind_fire:
+                    if not self.allow_ring_blind_fire:
+                        self.get_logger().error(
+                            "Competition aborted: moving target was not visually aligned; refusing blind fire"
+                        )
+                        return False
                     self._blind_fire_fallback(name)
             message = String()
             message.data = "fire"

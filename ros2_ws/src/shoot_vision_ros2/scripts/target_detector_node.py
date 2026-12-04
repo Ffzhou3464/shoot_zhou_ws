@@ -112,6 +112,7 @@ class TargetDetector(Node):
         if self.processing_period_ns <= 0:
             raise ValueError("processing_rate must be positive")
         self.last_image_stamp_ns = 0
+        self.last_image_wall_ns = 0
         self.last_ring_diagnostic_wall = 0.0
         self.last_real_ring_wall = 0.0
         self.ring_luma_stats = (0.0, 0.0, 0.0)
@@ -132,7 +133,7 @@ class TargetDetector(Node):
         self.ring_templates = (
             [("sim_texture", simulated)]
             if self.simulation_mode
-            else [("real_52", self.ring_template), ("sim_texture", simulated)]
+            else [("real_52", self.ring_template)]
         )
         self.detections_pub = self.create_publisher(MarkerArray, "/target/detections", 10)
         self.image_pub = self.create_publisher(Image, "/target/detection_image", 10)
@@ -248,7 +249,7 @@ class TargetDetector(Node):
                 region = hsv[max(0, y-r):y+r+1, max(0, x-r):x+r+1]
                 yellow = cv2.inRange(region, (15, 100, 35), (38, 255, 255))
                 yellow_count = cv2.countNonZero(yellow)
-                distance = self.fx * .28 / (2 * radius)
+                distance = self.fx * self.ring_diameter / (2 * radius)
                 if yellow_count < 8:
                     reason = "yellow<8"
                 elif distance > self.ring_max_distance:
@@ -306,12 +307,18 @@ class TargetDetector(Node):
     def image_callback(self, message):
         if self.simulation_mode and self.active_target_id == 255:
             return
-        stamp_ns = message.header.stamp.sec * 1_000_000_000 + message.header.stamp.nanosec
-        if stamp_ns and self.last_image_stamp_ns:
-            if stamp_ns - self.last_image_stamp_ns < self.processing_period_ns:
+        if self.simulation_mode:
+            stamp_ns = message.header.stamp.sec * 1_000_000_000 + message.header.stamp.nanosec
+            if stamp_ns and self.last_image_stamp_ns:
+                if stamp_ns - self.last_image_stamp_ns < self.processing_period_ns:
+                    return
+            if stamp_ns:
+                self.last_image_stamp_ns = stamp_ns
+        else:
+            now_wall_ns = time.monotonic_ns()
+            if self.last_image_wall_ns and now_wall_ns - self.last_image_wall_ns < self.processing_period_ns:
                 return
-        if stamp_ns:
-            self.last_image_stamp_ns = stamp_ns
+            self.last_image_wall_ns = now_wall_ns
         try:
             image = self.bridge.imgmsg_to_cv2(message, desired_encoding="bgr8")
         except Exception as error:

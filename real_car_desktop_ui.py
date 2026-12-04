@@ -939,6 +939,9 @@ class MainWindow(QMainWindow):
         self._process_stdout_buffer = ""
         self.process_stop_requested = False
         self.race_ready_for_go = False
+        self.teleop_keys = set()
+        self.teleop_linear_speed = 0.25
+        self.teleop_angular_speed = 0.70
         self.imu_calibration_status = "未校准"
         self.docker_ok, self.docker_error = self.check_docker()
         root = QWidget()
@@ -975,6 +978,11 @@ class MainWindow(QMainWindow):
             self.telemetry = TelemetryWorker(self.bridge_url)
             self.telemetry.received.connect(self.update_telemetry)
             self.telemetry.start()
+            if mode == "slam":
+                layout.addWidget(self.make_slam_teleop_panel())
+                self.teleop_timer = QTimer(self)
+                self.teleop_timer.timeout.connect(self._send_teleop_tick)
+                self.teleop_timer.start(100)
         elif mode == "shoot":
             split = QSplitter(Qt.Horizontal)
             camera_panel = self.make_camera_panel()
@@ -1211,6 +1219,182 @@ class MainWindow(QMainWindow):
             row.addWidget(button)
             self.buttons[key] = button
         parent.addLayout(row)
+
+    def make_slam_teleop_panel(self):
+        box = QGroupBox("建图遥控（WASD 全向移动 · QE 旋转 · 空格急停，松手即停）")
+        row = QHBoxLayout(box)
+        row.setSpacing(8)
+        row.addWidget(QLabel("速度档位"))
+        self.teleop_speed_combo = QComboBox()
+        self.teleop_speed_combo.addItem("低速（0.15 m/s · 0.45 rad/s）", (0.15, 0.45))
+        self.teleop_speed_combo.addItem("中速（0.25 m/s · 0.70 rad/s）", (0.25, 0.70))
+        self.teleop_speed_combo.addItem("高速（0.35 m/s · 1.00 rad/s）", (0.35, 1.00))
+        self.teleop_speed_combo.setCurrentIndex(1)
+        self.teleop_speed_combo.currentIndexChanged.connect(self._on_teleop_speed_changed)
+        self.teleop_speed_combo.setFocusPolicy(Qt.NoFocus)
+        row.addWidget(self.teleop_speed_combo)
+        for label, key_name in (
+            ("Q 左转", "q"), ("W 前进", "w"), ("E 右转", "e"),
+            ("A 左移", "a"), ("S 后退", "s"), ("D 右移", "d"),
+        ):
+            btn = QPushButton(label)
+            btn.setFocusPolicy(Qt.NoFocus)
+            btn.pressed.connect(lambda k=key_name: self._teleop_press(k))
+            btn.released.connect(lambda k=key_name: self._teleop_release(k))
+            row.addWidget(btn)
+        stop_btn = QPushButton("空格 急停")
+        stop_btn.setFocusPolicy(Qt.NoFocus)
+        stop_btn.clicked.connect(self._teleop_stop_now)
+        row.addWidget(stop_btn)
+        self.pid_record_active = False
+        self.pid_record_button = QPushButton("录 PID/斜坡 CSV")
+        self.pid_record_button.setFocusPolicy(Qt.NoFocus)
+        self.pid_record_button.clicked.connect(self._toggle_pid_recording)
+        row.addWidget(self.pid_record_button)
+        self.teleop_status_label = QLabel("待命")
+        self.teleop_status_label.setStyleSheet("color:#8fd3f4;padding:0 6px")
+        row.addWidget(self.teleop_status_label)
+        row.addStretch(1)
+        return box
+
+    def _on_teleop_speed_changed(self, _index):
+        data = self.teleop_speed_combo.currentData()
+        if data:
+            self.teleop_linear_speed, self.teleop_angular_speed = data
+
+    def _teleop_press(self, key_name):
+        self.teleop_keys.add(key_name)
+        self._send_teleop_tick()
+
+    def _teleop_release(self, key_name):
+        self.teleop_keys.discard(key_name)
+        if not self.teleop_keys:
+            self._post_cmd_vel(0.0, 0.0, 0.0)
+            if hasattr(self, "teleop_status_label"):
+                self.teleop_status_label.setText("已停")
+
+    def _teleop_stop_now(self):
+        self.teleop_keys.clear()
+        self._post_cmd_vel(0.0, 0.0, 0.0)
+        if hasattr(self, "teleop_status_label"):
+            self.teleop_status_label.setText("急停 0.0")
+
+    def _send_teleop_tick(self):
+        if self.ui_mode != "slam" or not self.teleop_keys:
+            return
+        if not (self.process and self.process.state() != QProcess.NotRunning):
+            self.teleop_keys.clear()
+            return
+        vx = (1.0 if "w" in self.teleop_keys else 0.0) - (1.0 if "s" in self.teleop_keys else 0.0)
+        vy = (1.0 if "a" in self.teleop_keys else 0.0) - (1.0 if "d" in self.teleop_keys else 0.0)
+        wz = (1.0 if "q" in self.teleop_keys else 0.0) - (1.0 if "e" in self.teleop_keys else 0.0)
+        vx *= self.teleop_linear_speed
+        vy *= self.teleop_linear_speed
+        wz *= self.teleop_angular_speed
+        self._post_cmd_vel(vx, vy, wz)
+        if hasattr(self, "teleop_status_label"):
+            self.teleop_status_label.setText(f"vx={vx:+.2f} vy={vy:+.2f} wz={wz:+.2f}")
+
+    def _toggle_pid_recording(self):
+        if not (self.process and self.process.state() != QProcess.NotRunning):
+            self.append_log("请先点“开始建图”，再录制 PID/斜坡数据。")
+            return
+        starting = not self.pid_record_active
+        action = "start" if starting else "stop"
+        url = self.bridge_url.rstrip("/") + "/api/record_pid"
+        csv_url = self.bridge_url.rstrip("/") + "/api/pid_csv"
+        payload = json.dumps({"action": action}).encode("utf-8")
+        self.pid_record_button.setEnabled(False)
+
+        def _worker():
+            try:
+                req = urllib.request.Request(
+                    url, data=payload, headers={"Content-Type": "application/json"}, method="POST"
+                )
+                with urllib.request.urlopen(req, timeout=2.0) as resp:
+                    info = json.loads(resp.read().decode("utf-8"))
+                saved_local = ""
+                if not starting and info.get("ok") and info.get("file"):
+                    with urllib.request.urlopen(csv_url, timeout=4.0) as csv_resp:
+                        csv_bytes = csv_resp.read()
+                    local_dir = ROOT / "real_logs"
+                    local_dir.mkdir(parents=True, exist_ok=True)
+                    local_file = local_dir / info["file"]
+                    local_file.write_bytes(csv_bytes)
+                    saved_local = str(local_file)
+                QTimer.singleShot(
+                    0, lambda i=info, s=saved_local, st=starting: self._on_pid_record_done(True, i, s, st)
+                )
+            except Exception as exc:
+                QTimer.singleShot(
+                    0, lambda e=str(exc), st=starting: self._on_pid_record_done(False, {"error": e}, "", st)
+                )
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_pid_record_done(self, ok, info, saved_local, was_starting):
+        self.pid_record_button.setEnabled(True)
+        if not ok:
+            self.append_log(f"PID 数据录制操作失败：{info.get('error', '未知错误')}")
+            return
+        if was_starting:
+            self.pid_record_active = True
+            self.pid_record_button.setText("停止并保存 CSV")
+            self.teleop_status_label.setText("录制 50Hz CSV 中…")
+            self.append_log(f"开始 50Hz 录制 PID/斜坡数据：{info.get('file', '')}（可依次跑前后/横移/旋转/急停）")
+        else:
+            self.pid_record_active = False
+            self.pid_record_button.setText("录 PID/斜坡 CSV")
+            rows = info.get("rows", 0)
+            self.teleop_status_label.setText(f"已保存 {rows} 帧")
+            if saved_local:
+                self.append_log(f"PID/斜坡数据已自动下载到本机：{saved_local}（共 {rows} 帧）")
+            else:
+                self.append_log(f"远端录制已停止（共 {rows} 帧，文件位于实车 real_logs/{info.get('file', '')}）")
+
+    def _post_cmd_vel(self, vx, vy, wz):
+        url = self.bridge_url.rstrip("/") + "/api/cmd_vel"
+        payload = json.dumps({"vx": vx, "vy": vy, "wz": wz}).encode("utf-8")
+        def _send():
+            try:
+                req = urllib.request.Request(
+                    url, data=payload, headers={"Content-Type": "application/json"}, method="POST"
+                )
+                with urllib.request.urlopen(req, timeout=0.35):
+                    pass
+            except Exception:
+                pass
+        threading.Thread(target=_send, daemon=True).start()
+
+    def keyPressEvent(self, event):
+        if self.ui_mode == "slam" and not event.isAutoRepeat():
+            mapping = {
+                Qt.Key_W: "w", Qt.Key_S: "s", Qt.Key_A: "a",
+                Qt.Key_D: "d", Qt.Key_Q: "q", Qt.Key_E: "e",
+            }
+            if event.key() == Qt.Key_Space:
+                self._teleop_stop_now()
+                event.accept()
+                return
+            key_name = mapping.get(event.key())
+            if key_name:
+                self._teleop_press(key_name)
+                event.accept()
+                return
+        super().keyPressEvent(event)
+
+    def keyReleaseEvent(self, event):
+        if self.ui_mode == "slam" and not event.isAutoRepeat():
+            mapping = {
+                Qt.Key_W: "w", Qt.Key_S: "s", Qt.Key_A: "a",
+                Qt.Key_D: "d", Qt.Key_Q: "q", Qt.Key_E: "e",
+            }
+            key_name = mapping.get(event.key())
+            if key_name:
+                self._teleop_release(key_name)
+                event.accept()
+                return
+        super().keyReleaseEvent(event)
 
     def make_camera_panel(self):
         camera_box = QWidget()
@@ -2366,6 +2550,9 @@ class MainWindow(QMainWindow):
             )
 
     def _close_remote(self, event):
+        if hasattr(self, "teleop_timer"):
+            self.teleop_timer.stop()
+            self.teleop_keys.clear()
         if hasattr(self, "timer"):
             self.timer.stop()
         self.remote_start_cancelled = True
@@ -2410,6 +2597,9 @@ class MainWindow(QMainWindow):
         if self.is_remote:
             self._close_remote(event)
             return
+        if hasattr(self, "teleop_timer"):
+            self.teleop_timer.stop()
+            self.teleop_keys.clear()
         if hasattr(self, "timer"):
             self.timer.stop()
         process_running = self.process is not None and self.process.state() != QProcess.NotRunning

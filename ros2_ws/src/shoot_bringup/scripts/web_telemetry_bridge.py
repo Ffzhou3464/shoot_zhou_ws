@@ -1,20 +1,23 @@
 #!/usr/bin/env python3
+import csv
 import json
 import math
+import os
 import threading
 import time
+from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 import cv2
 import rclpy
 from cv_bridge import CvBridge
-from geometry_msgs.msg import PoseStamped
-from nav_msgs.msg import OccupancyGrid, Path
+from geometry_msgs.msg import PoseStamped, Twist
+from nav_msgs.msg import OccupancyGrid, Odometry, Path as NavPath
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy, qos_profile_sensor_data
-from sensor_msgs.msg import Image, LaserScan
+from sensor_msgs.msg import Image, Imu, LaserScan
 from tf2_ros import Buffer, TransformListener
 
 
@@ -43,7 +46,10 @@ class WebTelemetryBridge(Node):
         )
         self.create_subscription(OccupancyGrid, "/map", self.on_map, map_qos)
         self.create_subscription(LaserScan, "/scan", self.on_scan, qos_profile_sensor_data)
-        self.create_subscription(Path, "/plan", self.on_path, 10)
+        self.create_subscription(NavPath, "/plan", self.on_path, 10)
+        self.create_subscription(Twist, "/cmd_vel", self.on_cmd_vel, 20)
+        self.create_subscription(Odometry, "/wheel_odom", self.on_wheel_odom, 50)
+        self.create_subscription(Imu, "/imu/data", self.on_imu, qos_profile_sensor_data)
         detection_image_qos = QoSProfile(
             depth=10,
             reliability=ReliabilityPolicy.RELIABLE,
@@ -52,7 +58,19 @@ class WebTelemetryBridge(Node):
         self.create_subscription(Image, "/camera/image_raw", self.on_camera_image, qos_profile_sensor_data)
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
+        self.cmd_vel_pub = self.create_publisher(Twist, "/cmd_vel", 10)
+        self.teleop_active = False
+        self.last_teleop_wall = 0.0
+        self.latest_cmd = (0.0, 0.0, 0.0)
+        self.latest_imu_wz = 0.0
+        self.pid_recording = False
+        self.pid_record_start = 0.0
+        self.pid_csv_file = None
+        self.pid_csv_writer = None
+        self.pid_csv_path = ""
+        self.pid_rows = 0
         self.create_timer(0.2, self.update_pose)
+        self.create_timer(0.1, self.teleop_watchdog)
 
     def on_map(self, msg):
         info = msg.info
@@ -155,6 +173,115 @@ class WebTelemetryBridge(Node):
                 "camera_age_s": None if not self.jpeg_stamp else round(time.monotonic() - self.jpeg_stamp, 2),
             }
 
+    def on_cmd_vel(self, msg):
+        with self.lock:
+            self.latest_cmd = (
+                float(msg.linear.x),
+                float(msg.linear.y),
+                float(msg.angular.z),
+            )
+
+    def on_imu(self, msg):
+        with self.lock:
+            self.latest_imu_wz = float(msg.angular_velocity.z)
+
+    def on_wheel_odom(self, msg):
+        with self.lock:
+            if not self.pid_recording or self.pid_csv_writer is None:
+                return
+            t = time.monotonic() - self.pid_record_start
+            cmd_vx, cmd_vy, cmd_wz = self.latest_cmd
+            q = msg.pose.pose.orientation
+            yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+            self.pid_csv_writer.writerow([
+                f"{t:.4f}",
+                f"{cmd_vx:.4f}", f"{cmd_vy:.4f}", f"{cmd_wz:.4f}",
+                f"{msg.twist.twist.linear.x:.4f}",
+                f"{msg.twist.twist.linear.y:.4f}",
+                f"{msg.twist.twist.angular.z:.4f}",
+                f"{msg.pose.pose.position.x:.4f}",
+                f"{msg.pose.pose.position.y:.4f}",
+                f"{yaw:.4f}",
+                f"{self.latest_imu_wz:.4f}",
+            ])
+            self.pid_rows += 1
+            if self.pid_rows % 50 == 0 and self.pid_csv_file is not None:
+                self.pid_csv_file.flush()
+
+    def start_pid_recording(self):
+        with self.lock:
+            if self.pid_csv_file is not None:
+                try:
+                    self.pid_csv_file.flush()
+                    self.pid_csv_file.close()
+                except Exception:
+                    pass
+                self.pid_csv_file = None
+                self.pid_csv_writer = None
+            out_dir = Path("/ws/real_logs") if Path("/ws/real_logs").is_dir() else Path("/tmp")
+            stamp = time.strftime("%Y%m%d_%H%M%S")
+            out_path = out_dir / f"pid_test_{stamp}.csv"
+            f = open(out_path, "w", newline="", encoding="utf-8")
+            writer = csv.writer(f)
+            writer.writerow([
+                "t", "cmd_vx", "cmd_vy", "cmd_wz",
+                "odom_vx", "odom_vy", "odom_wz",
+                "odom_x", "odom_y", "odom_yaw", "imu_wz",
+            ])
+            f.flush()
+            self.pid_csv_file = f
+            self.pid_csv_writer = writer
+            self.pid_csv_path = str(out_path)
+            self.pid_record_start = time.monotonic()
+            self.pid_rows = 0
+            self.pid_recording = True
+            return {"ok": True, "recording": True, "file": out_path.name, "rows": 0}
+
+    def stop_pid_recording(self):
+        with self.lock:
+            self.pid_recording = False
+            if self.pid_csv_file is not None:
+                try:
+                    self.pid_csv_file.flush()
+                    self.pid_csv_file.close()
+                except Exception:
+                    pass
+                self.pid_csv_file = None
+                self.pid_csv_writer = None
+            name = Path(self.pid_csv_path).name if self.pid_csv_path else ""
+            return {"ok": True, "recording": False, "file": name, "rows": self.pid_rows}
+
+    def latest_pid_csv_bytes(self):
+        with self.lock:
+            path = self.pid_csv_path
+        if not path or not os.path.isfile(path):
+            return "", b""
+        return Path(path).name, Path(path).read_bytes()
+
+    def publish_teleop(self, vx, vy, wz):
+        vx = max(-0.5, min(0.5, float(vx)))
+        vy = max(-0.5, min(0.5, float(vy)))
+        wz = max(-1.5, min(1.5, float(wz)))
+        if not (math.isfinite(vx) and math.isfinite(vy) and math.isfinite(wz)):
+            vx = vy = wz = 0.0
+        msg = Twist()
+        msg.linear.x = vx
+        msg.linear.y = vy
+        msg.angular.z = wz
+        with self.lock:
+            self.last_teleop_wall = time.monotonic()
+            self.teleop_active = abs(vx) > 1e-4 or abs(vy) > 1e-4 or abs(wz) > 1e-4
+        self.cmd_vel_pub.publish(msg)
+
+    def teleop_watchdog(self):
+        should_stop = False
+        with self.lock:
+            if self.teleop_active and time.monotonic() - self.last_teleop_wall > 0.4:
+                self.teleop_active = False
+                should_stop = True
+        if should_stop:
+            self.cmd_vel_pub.publish(Twist())
+
     def image_snapshot(self):
         with self.lock:
             self._select_image_locked(time.monotonic())
@@ -206,7 +333,55 @@ class TelemetryHandler(BaseHTTPRequestHandler):
                     time.sleep(0.04)
             except (BrokenPipeError, ConnectionResetError, OSError):
                 return
+        if parsed.path == "/api/pid_csv":
+            filename, content = bridge_node.latest_pid_csv_bytes()
+            if not filename:
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/csv; charset=utf-8")
+            self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Content-Length", str(len(content)))
+            self.end_headers()
+            self.wfile.write(content)
+            return
         self.send_error(404)
+
+    def do_POST(self):
+        parsed = urlsplit(self.path)
+        if parsed.path not in ("/api/cmd_vel", "/api/record_pid"):
+            self.send_error(404)
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(max(0, min(length, 4096)))
+            payload = json.loads(raw.decode("utf-8")) if raw else {}
+            if parsed.path == "/api/cmd_vel":
+                bridge_node.publish_teleop(
+                    payload.get("vx", 0.0),
+                    payload.get("vy", 0.0),
+                    payload.get("wz", 0.0),
+                )
+                result = {"ok": True}
+            else:
+                action = str(payload.get("action", "")).strip().lower()
+                if action == "start":
+                    result = bridge_node.start_pid_recording()
+                elif action == "stop":
+                    result = bridge_node.stop_pid_recording()
+                else:
+                    self.send_error(400)
+                    return
+            body = json.dumps(result).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except Exception:
+            self.send_error(400)
 
     def log_message(self, fmt, *args):
         bridge_node.get_logger().info(fmt % args)

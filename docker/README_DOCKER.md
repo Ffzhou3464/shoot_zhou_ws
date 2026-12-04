@@ -2,6 +2,8 @@
 
 目标架构为 `linux/amd64`，基础镜像使用 `ros:jazzy-ros-base`。注意：当前 ROS apt 仓库的 `ros-jazzy-nav2-bringup` 硬依赖 `ros-jazzy-ros-gz-sim` 与 Gazebo Sim vendor 包，因此当前依赖清单无法保证镜像完全不含 Gazebo 组件。Docker 可用的 amd64 构建机上，在仓库根目录执行：
 
+仓库快速上手见 [根 README](../README.md)，完整目录导航见 [项目结构文档](../docs/PROJECT_STRUCTURE.md)。Docker 相关文件包括 `docker/Dockerfile.real`、`docker/run_real_car.sh`、`docker/entrypoint.sh`、`docker/99-shoot-car.rules` 与本说明。
+
 ```bash
 docker build --platform=linux/amd64 -f docker/Dockerfile.real -t shoot_zhou_real:jazzy .
 docker save shoot_zhou_real:jazzy | gzip > shoot_zhou_real_jazzy.tar.gz
@@ -23,19 +25,22 @@ IMU 首次启动会在底盘静止、水平放置时自动进行 60 秒校准并
 v4l2-ctl -d /dev/video0 --list-formats-ext
 v4l2-ctl -d /dev/video0 --list-ctrls
 v4l2-ctl -d /dev/video0 --set-fmt-video=width=640,height=480,pixelformat=MJPG
-v4l2-ctl -d /dev/video0 --set-ctrl=exposure_auto=1,exposure_absolute=100
 exit
 ```
 
-`exposure_absolute` 应按现场光照调整并固定；若摄像头控制名称不同，以 `--list-ctrls` 输出为准。实车地图默认保存并读取 `./real_maps/field_map.yaml`（配套 `field_map.pgm`），并确认雷达软链接 `/dev/rplidar`、底盘 `/dev/abot` 和射击器 `/dev/shoot` 存在且容器映射可见。
+`docker/run_real_car.sh` 与射击测试 UI 会先读取 `--list-ctrls`，兼容 `auto_exposure` / `exposure_auto`、`exposure_time_absolute` / `exposure_absolute` 两组名称。UI 的“实时应用曝光”可直接应用当前设置；命令行设置时应使用本机 `--list-ctrls` 实际列出的名称。控件不支持或设置失败时启动脚本会记录 `WARNING` 并继续启动视觉节点。实车地图默认保存并读取 `./real_maps/field_map.yaml`（配套 `field_map.pgm`），并确认雷达软链接 `/dev/rplidar`、底盘 `/dev/abot` 和射击器 `/dev/shoot` 存在且容器映射可见。
 
-完整实车入口会在同一容器中启动底盘/IMU/EKF、A1 雷达、USB 相机、Nav2 和 50Hz 视觉；等待 `/bt_navigator` 进入 active 后，前台启动比赛控制并停在“输入 1 起跑”。在仓库根目录运行：
+完整实车入口会在同一容器中启动底盘/IMU/EKF、A1 雷达、USB 相机、Nav2 和默认 15Hz 的视觉目标检测；等待 `/bt_navigator` 进入 active 后，前台启动比赛控制并停在“输入 1 起跑”。在仓库根目录运行：
 
 ```bash
 ./docker/run_real_car.sh start
 ```
 
-宿主机先安装系统 PyQt5：`sudo apt-get install python3-pyqt5`，再运行 `./install_desktop_shortcut.sh`。脚本会在桌面与应用菜单创建四个原生控制台入口：`一键跑全程.desktop`、`一键建图.desktop`、`射击测试.desktop`、`IMU校准.desktop`；也可直接运行 `./启动实车控制台.sh [race|slam|shoot|imu]`。比赛/建图界面绘制遥测地图并显示相机，射击界面带中心准星，IMU 界面提供 60 秒进度与校准日志。程序启动时会检查 `docker info` 权限；无权限时顶部显示红色提示。各按钮仍调用现有 `docker/run_real_car.sh`，遥测桥监听 `8766`。
+宿主机先安装系统 PyQt5：`sudo apt-get install python3-pyqt5`，再运行 `./install_desktop_shortcut.sh`。脚本会在桌面与应用菜单创建四个原生控制台入口：`一键跑全程.desktop`、`一键建图.desktop`、`射击测试.desktop`、`IMU校准.desktop`；也可直接运行 `./启动实车控制台.sh [race|slam|shoot|imu]`。比赛/建图界面绘制遥测地图并显示相机，射击界面带中心准星，IMU 界面提供 60 秒进度与校准日志。程序启动时会检查 `docker info` 权限；无权限时顶部显示红色提示。各按钮仍调用现有 `docker/run_real_car.sh`，遥测桥监听 `8766`。桌面控制台 `--mode shoot` 提供“视觉设置”面板，保存到 `real_maps/vision_settings.json`，并供 race/slam 模式使用。射击界面当前控件值用于本次启动；其他相机模式使用保存值，显式环境变量优先于保存值。`real_maps/` 内运行时文件不进入 Git。
+
+FastDDS 配置 `ros2_ws/src/shoot_bringup/config/fastdds_local_shm.xml` 将 UDP 接口白名单限制到 `127.0.0.1`，节点间通信使用本机共享内存；此配置不用于跨主机 ROS 2 DDS 通信。`slam` 模式直接启动 `slam_toolbox/launch/online_async_launch.py`，不启动 Nav2 规划与控制器。
+
+`docker/99-shoot-car.rules` 是设备 udev 规则文件，安装或修改规则需要管理员权限。
 
 开始在线建图并在按 Ctrl+C 时保存或覆盖为 `real_maps/field_map.yaml` 与 `real_maps/field_map.pgm`：
 

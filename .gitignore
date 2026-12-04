@@ -36,3 +36,5 @@ API_KEY*.py
 .env.*
 *.tar.gz
 real_logs/
+real_maps/*
+!real_maps/.gitkeep

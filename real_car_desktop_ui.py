@@ -18,12 +18,149 @@ from PyQt5.QtCore import QProcess, QThread, QTimer, Qt, pyqtSignal
 from PyQt5.QtGui import QColor, QImage, QPainter, QPen, QPixmap, QPolygonF
 from PyQt5.QtCore import QPointF, QRectF
 from PyQt5.QtWidgets import (
-    QApplication, QHBoxLayout, QLabel, QMainWindow, QMessageBox, QPushButton,
-    QPlainTextEdit, QProgressBar, QSplitter, QTabWidget, QVBoxLayout, QWidget,
+    QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout, QGroupBox,
+    QHBoxLayout, QLabel, QMainWindow, QMessageBox, QPushButton, QPlainTextEdit,
+    QProgressBar, QScrollArea, QSpinBox, QSplitter, QTabWidget, QVBoxLayout, QWidget,
 )
 
 ROOT = Path(__file__).resolve().parent
 BRIDGE = "http://127.0.0.1:8766"
+VISION_SETTINGS_PATH = ROOT / "real_maps" / "vision_settings.json"
+DEFAULT_VISION_SETTINGS = {
+    "video_device": "/dev/video0", "tag_size": 0.07, "target_rate": 15.0,
+    "apply_v4l2": False, "exposure_mode": "", "exposure_absolute": 156,
+    "show_crosshair": True, "crosshair_offset_x": 0, "crosshair_offset_y": 0,
+}
+
+
+def _bounded_float(value, default, minimum, maximum):
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(number):
+        return default
+    return min(maximum, max(minimum, number))
+
+
+def _bounded_int(value, default, minimum, maximum):
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return default
+    return min(maximum, max(minimum, number))
+
+
+def _parse_bool(value):
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in ("1", "true", "yes", "on"):
+            return True
+        if lowered in ("0", "false", "no", "off", ""):
+            return False
+    return None
+
+
+def normalize_vision_settings(values):
+    values = values if isinstance(values, dict) else {}
+    device = values.get("video_device", "/dev/video0")
+    device = str(device).strip() if device is not None else ""
+    mode = str(values.get("exposure_mode", ""))
+    if mode not in ("", "1", "3"):
+        mode = ""
+    apply_v4l2 = _parse_bool(values.get("apply_v4l2", False))
+    show_crosshair = _parse_bool(values.get("show_crosshair", True))
+    return {
+        "video_device": device or "/dev/video0",
+        "tag_size": _bounded_float(values.get("tag_size"), 0.07, 0.0200, 0.2000),
+        "target_rate": _bounded_float(values.get("target_rate"), 15.0, 5.0, 30.0),
+        "apply_v4l2": False if apply_v4l2 is None else apply_v4l2,
+        "exposure_mode": mode,
+        "exposure_absolute": _bounded_int(values.get("exposure_absolute"), 156, 1, 5000),
+        "show_crosshair": True if show_crosshair is None else show_crosshair,
+        "crosshair_offset_x": _bounded_int(values.get("crosshair_offset_x"), 0, -200, 200),
+        "crosshair_offset_y": _bounded_int(values.get("crosshair_offset_y"), 0, -200, 200),
+    }
+
+
+def load_vision_settings(path=None, include_environment=True):
+    settings_path = Path(path) if path is not None else VISION_SETTINGS_PATH
+    try:
+        raw = json.loads(settings_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        raw = {}
+    merged = dict(DEFAULT_VISION_SETTINGS)
+    if isinstance(raw, dict):
+        merged.update(raw)
+    if include_environment:
+        env_values = {
+            "video_device": os.environ.get("VIDEO_DEVICE"),
+            "tag_size": os.environ.get("TAG_SIZE"),
+            "target_rate": os.environ.get("TARGET_RATE"),
+            "apply_v4l2": os.environ.get("CAMERA_APPLY_V4L2"),
+            "exposure_mode": os.environ.get("CAMERA_EXPOSURE_AUTO"),
+            "exposure_absolute": os.environ.get("CAMERA_EXPOSURE_ABSOLUTE"),
+        }
+        for key, value in env_values.items():
+            if value is None:
+                continue
+            if key == "apply_v4l2":
+                parsed = _parse_bool(value)
+                if parsed is not None:
+                    merged[key] = parsed
+            elif key == "video_device":
+                if value.strip():
+                    merged[key] = value
+            elif key == "exposure_mode":
+                if value in ("", "1", "3"):
+                    merged[key] = value
+            elif key == "exposure_absolute":
+                try:
+                    merged[key] = int(value)
+                except ValueError:
+                    pass
+            else:
+                try:
+                    merged[key] = float(value)
+                except ValueError:
+                    pass
+    return normalize_vision_settings(merged)
+
+
+def save_vision_settings(settings, path=None):
+    settings_path = Path(path) if path is not None else VISION_SETTINGS_PATH
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = settings_path.with_name(settings_path.name + ".tmp")
+    try:
+        temporary_path.write_text(
+            json.dumps(normalize_vision_settings(settings), ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        temporary_path.replace(settings_path)
+    except OSError:
+        try:
+            temporary_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def map_v4l2_control_names(listing):
+    lines = (listing or "").splitlines()
+
+    def supported(name):
+        pattern = re.compile(r"^\s*" + re.escape(name) + r"(?:\s|$)")
+        return any(pattern.search(line) for line in lines)
+
+    auto_name = next((name for name in ("auto_exposure", "exposure_auto") if supported(name)), None)
+    absolute_name = next(
+        (name for name in ("exposure_time_absolute", "exposure_absolute") if supported(name)), None
+    )
+    return auto_name, absolute_name
 
 
 class TelemetryWorker(QThread):
@@ -190,15 +327,133 @@ class MapCanvas(QWidget):
 
 
 class CrosshairCamera(QLabel):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.show_crosshair = True
+        self.offset_x = 0
+        self.offset_y = 0
+
+    def set_crosshair(self, show=None, offset_x=None, offset_y=None):
+        if show is not None:
+            self.show_crosshair = bool(show)
+        if offset_x is not None:
+            self.offset_x = int(offset_x)
+        if offset_y is not None:
+            self.offset_y = int(offset_y)
+        self.update()
+
     def paintEvent(self, event):
         super().paintEvent(event)
-        if self.pixmap() is None:
+        if self.pixmap() is None or not self.show_crosshair:
             return
         painter = QPainter(self)
         painter.setPen(QPen(QColor(255, 72, 72, 210), 2))
-        cx, cy = self.width() // 2, self.height() // 2
+        cx = self.width() // 2 + self.offset_x
+        cy = self.height() // 2 + self.offset_y
         painter.drawLine(cx - 18, cy, cx + 18, cy)
         painter.drawLine(cx, cy - 18, cx, cy + 18)
+
+
+class V4L2ExposureWorker(QThread):
+    completed = pyqtSignal(str, bool, str)
+
+    def __init__(self, device, mode, absolute_value, parent=None):
+        super().__init__(parent)
+        self.device = device
+        self.mode = mode
+        self.absolute_value = absolute_value
+
+    def run(self):
+        try:
+            listed = subprocess.run(
+                ["v4l2-ctl", "-d", self.device, "--list-ctrls"],
+                capture_output=True, text=True, timeout=5, check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            self.completed.emit("exposure", False, f"读取 {self.device} 控件失败：{exc}")
+            return
+        if listed.returncode != 0:
+            detail = (listed.stderr or listed.stdout).strip()
+            self.completed.emit("exposure", False, f"读取 {self.device} 控件失败：{detail}")
+            return
+
+        auto_name, absolute_name = map_v4l2_control_names(listed.stdout + "\n" + listed.stderr)
+        controls = []
+        warnings = []
+        if self.mode in ("1", "3"):
+            if auto_name:
+                controls.append(f"{auto_name}={self.mode}")
+            else:
+                warnings.append("摄像头未提供 auto_exposure/exposure_auto")
+        if self.mode == "1":
+            if absolute_name:
+                controls.append(f"{absolute_name}={self.absolute_value}")
+            else:
+                warnings.append("摄像头未提供 exposure_time_absolute/exposure_absolute")
+        if not controls:
+            message = "；".join(warnings) or "曝光模式为保持默认，未修改控件"
+            self.completed.emit("exposure", not warnings, message)
+            return
+        try:
+            applied = subprocess.run(
+                ["v4l2-ctl", "-d", self.device, f"--set-ctrl={','.join(controls)}"],
+                capture_output=True, text=True, timeout=5, check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            self.completed.emit("exposure", False, f"实时应用曝光失败：{exc}")
+            return
+        details = [part.strip() for part in (applied.stdout, applied.stderr) if part.strip()]
+        details.extend(warnings)
+        if applied.returncode != 0:
+            self.completed.emit("exposure", False, "实时应用曝光失败：" + ("；".join(details) or f"退出码 {applied.returncode}"))
+        else:
+            message = "已应用 " + ", ".join(controls)
+            if details:
+                message += "；" + "；".join(details)
+            self.completed.emit("exposure", not warnings, message)
+
+
+class ClueDetectionWorker(QThread):
+    completed = pyqtSignal(str, bool, str)
+
+    def __init__(self, container_name, parent=None):
+        super().__init__(parent)
+        self.container_name = container_name
+
+    def run(self):
+        try:
+            state = subprocess.run(
+                ["docker", "inspect", "--format", "{{.State.Running}}", self.container_name],
+                capture_output=True, text=True, timeout=3, check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            self.completed.emit("clue", False, f"检查容器状态失败：{exc}")
+            return
+        if state.returncode != 0:
+            detail = (state.stderr or state.stdout).strip()
+            if any(marker in detail.lower() for marker in ("no such object", "no such container")):
+                self.completed.emit("clue", False, "容器未运行，请先点“连接驱动”。")
+            else:
+                self.completed.emit("clue", False, f"检查容器 {self.container_name} 失败：{detail}")
+            return
+        if state.stdout.strip().lower() != "true":
+            self.completed.emit("clue", False, "容器未运行，请先点“连接驱动”。")
+            return
+        command = (
+            "source /opt/ros/jazzy/setup.bash && "
+            "source /ws/ros2_ws/install/setup.bash && "
+            "ros2 service call /clue_detection std_srvs/srv/Trigger '{}'"
+        )
+        try:
+            result = subprocess.run(
+                ["docker", "exec", self.container_name, "bash", "-lc", command],
+                capture_output=True, text=True, timeout=10, check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            self.completed.emit("clue", False, f"线索识别服务调用失败：{exc}")
+            return
+        output = "\n".join(part.strip() for part in (result.stdout, result.stderr) if part.strip())
+        self.completed.emit("clue", result.returncode == 0, output or f"服务调用退出码 {result.returncode}")
 
 
 class MainWindow(QMainWindow):
@@ -220,6 +475,8 @@ class MainWindow(QMainWindow):
     def __init__(self, mode):
         super().__init__()
         self.ui_mode = mode
+        self.vision_settings = load_vision_settings()
+        self._vision_workers = []
         self.setWindowTitle(f"ShootCar · {self.MODE_NAMES[mode]}")
         self.resize(1420, 960)
         self.process = None
@@ -268,9 +525,14 @@ class MainWindow(QMainWindow):
             self.telemetry.received.connect(self.update_telemetry)
             self.telemetry.start()
         elif mode == "shoot":
+            split = QSplitter(Qt.Horizontal)
             camera_panel = self.make_camera_panel()
-            self.camera.setMinimumSize(720, 430)
-            layout.addWidget(camera_panel, 1)
+            self.camera.setMinimumSize(420, 320)
+            split.addWidget(camera_panel)
+            split.addWidget(self.make_vision_settings_panel())
+            split.setStretchFactor(0, 3)
+            split.setStretchFactor(1, 2)
+            layout.addWidget(split, 3)
             self.telemetry = TelemetryWorker()
             self.telemetry.received.connect(self.update_telemetry)
             self.telemetry.start()
@@ -318,6 +580,11 @@ class MainWindow(QMainWindow):
             QTabBar::tab { background:#202b37;padding:7px 13px;margin-right:2px; }
             QTabBar::tab:selected { background:#31516a;color:white; }
             QSplitter::handle { background:#273543;width:3px; }
+            QGroupBox { border:1px solid #304253;border-radius:5px;margin-top:8px;padding:8px 7px 6px;font-weight:600;color:#78b9d4; }
+            QGroupBox::title { subcontrol-origin:margin;left:8px;padding:0 4px; }
+            QComboBox,QDoubleSpinBox,QSpinBox { background:#0e141c;border:1px solid #344b5d;border-radius:4px;padding:5px;color:#dce5ee; }
+            QCheckBox { spacing:7px;color:#dce5ee; }
+            QScrollArea { border:0; }
             QProgressBar { border:1px solid #344b5d;border-radius:4px;text-align:center;background:#0e141c;min-height:22px; }
             QProgressBar::chunk { background:#36b7a9;border-radius:3px; }
         """)
@@ -363,10 +630,234 @@ class MainWindow(QMainWindow):
         self.camera = CrosshairCamera("等待相机画面")
         self.camera.setAlignment(Qt.AlignCenter)
         self.camera.setMinimumSize(420, 320)
+        self.camera.set_crosshair(
+            self.vision_settings["show_crosshair"],
+            self.vision_settings["crosshair_offset_x"],
+            self.vision_settings["crosshair_offset_y"],
+        )
         self.camera.setStyleSheet("background:#0b1016;border:1px solid #293746;color:#94a3b8")
         camera_layout.addWidget(self.camera_title)
         camera_layout.addWidget(self.camera)
         return camera_box
+
+    def make_vision_settings_panel(self):
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        panel = QWidget()
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(8, 4, 8, 4)
+        layout.setSpacing(7)
+
+        title = QLabel("VISION SETTINGS / 视觉设置")
+        title.setObjectName("section")
+        layout.addWidget(title)
+
+        device_group = QGroupBox("设备与检测（下次连接驱动/启动系统生效）")
+        device_form = QFormLayout(device_group)
+        device_row = QHBoxLayout()
+        self.video_device_combo = QComboBox()
+        self.video_device_combo.setEditable(True)
+        self.video_device_combo.setMinimumContentsLength(14)
+        self.video_device_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.video_device_combo.setInsertPolicy(QComboBox.NoInsert)
+        device_row.addWidget(self.video_device_combo, 1)
+        self.scan_video_button = QPushButton("扫描")
+        self.scan_video_button.clicked.connect(lambda _checked=False: self.scan_video_devices(log_result=True))
+        device_row.addWidget(self.scan_video_button)
+        device_form.addRow("VIDEO_DEVICE", device_row)
+
+        self.tag_size_spin = QDoubleSpinBox()
+        self.tag_size_spin.setRange(0.0200, 0.2000)
+        self.tag_size_spin.setDecimals(4)
+        self.tag_size_spin.setSingleStep(0.005)
+        self.tag_size_spin.setSuffix(" m")
+        self.tag_size_spin.setToolTip("实测 ArUco 黑框外缘边长，不含白边")
+        device_form.addRow("TAG_SIZE (m)", self.tag_size_spin)
+        self.target_rate_spin = QDoubleSpinBox()
+        self.target_rate_spin.setRange(5.0, 30.0)
+        self.target_rate_spin.setDecimals(1)
+        self.target_rate_spin.setSingleStep(1.0)
+        self.target_rate_spin.setSuffix(" Hz")
+        device_form.addRow("TARGET_RATE (Hz)", self.target_rate_spin)
+        layout.addWidget(device_group)
+
+        camera_group = QGroupBox("V4L2 格式与曝光")
+        camera_form = QFormLayout(camera_group)
+        self.apply_v4l2_checkbox = QCheckBox("启动时配置 V4L2 640×480 MJPG")
+        camera_form.addRow(self.apply_v4l2_checkbox)
+        self.exposure_mode_combo = QComboBox()
+        self.exposure_mode_combo.addItem("保持默认", "")
+        self.exposure_mode_combo.addItem("手动曝光 (1)", "1")
+        self.exposure_mode_combo.addItem("自动曝光 (3)", "3")
+        camera_form.addRow("曝光模式", self.exposure_mode_combo)
+        self.exposure_absolute_spin = QSpinBox()
+        self.exposure_absolute_spin.setRange(1, 5000)
+        camera_form.addRow("手动曝光值", self.exposure_absolute_spin)
+        self.exposure_mode_combo.currentIndexChanged.connect(
+            lambda _index: self.exposure_absolute_spin.setEnabled(self.exposure_mode_combo.currentData() == "1")
+        )
+        exposure_row = QHBoxLayout()
+        self.apply_exposure_button = QPushButton("实时应用曝光")
+        self.apply_exposure_button.clicked.connect(self.apply_live_exposure)
+        exposure_row.addWidget(self.apply_exposure_button)
+        camera_form.addRow(exposure_row)
+        layout.addWidget(camera_group)
+
+        crosshair_group = QGroupBox("准星与视觉自检（实时生效）")
+        crosshair_form = QFormLayout(crosshair_group)
+        self.show_crosshair_checkbox = QCheckBox("显示准星")
+        self.show_crosshair_checkbox.toggled.connect(self.update_crosshair)
+        crosshair_form.addRow(self.show_crosshair_checkbox)
+        offset_row = QHBoxLayout()
+        offset_row.addWidget(QLabel("X"))
+        self.crosshair_offset_x_spin = QSpinBox()
+        self.crosshair_offset_x_spin.setRange(-200, 200)
+        offset_row.addWidget(self.crosshair_offset_x_spin)
+        offset_row.addWidget(QLabel("Y"))
+        self.crosshair_offset_y_spin = QSpinBox()
+        self.crosshair_offset_y_spin.setRange(-200, 200)
+        offset_row.addWidget(self.crosshair_offset_y_spin)
+        self.reset_crosshair_button = QPushButton("归零")
+        self.reset_crosshair_button.clicked.connect(self.reset_crosshair_offsets)
+        offset_row.addWidget(self.reset_crosshair_button)
+        crosshair_form.addRow("准星偏移 (px)", offset_row)
+        self.crosshair_offset_x_spin.valueChanged.connect(self.update_crosshair)
+        self.crosshair_offset_y_spin.valueChanged.connect(self.update_crosshair)
+        self.test_clue_button = QPushButton("测试线索识别")
+        self.test_clue_button.clicked.connect(self.test_clue_detection)
+        crosshair_form.addRow(self.test_clue_button)
+        self.clue_test_result = QLabel("尚未测试")
+        self.clue_test_result.setWordWrap(True)
+        self.clue_test_result.setStyleSheet("color:#9eabb9")
+        crosshair_form.addRow("识别结果", self.clue_test_result)
+        layout.addWidget(crosshair_group)
+
+        self.save_vision_button = QPushButton("保存为实车默认")
+        self.save_vision_button.clicked.connect(self.save_vision_defaults)
+        layout.addWidget(self.save_vision_button)
+        self.vision_settings_status = QLabel("")
+        self.vision_settings_status.setWordWrap(True)
+        layout.addWidget(self.vision_settings_status)
+        layout.addStretch(1)
+        self.scan_video_devices(log_result=False)
+        self._populate_vision_controls(self.vision_settings)
+        scroll.setWidget(panel)
+        return scroll
+
+    def _populate_vision_controls(self, settings):
+        settings = normalize_vision_settings(settings)
+        current_device = settings["video_device"]
+        index = self.video_device_combo.findText(current_device)
+        if index < 0:
+            self.video_device_combo.addItem(current_device)
+            index = self.video_device_combo.findText(current_device)
+        self.video_device_combo.setCurrentIndex(index)
+        self.tag_size_spin.setValue(settings["tag_size"])
+        self.target_rate_spin.setValue(settings["target_rate"])
+        self.apply_v4l2_checkbox.setChecked(settings["apply_v4l2"])
+        mode_index = self.exposure_mode_combo.findData(settings["exposure_mode"])
+        self.exposure_mode_combo.setCurrentIndex(max(0, mode_index))
+        self.exposure_absolute_spin.setValue(settings["exposure_absolute"])
+        self.exposure_absolute_spin.setEnabled(settings["exposure_mode"] == "1")
+        self.show_crosshair_checkbox.setChecked(settings["show_crosshair"])
+        self.crosshair_offset_x_spin.setValue(settings["crosshair_offset_x"])
+        self.crosshair_offset_y_spin.setValue(settings["crosshair_offset_y"])
+        self.update_crosshair()
+
+    def scan_video_devices(self, log_result=True):
+        current = self.video_device_combo.currentText().strip()
+        devices = sorted(str(item) for item in Path("/dev").glob("video*"))
+        self.video_device_combo.clear()
+        self.video_device_combo.addItems(devices)
+        if current and current not in devices:
+            self.video_device_combo.addItem(current)
+        if current:
+            self.video_device_combo.setCurrentText(current)
+        if log_result:
+            self.append_log("相机设备扫描：" + (", ".join(devices) if devices else "未发现 /dev/video*"))
+        return devices
+
+    def update_crosshair(self, *_args):
+        if not hasattr(self, "camera"):
+            return
+        self.camera.set_crosshair(
+            self.show_crosshair_checkbox.isChecked(),
+            self.crosshair_offset_x_spin.value(),
+            self.crosshair_offset_y_spin.value(),
+        )
+
+    def reset_crosshair_offsets(self):
+        self.crosshair_offset_x_spin.setValue(0)
+        self.crosshair_offset_y_spin.setValue(0)
+        self.update_crosshair()
+
+    def _vision_settings_from_controls(self):
+        return normalize_vision_settings({
+            "video_device": self.video_device_combo.currentText(),
+            "tag_size": self.tag_size_spin.value(),
+            "target_rate": self.target_rate_spin.value(),
+            "apply_v4l2": self.apply_v4l2_checkbox.isChecked(),
+            "exposure_mode": self.exposure_mode_combo.currentData(),
+            "exposure_absolute": self.exposure_absolute_spin.value(),
+            "show_crosshair": self.show_crosshair_checkbox.isChecked(),
+            "crosshair_offset_x": self.crosshair_offset_x_spin.value(),
+            "crosshair_offset_y": self.crosshair_offset_y_spin.value(),
+        })
+
+    def current_video_device(self):
+        if self.ui_mode == "shoot" and hasattr(self, "video_device_combo"):
+            selected = self.video_device_combo.currentText().strip()
+            if selected:
+                return selected
+        return self.vision_settings["video_device"]
+
+    def save_vision_defaults(self):
+        settings = self._vision_settings_from_controls()
+        try:
+            save_vision_settings(settings)
+        except OSError as exc:
+            self.vision_settings_status.setText(f"保存失败：{exc}")
+            self.append_log(f"保存视觉设置失败：{exc}")
+            return
+        self.vision_settings = settings
+        self.vision_settings_status.setText(f"已保存：{VISION_SETTINGS_PATH}")
+        self.append_log(f"视觉设置已保存为实车默认：{VISION_SETTINGS_PATH}")
+
+    def apply_live_exposure(self):
+        device = self.video_device_combo.currentText().strip()
+        if not device:
+            self.append_log("实时应用曝光失败：请先选择相机设备。")
+            return
+        worker = V4L2ExposureWorker(
+            device, self.exposure_mode_combo.currentData(), self.exposure_absolute_spin.value(), self
+        )
+        self.apply_exposure_button.setEnabled(False)
+        self._start_vision_worker(worker, "正在后台查询并应用相机曝光…")
+
+    def test_clue_detection(self):
+        name = os.environ.get("SHOOT_ZHOU_CONTAINER_NAME", "shoot_zhou_real_active")
+        worker = ClueDetectionWorker(name, self)
+        self.test_clue_button.setEnabled(False)
+        self.clue_test_result.setText("正在调用 /clue_detection …")
+        self._start_vision_worker(worker, "正在后台测试线索识别服务…")
+
+    def _start_vision_worker(self, worker, message):
+        self._vision_workers.append(worker)
+        worker.completed.connect(self._on_vision_task_completed)
+        worker.finished.connect(self._prune_vision_workers)
+        self.append_log(message)
+        worker.start()
+
+    def _prune_vision_workers(self):
+        self._vision_workers = [worker for worker in self._vision_workers if not worker.isFinished()]
+
+    def _on_vision_task_completed(self, kind, ok, message):
+        self.append_log(("完成：" if ok else "失败：") + message)
+        if kind == "exposure":
+            self.apply_exposure_button.setEnabled(True)
+        elif kind == "clue":
+            self.test_clue_button.setEnabled(True)
+            self.clue_test_result.setText(message or ("识别服务调用成功" if ok else "识别服务调用失败"))
 
     def update_telemetry(self, data):
         if hasattr(self, "map_canvas"):
@@ -420,7 +911,7 @@ class MainWindow(QMainWindow):
                  process_active and "abot_imu_filter" in hardware, hardware),
                 ("A1 雷达", process_active and Path("/dev/rplidar").exists(),
                  process_active and ("rplidar_node" in nav or "sllidar_node" in nav), nav),
-                ("相机", process_active and Path(os.environ.get("VIDEO_DEVICE", "/dev/video0")).exists(),
+                ("相机", process_active and Path(self.current_video_device()).exists(),
                  process_active and "v4l2_camera" in vision, vision),
                 ("Nav2", process_active, process_active and "bt_navigator is active" in self.readiness_text,
                  nav + self.readiness_text),
@@ -449,7 +940,7 @@ class MainWindow(QMainWindow):
                 ("射击串口", process_active and Path("/dev/shoot").exists(),
                  process_active and ("abot_shoot_driver" in shooter or "Shooter ready" in self.readiness_text),
                  shooter + self.readiness_text),
-                ("相机", process_active and Path(os.environ.get("VIDEO_DEVICE", "/dev/video0")).exists(),
+                ("相机", process_active and Path(self.current_video_device()).exists(),
                  process_active and "v4l2_camera" in vision, vision),
             ]
         else:
@@ -604,6 +1095,27 @@ class MainWindow(QMainWindow):
         self.log_cache.clear()
         return True
 
+    def _vision_settings_for_start(self):
+        if self.ui_mode == "shoot":
+            return self._vision_settings_from_controls()
+        return load_vision_settings(include_environment=True)
+
+    @staticmethod
+    def apply_vision_environment(environment, settings):
+        settings = normalize_vision_settings(settings)
+        mode = settings["exposure_mode"]
+        values = {
+            "VIDEO_DEVICE": settings["video_device"],
+            "TAG_SIZE": f"{settings['tag_size']:.4f}",
+            "TARGET_RATE": f"{settings['target_rate']:.1f}",
+            "CAMERA_APPLY_V4L2": "1" if settings["apply_v4l2"] else "0",
+            "CAMERA_EXPOSURE_AUTO": mode,
+            "CAMERA_EXPOSURE_ABSOLUTE": str(settings["exposure_absolute"]) if mode == "1" else "",
+        }
+        for key, value in values.items():
+            environment.insert(key, value)
+        return values
+
     def start_action(self, action):
         if self.process and self.process.state() != QProcess.NotRunning:
             self.append_log("已有任务运行，请先急停。")
@@ -626,6 +1138,7 @@ class MainWindow(QMainWindow):
         self.process.setWorkingDirectory(str(ROOT))
         env = self.process.processEnvironment()
         env.insert("TERM", "xterm-256color")
+        self.apply_vision_environment(env, self._vision_settings_for_start())
         self.process.setProcessEnvironment(env)
         self.process.setProgram(program)
         self.process.setArguments(["-qefc", command, "/dev/null"])
@@ -832,6 +1345,8 @@ class MainWindow(QMainWindow):
         if hasattr(self, "camera_worker"):
             self.camera_worker.requestInterruption()
             self.camera_worker.wait(5500)
+        for worker in self._vision_workers:
+            worker.wait(11000)
         if self.process and self.process.state() != QProcess.NotRunning:
             self.send_input(b"\x03")
             self.process.waitForFinished(2500)

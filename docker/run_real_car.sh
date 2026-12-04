@@ -82,17 +82,44 @@ save_map_on_exit=false
 configure_camera() {
     [[ "${CAMERA_APPLY_V4L2:-0}" == 1 ]] || return 0
     local device="${VIDEO_DEVICE:-/dev/video0}"
-    [[ -e "$device" ]] || { echo "Camera device $device is unavailable; skipping V4L2 setup."; return 0; }
-    v4l2-ctl -d "$device" --set-fmt-video=width=640,height=480,pixelformat=MJPG
+    [[ -e "$device" ]] || { echo "WARNING: camera device $device is unavailable; skipping V4L2 setup."; return 0; }
+    if ! v4l2-ctl -d "$device" --set-fmt-video=width=640,height=480,pixelformat=MJPG; then
+        echo "WARNING: could not set 640x480 MJPG on $device; continuing camera startup."
+    fi
+    local control_listing auto_control="" absolute_control=""
+    if ! control_listing="$(v4l2-ctl -d "$device" --list-ctrls 2>&1)"; then
+        echo "WARNING: could not list V4L2 controls on $device: $control_listing; skipping exposure setup."
+        return 0
+    fi
+    if grep -Eq "^[[:space:]]*auto_exposure([[:space:]]|$)" <<< "$control_listing"; then
+        auto_control=auto_exposure
+    elif grep -Eq "^[[:space:]]*exposure_auto([[:space:]]|$)" <<< "$control_listing"; then
+        auto_control=exposure_auto
+    fi
+    if grep -Eq "^[[:space:]]*exposure_time_absolute([[:space:]]|$)" <<< "$control_listing"; then
+        absolute_control=exposure_time_absolute
+    elif grep -Eq "^[[:space:]]*exposure_absolute([[:space:]]|$)" <<< "$control_listing"; then
+        absolute_control=exposure_absolute
+    fi
     local exposure_controls=()
     if [[ -n "${CAMERA_EXPOSURE_AUTO:-}" ]]; then
-        exposure_controls+=("exposure_auto=${CAMERA_EXPOSURE_AUTO}")
+        if [[ -n "$auto_control" ]]; then
+            exposure_controls+=("$auto_control=${CAMERA_EXPOSURE_AUTO}")
+        else
+            echo "WARNING: $device supports neither auto_exposure nor exposure_auto; skipping exposure mode."
+        fi
     fi
     if [[ -n "${CAMERA_EXPOSURE_ABSOLUTE:-}" ]]; then
-        exposure_controls+=("exposure_absolute=${CAMERA_EXPOSURE_ABSOLUTE}")
+        if [[ -n "$absolute_control" ]]; then
+            exposure_controls+=("$absolute_control=${CAMERA_EXPOSURE_ABSOLUTE}")
+        else
+            echo "WARNING: $device supports neither exposure_time_absolute nor exposure_absolute; skipping exposure value."
+        fi
     fi
     if ((${#exposure_controls[@]})); then
-        v4l2-ctl -d "$device" --set-ctrl="$(IFS=,; echo "${exposure_controls[*]}")"
+        if ! v4l2-ctl -d "$device" --set-ctrl="$(IFS=,; echo "${exposure_controls[*]}")"; then
+            echo "WARNING: could not set exposure controls on $device; continuing camera startup."
+        fi
     fi
 }
 cleanup() {
@@ -235,23 +262,58 @@ cleanup() {
 }
 trap cleanup EXIT
 trap "exit 130" INT TERM
-if [[ -e "${VIDEO_DEVICE:-/dev/video0}" ]]; then
-  if [[ "${CAMERA_APPLY_V4L2:-0}" == 1 ]]; then
-    v4l2-ctl -d "${VIDEO_DEVICE:-/dev/video0}" --set-fmt-video=width=640,height=480,pixelformat=MJPG
-    exposure_controls=()
-    [[ -z "${CAMERA_EXPOSURE_AUTO:-}" ]] || exposure_controls+=("exposure_auto=${CAMERA_EXPOSURE_AUTO}")
-    [[ -z "${CAMERA_EXPOSURE_ABSOLUTE:-}" ]] || exposure_controls+=("exposure_absolute=${CAMERA_EXPOSURE_ABSOLUTE}")
-    if ((${#exposure_controls[@]})); then
-      v4l2-ctl -d "${VIDEO_DEVICE:-/dev/video0}" --set-ctrl="$(IFS=,; echo "${exposure_controls[*]}")"
+configure_camera() {
+    [[ "${CAMERA_APPLY_V4L2:-0}" == 1 ]] || return 0
+    local device="${VIDEO_DEVICE:-/dev/video0}"
+    [[ -e "$device" ]] || { echo "WARNING: camera device $device is unavailable; skipping V4L2 setup."; return 0; }
+    if ! v4l2-ctl -d "$device" --set-fmt-video=width=640,height=480,pixelformat=MJPG; then
+        echo "WARNING: could not set 640x480 MJPG on $device; continuing camera startup."
     fi
-  fi
+    local control_listing auto_control="" absolute_control=""
+    if ! control_listing="$(v4l2-ctl -d "$device" --list-ctrls 2>&1)"; then
+        echo "WARNING: could not list V4L2 controls on $device: $control_listing; skipping exposure setup."
+        return 0
+    fi
+    if grep -Eq "^[[:space:]]*auto_exposure([[:space:]]|$)" <<< "$control_listing"; then
+        auto_control=auto_exposure
+    elif grep -Eq "^[[:space:]]*exposure_auto([[:space:]]|$)" <<< "$control_listing"; then
+        auto_control=exposure_auto
+    fi
+    if grep -Eq "^[[:space:]]*exposure_time_absolute([[:space:]]|$)" <<< "$control_listing"; then
+        absolute_control=exposure_time_absolute
+    elif grep -Eq "^[[:space:]]*exposure_absolute([[:space:]]|$)" <<< "$control_listing"; then
+        absolute_control=exposure_absolute
+    fi
+    local exposure_controls=()
+    if [[ -n "${CAMERA_EXPOSURE_AUTO:-}" ]]; then
+        if [[ -n "$auto_control" ]]; then
+            exposure_controls+=("$auto_control=${CAMERA_EXPOSURE_AUTO}")
+        else
+            echo "WARNING: $device supports neither auto_exposure nor exposure_auto; skipping exposure mode."
+        fi
+    fi
+    if [[ -n "${CAMERA_EXPOSURE_ABSOLUTE:-}" ]]; then
+        if [[ -n "$absolute_control" ]]; then
+            exposure_controls+=("$absolute_control=${CAMERA_EXPOSURE_ABSOLUTE}")
+        else
+            echo "WARNING: $device supports neither exposure_time_absolute nor exposure_absolute; skipping exposure value."
+        fi
+    fi
+    if ((${#exposure_controls[@]})); then
+        if ! v4l2-ctl -d "$device" --set-ctrl="$(IFS=,; echo "${exposure_controls[*]}")"; then
+            echo "WARNING: could not set exposure controls on $device; continuing camera startup."
+        fi
+    fi
+}
+if [[ -e "${VIDEO_DEVICE:-/dev/video0}" ]]; then
+  configure_camera
   setsid ros2 launch shoot_bringup real_car.launch.py use_hardware:=false use_navigation:=false use_lidar:=false use_camera:=true use_vision:=true use_slam:=false video_device:="${VIDEO_DEVICE:-/dev/video0}" target_tag_size:="${TAG_SIZE:-0.07}" target_processing_rate:="${TARGET_RATE:-15.0}" >>/ws/real_logs/vision.log 2>&1 &
   pids+=("$!")
   setsid ros2 run shoot_bringup web_telemetry_bridge.py >>/ws/real_logs/bridge.log 2>&1 &
   pids+=("$!")
   echo "Camera and telemetry bridge started."
 else
-  echo "No /dev/video0 detected; starting shooter only."
+  echo "No ${VIDEO_DEVICE:-/dev/video0} detected; starting shooter only."
 fi
 setsid ros2 run abot_driver_ros2 abot_shoot_driver --ros-args \
   -p use_sim_time:=false -p serial_port:="$1" -p baud_rate:="$2" \

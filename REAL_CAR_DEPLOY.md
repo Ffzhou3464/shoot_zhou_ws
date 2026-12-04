@@ -27,7 +27,8 @@
 - 无显示器部署不需要启动 RViz；保持 VNC 虚拟桌面分辨率固定，网络切换后先确认 SSH 仍连通，再刷新 VNC。遥测桥仅在活跃图像源上编码 JPEG，地图通过 map_version 协商减少重复传输。
 - fastdds_local_shm.xml 的 UDP 白名单限制为 loopback，ROS 2 节点间数据应走本机共享内存；不要把此配置用于跨主机 ROS 2 通信。
 - 默认摄像头处理频率为 15 Hz。若相机输出格式或设备路径不同，可在宿主环境设置 VIDEO_DEVICE、TARGET_RATE、TAG_SIZE 后由 docker/run_real_car.sh 透传。
-- 可选 CAMERA_APPLY_V4L2=1 会用 v4l2-ctl 设置 640×480 MJPEG。曝光自动模式与绝对曝光值需按摄像头实际支持的 controls 显式设置 CAMERA_EXPOSURE_AUTO / CAMERA_EXPOSURE_ABSOLUTE；未设置时保留摄像头当前曝光。
+- 可选 CAMERA_APPLY_V4L2=1 会用 v4l2-ctl 设置 640×480 MJPEG。曝光自动模式与绝对曝光值需按摄像头实际支持的 controls 显式设置 CAMERA_EXPOSURE_AUTO / CAMERA_EXPOSURE_ABSOLUTE；未设置时保留摄像头当前曝光。启动脚本会先读取 controls，兼容 auto_exposure / exposure_auto 与 exposure_time_absolute / exposure_absolute；设备不支持或设置失败时记录 WARNING 并继续启动视觉栈。
+- 射击测试 UI（`real_car_desktop_ui.py --mode shoot`）的视觉设置保存到 `real_maps/vision_settings.json`，供 race/slam 模式复用。race/slam 启动时显式环境变量优先于 JSON，再回退到代码默认值；shoot 启动时当前面板值优先，面板初值按显式环境变量、JSON、代码默认值的顺序读取。
 
 ## ArUco 尺度与地图原点参数
 

@@ -10,7 +10,10 @@ import sys
 import threading
 from pathlib import Path
 
-from PyQt5.QtCore import QThread, pyqtSignal
+try:
+    from PyQt6.QtCore import QThread, pyqtSignal
+except ImportError:
+    from PyQt5.QtCore import QThread, pyqtSignal
 
 
 def subprocess_options():

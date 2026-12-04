@@ -23,14 +23,34 @@ from remote_car_control import (
 
 import numpy as np
 
-from PyQt5.QtCore import QProcess, QProcessEnvironment, QThread, QTimer, Qt, pyqtSignal
-from PyQt5.QtGui import QColor, QImage, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
-from PyQt5.QtCore import QPointF, QRectF
-from PyQt5.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout, QGroupBox,
-    QHBoxLayout, QLabel, QMainWindow, QMessageBox, QPushButton, QPlainTextEdit,
-    QGridLayout, QProgressBar, QScrollArea, QSpinBox, QSplitter, QTabWidget, QVBoxLayout, QWidget,
-)
+try:
+    from PyQt6.QtCore import QProcess, QProcessEnvironment, QThread, QTimer, Qt, pyqtSignal, QPointF, QRectF
+    from PyQt6.QtGui import QColor, QImage, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
+    from PyQt6.QtWidgets import (
+        QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout, QGroupBox,
+        QHBoxLayout, QLabel, QMainWindow, QMessageBox, QPushButton, QPlainTextEdit,
+        QGridLayout, QProgressBar, QScrollArea, QSpinBox, QSplitter, QStackedWidget,
+        QTabBar, QTabWidget, QVBoxLayout, QWidget,
+    )
+    QT_API = "PyQt6"
+except ImportError:
+    from PyQt5.QtCore import QProcess, QProcessEnvironment, QThread, QTimer, Qt, pyqtSignal, QPointF, QRectF
+    from PyQt5.QtGui import QColor, QImage, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
+    from PyQt5.QtWidgets import (
+        QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout, QGroupBox,
+        QHBoxLayout, QLabel, QMainWindow, QMessageBox, QPushButton, QPlainTextEdit,
+        QGridLayout, QProgressBar, QScrollArea, QSpinBox, QSplitter, QStackedWidget,
+        QTabBar, QTabWidget, QVBoxLayout, QWidget,
+    )
+    QT_API = "PyQt5"
+
+
+def _enum_value(owner, group_name, member_name):
+    """Resolve Qt5 flat enums and Qt6 scoped enums through one call site."""
+    group = getattr(owner, group_name, None)
+    if group is not None and hasattr(group, member_name):
+        return getattr(group, member_name)
+    return getattr(owner, member_name)
 
 ROOT = Path(__file__).resolve().parent
 BRIDGE = "http://127.0.0.1:8766"
@@ -385,7 +405,7 @@ class ImuMonitorPanel(QWidget):
             card = QGroupBox(title)
             card_layout = QVBoxLayout(card)
             value = QLabel("--")
-            value.setAlignment(Qt.AlignCenter)
+            value.setAlignment(_enum_value(Qt, "AlignmentFlag", "AlignCenter"))
             value.setStyleSheet("font-size:20px;font-weight:700;color:#eaf2fa;padding:2px")
             card_layout.addWidget(value)
             cards.addWidget(card, index // 4, index % 4)
@@ -547,7 +567,7 @@ class ImuWaveformWidget(QWidget):
 
     def paintEvent(self, _event):
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setRenderHint(_enum_value(QPainter, "RenderHint", "Antialiasing"))
         painter.fillRect(self.rect(), QColor("#0e151e"))
         area = self.rect().adjusted(48, 14, -16, -28)
         painter.setPen(QPen(QColor("#263443"), 1))
@@ -561,7 +581,7 @@ class ImuWaveformWidget(QWidget):
         visible = [sample for sample in self.samples if end - sample[0] <= self.window_seconds]
         if not visible:
             painter.setPen(QColor("#8795a4"))
-            painter.drawText(area, Qt.AlignCenter, "等待 IMU 数据…")
+            painter.drawText(area, _enum_value(Qt, "AlignmentFlag", "AlignCenter"), "等待 IMU 数据…")
             return
         indices = (1, 2, 3) if self.mode == 0 else (4, 5, 6)
         series = [[sample[index] if self.mode == 0 else sample[index]
@@ -603,7 +623,7 @@ class MapCanvas(QWidget):
         self.center = None
         self.map_image = None
         self.map_key = None
-        self.setFocusPolicy(Qt.StrongFocus)
+        self.setFocusPolicy(_enum_value(Qt, "FocusPolicy", "StrongFocus"))
 
     def set_telemetry(self, data):
         grid = data.get("map")
@@ -623,7 +643,7 @@ class MapCanvas(QWidget):
                     pixels = np.ascontiguousarray(np.flipud(shades))
                     self.map_image = QImage(
                         pixels.data, width, height, int(pixels.strides[0]),
-                        QImage.Format_Grayscale8,
+                        _enum_value(QImage, "Format", "Format_Grayscale8"),
                     ).copy()
                     self.map_key = key
         self.telemetry = data
@@ -634,21 +654,21 @@ class MapCanvas(QWidget):
         self.update()
 
     def mousePressEvent(self, event):
-        if event.button() == Qt.RightButton:
+        if event.button() == _enum_value(Qt, "MouseButton", "RightButton"):
             self.center = None
             self.zoom = 1.0
             self.update()
 
     def paintEvent(self, _event):
         p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setRenderHint(_enum_value(QPainter, "RenderHint", "Antialiasing"))
         p.fillRect(self.rect(), QColor("#111821"))
         data = self.telemetry
         grid = data.get("map")
         pose = data.get("pose")
         if not grid:
             p.setPen(QColor("#94a3b8"))
-            p.drawText(self.rect(), Qt.AlignCenter, "等待地图遥测…\n右键复位 · 滚轮缩放")
+            p.drawText(self.rect(), _enum_value(Qt, "AlignmentFlag", "AlignCenter"), "等待地图遥测…\n右键复位 · 滚轮缩放")
             return
         w, h, res = int(grid.get("width", 0)), int(grid.get("height", 0)), float(grid.get("resolution", 0.05))
         origin = grid.get("origin") or {"x": 0, "y": 0}
@@ -885,7 +905,7 @@ class ClueDetectionWorker(QThread):
 
 
 class MainWindow(QMainWindow):
-    MODE_NAMES = {"race": "一键跑全程", "slam": "一键建图", "shoot": "射击测试", "imu": "IMU 60s 校准"}
+    MODE_NAMES = {"race": "一键跑全程", "slam": "一键建图", "imu": "IMU 校准", "shoot": "射击测试"}
     FAILURE_KEYWORDS = {
         "底盘": ("abot_base_driver", "base_driver", "/dev/abot"),
         "底盘串口": ("abot_base_driver", "base_driver", "/dev/abot"),
@@ -900,165 +920,342 @@ class MainWindow(QMainWindow):
         "射击串口": ("abot_shoot_driver", "/dev/shoot", "shooter"),
     }
 
-    def __init__(self, mode, remote_config=None, remote_config_error=""):
+    TAB_ORDER = ("race", "slam", "imu", "shoot")
+    LOG_TABS = (("底盘/IMU", "hardware.log"), ("雷达/Nav2/SLAM", "nav.log"),
+                ("视觉/相机", "vision.log"), ("主控", "control.log"), ("遥测桥", "bridge.log"))
+
+    def __init__(self, mode, remote_config=None, remote_config_error="", worker_factories=None):
         super().__init__()
-        self.ui_mode = mode
+        if mode not in self.TAB_ORDER:
+            raise ValueError(f"Unsupported initial mode: {mode}")
+        self.current_tab = mode
         self.remote_config = dict(remote_config) if remote_config and remote_config.get("remote") else None
         self.is_remote = self.remote_config is not None
         self.remote_config_error = remote_config_error
         self.bridge_port = self.remote_config["bridge_port"] if self.is_remote else 8766
         self.bridge_url = f"http://127.0.0.1:{self.bridge_port}"
         self.container_name = os.environ.get("SHOOT_ZHOU_CONTAINER_NAME", "shoot_zhou_real_active")
-        self.remote_status = {}
-        self.remote_logs = {}
+        self.worker_factories = {"status": RemoteStatusWorker, "tunnel": RemoteTunnelWorker,
+            "preflight": RemoteStartPreflightWorker, "settings": RemoteSettingsWorker,
+            "telemetry": TelemetryWorker, "camera": CameraWorker, "process": QProcess}
+        if worker_factories:
+            self.worker_factories.update(worker_factories)
+        self.remote_status, self.remote_logs = {}, {}
         self.remote_video_devices = []
-        self.remote_connection_state = "等待 SSH"
-        self.tunnel_state = "未启用"
-        self.remote_workers = []
-        self.remote_status_worker = None
-        self.remote_tunnel_worker = None
+        self.remote_connection_state, self.tunnel_state = "等待 SSH", "未启用"
+        self.remote_status_worker = self.remote_tunnel_worker = None
         self.remote_settings_ready = False
         self.remote_start_worker = None
-        self.remote_start_pending = False
-        self.remote_start_cancelled = False
+        self.remote_start_pending = self.remote_start_cancelled = False
+        self._pending_task_generation = 0
+        self._last_status_at = None
+        self._vision_workers, self.remote_workers = [], []
         self.vision_settings = load_vision_settings()
-        self._vision_workers = []
-        suffix = f" [远程: {self.remote_config['remote']}]" if self.is_remote else ""
-        self.setWindowTitle(f"ShootCar · {self.MODE_NAMES[mode]}{suffix}")
-        self.resize(1420, 960)
         self.process = None
-        self.action_mode = None
-        self.log_offsets = {}
-        self.log_cache = {}
-        self.log_widgets = {}
+        self.action_mode = self.running_task_mode = self.pending_task_mode = None
+        self.task_owned_by_window = False
+        self.pending_stop_action = None
+        self._cleanup_done = self._cleanup_running = False
+        self._process_stdout_buffer = ""
+        self.process_stop_requested = self.race_ready_for_go = self.auto_start_pending = False
+        self.readiness_text = ""
+        self.calibration_started_at = None
+        self.imu_calibration_status, self.imu_stage = "未校准", "静止采样"
+        self.teleop_keys = set()
+        self.teleop_linear_speed, self.teleop_angular_speed = 0.25, 0.70
+        self.last_camera_frame_at = None
+        self.camera_widgets, self.camera_titles, self.map_canvases = {}, {}, {}
+        self.device_state_labels = {}
+        self.log_offsets, self.log_cache, self.log_widgets = {}, {}, {}
         self.container_stop_thread = None
         self.container_stop_messages = queue.Queue()
-        self.readiness_text = ""
-        self.auto_start_pending = False
-        self.calibration_started_at = None
-        self._process_stdout_buffer = ""
-        self.process_stop_requested = False
-        self.race_ready_for_go = False
-        self.teleop_keys = set()
-        self.teleop_linear_speed = 0.25
-        self.teleop_angular_speed = 0.70
-        self.imu_calibration_status = "未校准"
         self.docker_ok, self.docker_error = self.check_docker()
+        suffix = f" [远程: {self.remote_config['remote']}]" if self.is_remote else ""
+        self.setWindowTitle(f"ShootCar 统一工作台{suffix}")
+        self.resize(1180, 760)
+        self.setMinimumSize(900, 620)
+
         root = QWidget()
-        layout = QVBoxLayout(root)
-        layout.setContentsMargins(12, 10, 12, 10)
-        layout.setSpacing(8)
-        title = QLabel(f"SHOOTCAR  /  {self.MODE_NAMES[mode].upper()}")
-        title.setObjectName("title")
-        layout.addWidget(title)
-        self.status_label = QLabel()
+        root_layout = QVBoxLayout(root)
+        root_layout.setContentsMargins(10, 8, 10, 8)
+        root_layout.setSpacing(5)
+        self.title_label = QLabel("SHOOTCAR  /  统一工作台")
+        self.title_label.setObjectName("title")
+        root_layout.addWidget(self.title_label)
+        status_row = QHBoxLayout()
+        self.status_labels = {}
+        for key, caption in (("ssh", "SSH"), ("tunnel", "隧道"), ("docker", "Docker 服务"),
+                             ("container", "车端容器"), ("task", "当前任务")):
+            label = QLabel(f"{caption}：无法确认")
+            label.setObjectName("commonStatus")
+            label.setMinimumWidth(105)
+            status_row.addWidget(label)
+            self.status_labels[key] = label
+        self.stop_button = QPushButton("停止任务")
+        self.stop_button.setObjectName("emergency")
+        self.stop_button.clicked.connect(lambda: self.action(self._global_stop_action()))
+        status_row.addWidget(self.stop_button)
+        root_layout.addLayout(status_row)
+        self.status_label = QLabel("无法确认：等待车端状态（状态超过 6 秒未更新会过期）")
         self.status_label.setObjectName("status")
-        layout.addWidget(self.status_label)
+        self.status_label.setWordWrap(True)
+        root_layout.addWidget(self.status_label)
+        self.tab_bar = QTabBar()
+        for tab in self.TAB_ORDER:
+            self.tab_bar.addTab(self.MODE_NAMES[tab])
+        root_layout.addWidget(self.tab_bar)
+        self.page_stack = QStackedWidget()
+        root_layout.addWidget(self.page_stack, 1)
+        self.page_widgets, self.buttons, self.node_badges = {}, {}, {}
         self.node_status_layout = QHBoxLayout()
-        self.node_badges = {}
-        self.node_status_stretch_added = False
-        layout.addLayout(self.node_status_layout)
-        self.buttons = {}
-        self.add_action_buttons(layout)
-
-        if mode in ("race", "slam"):
-            split = QSplitter(Qt.Horizontal)
-            map_box = QWidget()
-            map_layout = QVBoxLayout(map_box)
-            map_title = QLabel("MAP / ODOM / SCAN / PLAN")
-            map_title.setObjectName("section")
-            self.map_canvas = MapCanvas()
-            map_layout.addWidget(map_title)
-            map_layout.addWidget(self.map_canvas)
-            split.addWidget(map_box)
-            split.addWidget(self.make_camera_panel())
-            split.setStretchFactor(0, 3)
-            split.setStretchFactor(1, 2)
-            layout.addWidget(split, 3)
-            self.telemetry = TelemetryWorker(self.bridge_url)
-            self.telemetry.received.connect(self.update_telemetry)
-            self.telemetry.start()
-            if mode == "slam":
-                layout.addWidget(self.make_slam_teleop_panel())
-                self.teleop_timer = QTimer(self)
-                self.teleop_timer.timeout.connect(self._send_teleop_tick)
-                self.teleop_timer.start(100)
-        elif mode == "shoot":
-            split = QSplitter(Qt.Horizontal)
-            camera_panel = self.make_camera_panel()
-            self.camera.setMinimumSize(420, 320)
-            split.addWidget(camera_panel)
-            split.addWidget(self.make_vision_settings_panel())
-            split.setStretchFactor(0, 3)
-            split.setStretchFactor(1, 2)
-            layout.addWidget(split, 3)
-            self.telemetry = TelemetryWorker(self.bridge_url)
-            self.telemetry.received.connect(self.update_telemetry)
-            self.telemetry.start()
-        elif mode == "imu":
-            self.countdown_label = QLabel("等待校准启动")
-            self.countdown_label.setObjectName("section")
-            layout.addWidget(self.countdown_label)
-            self.progress = QProgressBar()
-            self.progress.setRange(0, 60)
-            self.progress.setValue(0)
-            layout.addWidget(self.progress)
-            self.imu_panel = ImuMonitorPanel()
-            self.imu_panel.set_calibration_status(self.imu_calibration_status)
-            layout.addWidget(self.imu_panel, 1)
-
-        if mode != "imu":
-            self.camera_worker = CameraWorker(self.bridge_url)
-            self.camera_worker.frame.connect(self.show_frame)
-            self.camera_worker.state.connect(self.set_camera_waiting)
-            self.camera_worker.start()
-
-        self.tabs = QTabWidget()
-        logsets = {
-            "race": [("底盘/IMU", "hardware.log"), ("雷达/Nav2", "nav.log"), ("视觉/相机", "vision.log"), ("主控", "control.log")],
-            "slam": [("底盘/IMU", "hardware.log"), ("雷达/SLAM", "nav.log"), ("视觉/相机", "vision.log")],
-            "shoot": [("相机", "vision.log"), ("主控/射击", "control.log")],
-            "imu": [("校准日志", "hardware.log")],
-        }
-        for name, logfile in logsets[mode]:
-            text = QPlainTextEdit()
-            text.setReadOnly(True)
-            text.setMaximumBlockCount(3000)
-            self.tabs.addTab(text, name)
-            self.log_widgets[name] = (text, logfile)
-        layout.addWidget(self.tabs, 2 if mode in ("race", "slam") else 1)
+        self.node_status_stretch_added = True
+        self._build_race_page()
+        self._build_slam_page()
+        self._build_imu_page()
+        self._build_shoot_page()
+        self.tab_bar.setCurrentIndex(self.TAB_ORDER.index(mode))
+        self.page_stack.setCurrentIndex(self.TAB_ORDER.index(mode))
+        self._set_active_camera(mode)
+        self.tab_bar.currentChanged.connect(self._on_tab_changed)
+        drawer_row = QHBoxLayout()
+        self.log_toggle_button = QPushButton("展开日志")
+        self.log_toggle_button.setCheckable(True)
+        self.log_toggle_button.toggled.connect(self._toggle_log_drawer)
+        drawer_row.addWidget(self.log_toggle_button)
+        self.recent_error_label = QLabel("最近异常：暂无")
+        self.recent_error_label.setWordWrap(True)
+        self.recent_error_label.setMaximumHeight(36)
+        drawer_row.addWidget(self.recent_error_label, 1)
+        root_layout.addLayout(drawer_row)
+        self.log_drawer = QWidget()
+        drawer_layout = QVBoxLayout(self.log_drawer)
+        drawer_layout.setContentsMargins(0, 0, 0, 0)
+        self.log_tabs = QTabWidget()
+        for title, logfile in self.LOG_TABS:
+            edit = QPlainTextEdit()
+            edit.setReadOnly(True)
+            edit.setMaximumBlockCount(3000)
+            edit.setLineWrapMode(_enum_value(QPlainTextEdit, "LineWrapMode", "WidgetWidth"))
+            edit.setFixedHeight(150)
+            self.log_tabs.addTab(edit, title)
+            self.log_widgets[title] = (edit, logfile)
+        drawer_layout.addWidget(self.log_tabs)
+        self.log_drawer.hide()
+        root_layout.addWidget(self.log_drawer)
         self.setCentralWidget(root)
         self.setStyleSheet("""
             QMainWindow,QWidget { background:#151d27;color:#dce5ee;font-family:'Noto Sans CJK SC','Sans';font-size:13px; }
-            QLabel#title { color:#6dd6c8;font-size:20px;font-weight:700;padding:5px;letter-spacing:1px; }
-            QLabel#status { background:#202c39;border:1px solid #304253;border-radius:5px;padding:8px;color:#c7d2df; }
-            QLabel#section { color:#78b9d4;font-weight:700;padding:4px; }
-            QLabel.node { background:#202c39;border:1px solid #304253;border-radius:5px;padding:5px 8px; }
-            QPushButton { background:#253646;border:1px solid #3b566c;border-radius:5px;padding:9px 10px;color:#e3edf5; }
-            QPushButton:hover { background:#31516a; } QPushButton:disabled { color:#71808d;background:#202833; }
-            QPushButton#emergency { background:#9f2635;border:2px solid #ed5969;color:white;font-size:17px;font-weight:700;padding:12px 20px; }
-            QPushButton#emergency:hover { background:#c43043; }
+            QLabel#title { color:#6dd6c8;font-size:20px;font-weight:700;padding:3px; }
+            QLabel#commonStatus { background:#202c39;border:1px solid #304253;border-radius:5px;padding:5px;color:#c7d2df; }
+            QLabel#status { background:#4b3b20;border:1px solid #b98228;border-radius:5px;padding:5px;color:#ffe4a3; }
+            QPushButton { background:#253646;border:1px solid #3b566c;border-radius:5px;padding:7px 9px;color:#e3edf5; }
+            QPushButton:disabled { color:#71808d;background:#202833; }
+            QPushButton#emergency { background:#9f2635;border:2px solid #ed5969;color:white;font-size:16px;font-weight:700;padding:8px 14px; }
             QPlainTextEdit,QTabWidget::pane { background:#0e141c;border:1px solid #293746;border-radius:4px; }
             QTabBar::tab { background:#202b37;padding:7px 13px;margin-right:2px; }
             QTabBar::tab:selected { background:#31516a;color:white; }
-            QSplitter::handle { background:#273543;width:3px; }
-            QGroupBox { border:1px solid #304253;border-radius:5px;margin-top:8px;padding:8px 7px 6px;font-weight:600;color:#78b9d4; }
+            QGroupBox { border:1px solid #304253;border-radius:5px;margin-top:7px;padding:6px;font-weight:600;color:#78b9d4; }
             QGroupBox::title { subcontrol-origin:margin;left:8px;padding:0 4px; }
-            QComboBox,QDoubleSpinBox,QSpinBox { background:#0e141c;border:1px solid #344b5d;border-radius:4px;padding:5px;color:#dce5ee; }
-            QCheckBox { spacing:7px;color:#dce5ee; }
-            QScrollArea { border:0; }
-            QProgressBar { border:1px solid #344b5d;border-radius:4px;text-align:center;background:#0e141c;min-height:22px; }
+            QComboBox,QDoubleSpinBox,QSpinBox { background:#0e141c;border:1px solid #344b5d;border-radius:5px;padding:4px;color:#dce5ee; }
+            QProgressBar { border:1px solid #344b5d;border-radius:4px;text-align:center;background:#0e141c;min-height:18px; }
             QProgressBar::chunk { background:#36b7a9;border-radius:3px; }
         """)
+        self.telemetry = self.worker_factories["telemetry"](self.bridge_url, self)
+        self.telemetry.received.connect(self.update_telemetry)
+        self.telemetry.start()
+        self.camera_worker = self.worker_factories["camera"](self.bridge_url, self)
+        self.camera_worker.frame.connect(self.show_frame)
+        self.camera_worker.state.connect(self.set_camera_waiting)
+        self.camera_worker.start()
+        self.teleop_timer = QTimer(self)
+        self.teleop_timer.timeout.connect(self._send_teleop_tick)
+        self.teleop_timer.start(100)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.refresh_status_and_logs)
-        self.timer.start(600)
-        self.refresh_status_and_logs()
-        self.append_log(f"控制台就绪：{mode}。任务通过 ./docker/run_real_car.sh 启动；窗口自检不会启动硬件。")
+        self.timer.start(500)
         if self.is_remote:
             self._start_remote_connections()
-            if self.remote_config_error:
-                self.append_log(self.remote_config_error)
+        if mode in ("race", "slam", "shoot"):
+            self._ensure_tunnel_started()
+        self.refresh_status_and_logs()
+        self.append_log(f"统一工作台就绪：初始页签 {mode}；切页不会启停车端任务。")
+        if remote_config_error:
+            self.append_log(remote_config_error)
+
+    @property
+    def ui_mode(self):
+        return self.current_tab
+
+    @ui_mode.setter
+    def ui_mode(self, value):
+        self.current_tab = value
+
+    def _add_page(self, mode, page):
+        self.page_widgets[mode] = page
+        self.page_stack.addWidget(page)
+
+    def _make_map_panel(self, mode):
+        box = QWidget()
+        layout = QVBoxLayout(box)
+        title = QLabel("MAP / ODOM / SCAN / PLAN")
+        canvas = MapCanvas()
+        canvas.setMinimumSize(240, 140)
+        self.map_canvases[mode] = canvas
+        layout.addWidget(title)
+        layout.addWidget(canvas, 1)
+        return box
+
+    def _button(self, text, action, layout):
+        button = QPushButton(text)
+        button.clicked.connect(lambda _checked=False, key=action: self.action(key))
+        layout.addWidget(button)
+        self.buttons[action] = button
+        return button
+
+    def _build_race_page(self):
+        page, outer = QWidget(), None
+        outer = QHBoxLayout(page)
+        split = QSplitter(_enum_value(Qt, "Orientation", "Horizontal"))
+        split.addWidget(self._make_map_panel("race"))
+        right, right_layout = QWidget(), QVBoxLayout()
+        right.setLayout(right_layout)
+        right_layout.addWidget(self.make_camera_panel("race", (240, 140)), 3)
+        card, controls = QGroupBox("全程控制"), QVBoxLayout()
+        card.setLayout(controls)
+        self.race_phase_label = QLabel("阶段：空闲")
+        self.race_reason_label = QLabel("启动原因：等待检查")
+        self.race_reason_label.setWordWrap(True)
+        controls.addWidget(self.race_phase_label)
+        controls.addWidget(self.race_reason_label)
+        row = QHBoxLayout()
+        self.race_start_button = self._button("启动系统", "start", row)
+        self.go_button = self._button("一键起跑", "go", row)
+        controls.addLayout(row)
+        right_layout.addWidget(card, 1)
+        split.addWidget(right)
+        split.setStretchFactor(0, 3)
+        split.setStretchFactor(1, 2)
+        outer.addWidget(split)
+        self._add_page("race", page)
+
+    def _build_slam_page(self):
+        page, outer = QWidget(), None
+        outer = QHBoxLayout(page)
+        split = QSplitter(_enum_value(Qt, "Orientation", "Horizontal"))
+        left, left_layout = QWidget(), QVBoxLayout()
+        left.setLayout(left_layout)
+        left_layout.addWidget(self._make_map_panel("slam"), 1)
+        self.slam_teleop_panel = self.make_slam_teleop_panel()
+        left_layout.addWidget(self.slam_teleop_panel)
+        right, right_layout = QWidget(), QVBoxLayout()
+        right.setLayout(right_layout)
+        right_layout.addWidget(self.make_camera_panel("slam", (240, 140)), 3)
+        card, controls = QGroupBox("建图任务"), QVBoxLayout()
+        card.setLayout(controls)
+        self.slam_save_state = QLabel("地图保存：未请求")
+        controls.addWidget(self.slam_save_state)
+        self._button("开始建图", "slam", controls)
+        self._button("保存地图并停止", "save-stop", controls)
+        right_layout.addWidget(card, 1)
+        split.addWidget(left)
+        split.addWidget(right)
+        split.setStretchFactor(0, 3)
+        split.setStretchFactor(1, 2)
+        outer.addWidget(split)
+        self._add_page("slam", page)
+
+    def _build_imu_page(self):
+        page, layout = QWidget(), None
+        layout = QVBoxLayout(page)
+        self.imu_stage_label = QLabel("静止采样")
+        layout.addWidget(self.imu_stage_label)
+        self.countdown_label = QLabel("等待校准启动")
+        layout.addWidget(self.countdown_label)
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 60)
+        layout.addWidget(self.progress)
+        controls = QHBoxLayout()
+        self._button("开始 60s 校准", "imu-cal", controls)
+        self._button("实时监控", "imu-monitor", controls)
+        self._button("姿态归零", "imu-zero", controls)
+        layout.addLayout(controls)
+        self.imu_panel = ImuMonitorPanel()
+        self.imu_panel.set_calibration_status(self.imu_calibration_status)
+        layout.addWidget(self.imu_panel, 1)
+        self._add_page("imu", page)
+
+    def _build_shoot_page(self):
+        page, outer = QWidget(), None
+        outer = QHBoxLayout(page)
+        outer.addWidget(self.make_camera_panel("shoot", (240, 140)), 3)
+        diagnosis, right = QWidget(), QVBoxLayout()
+        diagnosis.setLayout(right)
+        states, state_layout = QGroupBox("只读设备诊断"), QVBoxLayout()
+        states.setLayout(state_layout)
+        for key, title in (("dev_shoot", "射击设备 /dev/shoot"), ("camera", "相机 / 画面帧"), ("container", "容器状态")):
+            label = QLabel(f"{title}：无法确认")
+            label.setWordWrap(True)
+            state_layout.addWidget(label)
+            self.device_state_labels[key] = label
+        right.addWidget(states)
+        self.shoot_fault_label = QLabel("最近故障：暂无")
+        self.shoot_fault_label.setWordWrap(True)
+        right.addWidget(self.shoot_fault_label)
+        excerpts, excerpt_layout = QGroupBox("最近诊断摘录（只读）"), QVBoxLayout()
+        excerpts.setLayout(excerpt_layout)
+        self.shoot_log_excerpt = QPlainTextEdit()
+        self.shoot_log_excerpt.setReadOnly(True)
+        self.shoot_log_excerpt.setLineWrapMode(_enum_value(QPlainTextEdit, "LineWrapMode", "WidgetWidth"))
+        self.shoot_log_excerpt.setMinimumHeight(125)
+        excerpt_layout.addWidget(self.shoot_log_excerpt)
+        right.addWidget(excerpts, 1)
+        outer.addWidget(diagnosis, 2)
+        self._add_page("shoot", page)
+
+    def _on_tab_changed(self, index):
+        if not 0 <= index < len(self.TAB_ORDER):
+            return
+        next_tab = self.TAB_ORDER[index]
+        if self.current_tab == "slam" and next_tab != "slam" and self.teleop_keys:
+            self.teleop_keys.clear()
+            self._post_cmd_vel(0.0, 0.0, 0.0)
+            self.teleop_status_label.setText("切页停止 · vx=0 vy=0 wz=0")
+        self.current_tab = next_tab
+        self.page_stack.setCurrentIndex(index)
+        if next_tab in ("race", "slam", "shoot"):
+            self._ensure_tunnel_started()
+        self._set_active_camera(next_tab)
+        self.refresh_status_and_logs()
+
+    def _set_active_camera(self, mode):
+        if mode in self.camera_widgets:
+            self.camera = self.camera_widgets[mode]
+            self.camera_title = self.camera_titles[mode]
+
+    def _toggle_log_drawer(self, expanded):
+        self.log_drawer.setVisible(bool(expanded))
+        self.log_toggle_button.setText("折叠日志" if expanded else "展开日志")
+
+    def _ensure_tunnel_started(self):
+        task_mode = self.running_task_mode or self.pending_task_mode
+        if not self.is_remote or (self.current_tab == "imu" and task_mode not in ("race", "slam", "shoot")):
+            return
+        if self.remote_tunnel_worker is not None and self.remote_tunnel_worker.isRunning():
+            return
+        self.remote_tunnel_worker = self.worker_factories["tunnel"](self.remote_config, self.bridge_port, self)
+        self.remote_tunnel_worker.connection_state.connect(self._on_tunnel_state)
+        self.remote_tunnel_worker.start()
+
+    def _start_remote_connections(self):
+        if self.remote_status_worker is not None:
+            return
+        self.remote_status_worker = self.worker_factories["status"](
+            self.remote_config, self.current_video_device(), self.container_name, self)
+        self.remote_status_worker.frame_received.connect(self._on_remote_status_frame)
+        self.remote_status_worker.log_received.connect(self._on_remote_log)
+        self.remote_status_worker.connection_state.connect(self._on_remote_connection_state)
+        self.remote_status_worker.start()
+        self.tunnel_state = "无需隧道" if self.current_tab == "imu" else "等待启动"
 
     def check_docker(self):
         if self.is_remote:
@@ -1069,23 +1266,6 @@ class MainWindow(QMainWindow):
         except (OSError, subprocess.TimeoutExpired) as exc:
             return False, str(exc)
         return result.returncode == 0, result.stderr.strip()
-
-    def _start_remote_connections(self):
-        if self.ui_mode == "imu":
-            self.tunnel_state = "无需隧道"
-        else:
-            self.remote_tunnel_worker = RemoteTunnelWorker(self.remote_config, self.bridge_port, self)
-            self.remote_tunnel_worker.connection_state.connect(self._on_tunnel_state)
-            self.remote_tunnel_worker.start()
-
-        self.remote_status_worker = RemoteStatusWorker(
-            self.remote_config, self.current_video_device(), self.container_name, self
-        )
-        self.remote_status_worker.frame_received.connect(self._on_remote_status_frame)
-        self.remote_status_worker.log_received.connect(self._on_remote_log)
-        self.remote_status_worker.connection_state.connect(self._on_remote_connection_state)
-        self.remote_status_worker.start()
-        self._start_remote_settings_worker(fetch_settings=True)
 
     def _start_remote_settings_worker(self, fetch_settings=True):
         worker = RemoteSettingsWorker(self.remote_config, fetch_settings=fetch_settings, parent=self)
@@ -1149,11 +1329,11 @@ class MainWindow(QMainWindow):
 
     def _on_tunnel_state(self, state):
         self.tunnel_state = state
-        if self.remote_connection_state == "SSH 已连接":
-            self.refresh_status_and_logs()
+        self.refresh_status_and_logs()
 
     def _on_remote_status_frame(self, status):
         self.remote_status = status
+        self._last_status_at = time.monotonic()
         docker_state = status.get("docker", "unknown")
         self.docker_ok = docker_state == "ready"
         self.docker_error = "" if self.docker_ok else (
@@ -1176,29 +1356,38 @@ class MainWindow(QMainWindow):
             if name == logfile:
                 widget.appendPlainText(content.rstrip("\n"))
                 widget.verticalScrollBar().setValue(widget.verticalScrollBar().maximum())
-        process_active = self.process is not None and self.process.state() != QProcess.NotRunning
-        if not process_active:
+        if not self._has_running_process() or self.running_task_mode is None:
             return
         self.readiness_text += content
-        if self.ui_mode == "imu" and self.action_mode == "imu-cal" and (
+        if self.running_task_mode == "imu" and self.action_mode == "imu-cal" and (
             "Starting a 60-second static IMU calibration" in content
             or "Static IMU calibration is active" in content
         ):
             self.calibration_started_at = time.monotonic()
+            self.imu_stage = "静止采样"
             self.imu_calibration_status = "校准中"
             self.imu_panel.set_calibration_status(self.imu_calibration_status)
-        if self.ui_mode == "imu" and self.action_mode == "imu-cal" and "60-second Welford calibration complete" in self.readiness_text:
+        if self.running_task_mode == "imu" and self.action_mode == "imu-cal" and "60-second Welford calibration complete" in self.readiness_text:
             self.progress.setValue(60)
             self.calibration_started_at = None
+            self.imu_stage = "等待保存"
+            self.countdown_label.setText("60s 采样完成 · 等待保存回执")
+        if self.running_task_mode == "imu" and "IMU calibration saved to /ws/real_maps/imu_calibration.yaml" in self.readiness_text:
+            self.progress.setValue(60)
+            self.calibration_started_at = None
+            self.imu_stage = "已保存"
             self.imu_calibration_status = "已校准"
             self.imu_panel.set_calibration_status(self.imu_calibration_status)
-            self.countdown_label.setText("60s 校准完成并已保存 · 实时监控中")
-        if self.ui_mode == "race" and "Enter 1 in the foreground" in self.readiness_text:
+            self.countdown_label.setText("校准文件已保存 · 实时监控中")
+        if self.running_task_mode == "race" and "Enter 1 in the foreground" in self.readiness_text:
             self.race_ready_for_go = True
             if self.auto_start_pending:
                 self.auto_start_pending = False
                 target_process = self.process
                 QTimer.singleShot(400, lambda process=target_process: self._send_start_signal(process))
+        if self.running_task_mode == "slam" and "Saving map to" in content:
+            self.slam_save_state.setText("地图保存：等待回执")
+        self.refresh_status_and_logs()
 
     def add_action_buttons(self, parent):
         row = QHBoxLayout()
@@ -1231,24 +1420,24 @@ class MainWindow(QMainWindow):
         self.teleop_speed_combo.addItem("高速（0.35 m/s · 1.00 rad/s）", (0.35, 1.00))
         self.teleop_speed_combo.setCurrentIndex(1)
         self.teleop_speed_combo.currentIndexChanged.connect(self._on_teleop_speed_changed)
-        self.teleop_speed_combo.setFocusPolicy(Qt.NoFocus)
+        self.teleop_speed_combo.setFocusPolicy(_enum_value(Qt, "FocusPolicy", "NoFocus"))
         row.addWidget(self.teleop_speed_combo)
         for label, key_name in (
             ("Q 左转", "q"), ("W 前进", "w"), ("E 右转", "e"),
             ("A 左移", "a"), ("S 后退", "s"), ("D 右移", "d"),
         ):
             btn = QPushButton(label)
-            btn.setFocusPolicy(Qt.NoFocus)
+            btn.setFocusPolicy(_enum_value(Qt, "FocusPolicy", "NoFocus"))
             btn.pressed.connect(lambda k=key_name: self._teleop_press(k))
             btn.released.connect(lambda k=key_name: self._teleop_release(k))
             row.addWidget(btn)
         stop_btn = QPushButton("空格 急停")
-        stop_btn.setFocusPolicy(Qt.NoFocus)
+        stop_btn.setFocusPolicy(_enum_value(Qt, "FocusPolicy", "NoFocus"))
         stop_btn.clicked.connect(self._teleop_stop_now)
         row.addWidget(stop_btn)
         self.pid_record_active = False
         self.pid_record_button = QPushButton("录 PID/斜坡 CSV")
-        self.pid_record_button.setFocusPolicy(Qt.NoFocus)
+        self.pid_record_button.setFocusPolicy(_enum_value(Qt, "FocusPolicy", "NoFocus"))
         self.pid_record_button.clicked.connect(self._toggle_pid_recording)
         row.addWidget(self.pid_record_button)
         self.teleop_status_label = QLabel("待命")
@@ -1263,26 +1452,32 @@ class MainWindow(QMainWindow):
             self.teleop_linear_speed, self.teleop_angular_speed = data
 
     def _teleop_press(self, key_name):
+        if self.current_tab != "slam" or self.running_task_mode != "slam" or not self.task_owned_by_window:
+            self.teleop_keys.clear()
+            self.teleop_status_label.setText("请先启动本窗口建图任务")
+            return
         self.teleop_keys.add(key_name)
         self._send_teleop_tick()
 
     def _teleop_release(self, key_name):
         self.teleop_keys.discard(key_name)
         if not self.teleop_keys:
-            self._post_cmd_vel(0.0, 0.0, 0.0)
+            if self.running_task_mode == "slam" and self.task_owned_by_window:
+                self._post_cmd_vel(0.0, 0.0, 0.0)
             if hasattr(self, "teleop_status_label"):
                 self.teleop_status_label.setText("已停")
 
     def _teleop_stop_now(self):
         self.teleop_keys.clear()
-        self._post_cmd_vel(0.0, 0.0, 0.0)
+        if self.running_task_mode == "slam" and self.task_owned_by_window:
+            self._post_cmd_vel(0.0, 0.0, 0.0)
         if hasattr(self, "teleop_status_label"):
-            self.teleop_status_label.setText("急停 0.0")
+            self.teleop_status_label.setText("急停 0.0" if self.task_owned_by_window else "无本窗口建图任务")
 
     def _send_teleop_tick(self):
-        if self.ui_mode != "slam" or not self.teleop_keys:
+        if self.current_tab != "slam" or self.running_task_mode != "slam" or not self.task_owned_by_window or not self.teleop_keys:
             return
-        if not (self.process and self.process.state() != QProcess.NotRunning):
+        if not (self.process and self.process.state() != _enum_value(QProcess, "ProcessState", "NotRunning")):
             self.teleop_keys.clear()
             return
         vx = (1.0 if "w" in self.teleop_keys else 0.0) - (1.0 if "s" in self.teleop_keys else 0.0)
@@ -1296,7 +1491,7 @@ class MainWindow(QMainWindow):
             self.teleop_status_label.setText(f"vx={vx:+.2f} vy={vy:+.2f} wz={wz:+.2f}")
 
     def _toggle_pid_recording(self):
-        if not (self.process and self.process.state() != QProcess.NotRunning):
+        if not (self.running_task_mode == "slam" and self.task_owned_by_window and self._has_running_process()):
             self.append_log("请先点“开始建图”，再录制 PID/斜坡数据。")
             return
         starting = not self.pid_record_active
@@ -1369,10 +1564,10 @@ class MainWindow(QMainWindow):
     def keyPressEvent(self, event):
         if self.ui_mode == "slam" and not event.isAutoRepeat():
             mapping = {
-                Qt.Key_W: "w", Qt.Key_S: "s", Qt.Key_A: "a",
-                Qt.Key_D: "d", Qt.Key_Q: "q", Qt.Key_E: "e",
+                _enum_value(Qt, "Key", "Key_W"): "w", _enum_value(Qt, "Key", "Key_S"): "s", _enum_value(Qt, "Key", "Key_A"): "a",
+                _enum_value(Qt, "Key", "Key_D"): "d", _enum_value(Qt, "Key", "Key_Q"): "q", _enum_value(Qt, "Key", "Key_E"): "e",
             }
-            if event.key() == Qt.Key_Space:
+            if event.key() == _enum_value(Qt, "Key", "Key_Space"):
                 self._teleop_stop_now()
                 event.accept()
                 return
@@ -1386,8 +1581,8 @@ class MainWindow(QMainWindow):
     def keyReleaseEvent(self, event):
         if self.ui_mode == "slam" and not event.isAutoRepeat():
             mapping = {
-                Qt.Key_W: "w", Qt.Key_S: "s", Qt.Key_A: "a",
-                Qt.Key_D: "d", Qt.Key_Q: "q", Qt.Key_E: "e",
+                _enum_value(Qt, "Key", "Key_W"): "w", _enum_value(Qt, "Key", "Key_S"): "s", _enum_value(Qt, "Key", "Key_A"): "a",
+                _enum_value(Qt, "Key", "Key_D"): "d", _enum_value(Qt, "Key", "Key_Q"): "q", _enum_value(Qt, "Key", "Key_E"): "e",
             }
             key_name = mapping.get(event.key())
             if key_name:
@@ -1396,22 +1591,28 @@ class MainWindow(QMainWindow):
                 return
         super().keyReleaseEvent(event)
 
-    def make_camera_panel(self):
+    def make_camera_panel(self, mode=None, minimum_size=(240, 140)):
+        mode = mode or self.current_tab
         camera_box = QWidget()
         camera_layout = QVBoxLayout(camera_box)
-        self.camera_title = QLabel("LIVE CAMERA  /  等待图像源")
-        self.camera_title.setObjectName("section")
-        self.camera = CrosshairCamera("等待相机画面")
-        self.camera.setAlignment(Qt.AlignCenter)
-        self.camera.setMinimumSize(420, 320)
-        self.camera.set_crosshair(
+        camera_title = QLabel("LIVE CAMERA  /  等待图像源")
+        camera_title.setObjectName("section")
+        camera = CrosshairCamera("等待相机画面")
+        camera.setAlignment(_enum_value(Qt, "AlignmentFlag", "AlignCenter"))
+        camera.setMinimumSize(*minimum_size)
+        camera.set_crosshair(
             self.vision_settings["show_crosshair"],
             self.vision_settings["crosshair_offset_x"],
             self.vision_settings["crosshair_offset_y"],
         )
-        self.camera.setStyleSheet("background:#0b1016;border:1px solid #293746;color:#94a3b8")
-        camera_layout.addWidget(self.camera_title)
-        camera_layout.addWidget(self.camera)
+        camera.setStyleSheet("background:#0b1016;border:1px solid #293746;color:#94a3b8")
+        camera_layout.addWidget(camera_title)
+        camera_layout.addWidget(camera)
+        self.camera_widgets[mode] = camera
+        self.camera_titles[mode] = camera_title
+        if mode == self.current_tab:
+            self.camera = camera
+            self.camera_title = camera_title
         return camera_box
 
     def make_vision_settings_panel(self):
@@ -1432,8 +1633,8 @@ class MainWindow(QMainWindow):
         self.video_device_combo = QComboBox()
         self.video_device_combo.setEditable(True)
         self.video_device_combo.setMinimumContentsLength(14)
-        self.video_device_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        self.video_device_combo.setInsertPolicy(QComboBox.NoInsert)
+        self.video_device_combo.setSizeAdjustPolicy(_enum_value(QComboBox, "SizeAdjustPolicy", "AdjustToMinimumContentsLengthWithIcon"))
+        self.video_device_combo.setInsertPolicy(_enum_value(QComboBox, "InsertPolicy", "NoInsert"))
         device_row.addWidget(self.video_device_combo, 1)
         self.scan_video_button = QPushButton("扫描")
         self.scan_video_button.clicked.connect(lambda _checked=False: self.scan_video_devices(log_result=True))
@@ -1653,15 +1854,14 @@ class MainWindow(QMainWindow):
             self.clue_test_result.setText(message or ("识别服务调用成功" if ok else "识别服务调用失败"))
 
     def update_telemetry(self, data):
-        if hasattr(self, "map_canvas"):
-            self.map_canvas.set_telemetry(data)
-        if not self.process or self.process.state() == QProcess.NotRunning:
-            return
+        for canvas in self.map_canvases.values():
+            canvas.set_telemetry(data)
         source = data.get("image_source")
         source_label = {"detection": "/target/detection_image · 视觉框选", "raw": "/camera/image_raw · 原图"}.get(
             source, "等待图像源"
         )
-        self.camera_title.setText("LIVE CAMERA  /  " + source_label)
+        for title in self.camera_titles.values():
+            title.setText("LIVE CAMERA  /  " + source_label)
 
     def badge(self, label, state):
         colors = {"ready": "#53d68a", "running": "#f6c85f", "offline": "#f07178", "unknown": "#91a2b3"}
@@ -1699,243 +1899,181 @@ class MainWindow(QMainWindow):
         return None if value is None else value == "1"
 
     def _refresh_remote_status(self):
-        process_active = self.process is not None and self.process.state() != QProcess.NotRunning
-        if self.ui_mode == "imu" and self.action_mode != "imu-cal":
-            calibration_file = self.remote_status.get("imu_calibration")
-            if calibration_file == "1":
-                self.imu_calibration_status = "已校准"
-            elif calibration_file == "0" and self.imu_calibration_status != "已校准":
-                self.imu_calibration_status = "未校准"
-            self.imu_panel.set_calibration_status(self.imu_calibration_status)
-        docker_value = self.remote_status.get("docker", "unknown")
-        docker_badge = self.badge("远端 Docker", "ready" if docker_value == "ready" else "offline" if docker_value == "offline" else "unknown")
-        hardware = self.log_text("hardware.log")
-        nav = self.log_text("nav.log")
-        vision = self.log_text("vision.log")
-        control = self.log_text("control.log")
-        if "video_devices" in self.remote_status:
-            video_selected = self.current_video_device() in self.remote_status["video_devices"]
-        else:
-            video_selected = self._remote_device_exists("video_selected")
-        if self.ui_mode == "race":
-            modules = [
-                ("底盘", self._remote_device_exists("dev_abot"), process_active and "abot_base_driver" in hardware, hardware),
-                ("IMU 已校准", self._remote_map_exists("imu_calibration"), process_active and "abot_imu_filter" in hardware, hardware),
-                ("A1 雷达", self._remote_device_exists("dev_rplidar"), process_active and ("rplidar_node" in nav or "sllidar_node" in nav), nav),
-                ("相机", video_selected, process_active and ("v4l2_camera" in vision or "orbbec_camera" in vision), vision),
-                ("Nav2", process_active, process_active and ("bt_navigator is active" in nav or "bt_navigator is active" in self.readiness_text), nav + self.readiness_text),
-                ("视觉", process_active, process_active and ("shoot_target_detector" in vision or "shoot_clue_detection" in vision), vision),
-                ("主控", process_active, process_active and "shoot_control" in control, control),
-                ("地图 field_map", self._remote_map_exists("field_map"), self._remote_map_exists("field_map"), ""),
-            ]
-        elif self.ui_mode == "slam":
-            modules = [
-                ("底盘", self._remote_device_exists("dev_abot"), process_active and "abot_base_driver" in hardware, hardware),
-                ("IMU", self._remote_map_exists("imu_calibration"), process_active and "abot_imu_filter" in hardware, hardware),
-                ("A1 雷达", self._remote_device_exists("dev_rplidar"), process_active and ("rplidar_node" in nav or "sllidar_node" in nav), nav),
-                ("SLAM", process_active, process_active and ("slam_toolbox is active" in nav or "slam_toolbox is active" in self.readiness_text), nav + self.readiness_text),
-            ]
-        elif self.ui_mode == "shoot":
-            modules = [
-                ("射击串口", self._remote_device_exists("dev_shoot"), process_active and ("abot_shoot_driver" in control or "Shooter ready" in self.readiness_text), control + self.readiness_text),
-                ("相机", video_selected, process_active and ("v4l2_camera" in vision or "orbbec_camera" in vision), vision),
-            ]
-        else:
-            modules = [
-                ("底盘串口", self._remote_device_exists("dev_abot"), process_active and "abot_base_driver" in hardware, hardware),
-                ("校准文件", self._remote_map_exists("imu_calibration"), self._remote_map_exists("imu_calibration"), ""),
-            ]
-        container_value = self.remote_status.get("container", "unknown")
-        container_state = "ready" if container_value == "true" else "offline" if container_value in ("false", "stopped") else "unknown"
-        labels = [("Docker", docker_badge), ("命名容器", self.badge("命名容器", container_state))]
-        for name, present, ready, log_content in modules:
-            failed = self.log_has_failure(log_content, name)
-            known = present is not None
-            state = ("offline" if failed else "ready" if ready else "running" if process_active and present
-                     else "offline" if known and not present else "unknown")
-            labels.append((name, self.badge(name, state)))
-        for name, text in labels:
-            label = self.node_badges.get(name)
-            if label is None:
-                label = QLabel()
-                label.setProperty("class", "node")
-                self.node_badges[name] = label
-                self.node_status_layout.addWidget(label)
-            if label.text() != text:
-                label.setText(text)
-        if not self.node_status_stretch_added:
-            self.node_status_layout.addStretch(1)
-            self.node_status_stretch_added = True
+        self._update_common_status()
+        self._update_race_controls()
+        self._refresh_shoot_diagnostics()
 
-        missing_calibration = (
-            self.ui_mode in ("race", "slam")
-            and "imu_calibration" in self.remote_status
-            and not self._remote_map_exists("imu_calibration")
-        )
-        status_parts = [f"[远程: {self.remote_config['remote']}]", self.remote_connection_state,
-                        f"隧道：{self.tunnel_state}"]
-        status_parts.append("远端 Docker 正常" if docker_value == "ready" else f"远端 Docker 不可用：{self.docker_error}" if docker_value == "offline" else "等待远端 Docker 状态")
-        if missing_calibration:
-            status_parts.append("⚠ 未找到 real_maps/imu_calibration.yaml；IMU 可能启动 60 秒静止校准")
-        self.status_label.setText("　｜　".join(status_parts))
-        if docker_value == "offline":
-            self.status_label.setStyleSheet("background:#4b2028;border:1px solid #d94a5c;padding:8px;color:#ffdce0")
-        elif missing_calibration:
-            self.status_label.setStyleSheet("background:#5a3d12;border:1px solid #d99b2b;padding:8px;color:#ffe4a3")
+    def _has_running_process(self):
+        return self.process is not None and self.process.state() != _enum_value(QProcess, "ProcessState", "NotRunning")
+
+    def _task_busy(self):
+        return self.pending_task_mode is not None or self.running_task_mode is not None or self._has_running_process()
+
+    def _remote_status_fresh(self):
+        return (not self.is_remote or (self._last_status_at is not None
+                and time.monotonic() - self._last_status_at <= 6.0
+                and self.remote_connection_state == "SSH 已连接"))
+
+    def _update_imu_stage(self):
+        if self.running_task_mode == "imu" and self.action_mode == "imu-cal" and self._has_running_process():
+            if self.calibration_started_at is not None:
+                elapsed = max(0, time.monotonic() - self.calibration_started_at)
+                self.progress.setValue(min(60, int(elapsed)))
+                if elapsed >= 60:
+                    self.imu_stage = "等待保存"
+                    self.countdown_label.setText("60s 采样完成 · 等待保存回执")
+                else:
+                    self.imu_stage = "静止采样"
+                    self.countdown_label.setText(f"静止采样中 · 剩余 {60 - int(elapsed)}s")
+        self.imu_stage_label.setText(self.imu_stage)
+
+    def _race_block_reason(self):
+        if self.pending_task_mode and self.pending_task_mode != "race":
+            mode = self.pending_task_mode
+            return f"已有任务占用：{self.MODE_NAMES[mode]}"
+        if self.running_task_mode and self.running_task_mode != "race":
+            return f"已有任务占用：{self.MODE_NAMES[self.running_task_mode]}"
+        if self.is_remote:
+            if not self._remote_status_fresh():
+                return "SSH 断连或状态超过 6 秒未更新"
+            if "断开" in self.tunnel_state or "不可用" in self.tunnel_state:
+                return "SSH 隧道断开"
+            if self.remote_status.get("docker") != "ready":
+                return "Docker 服务不可用或尚未确认"
+            if self.remote_status.get("container") == "true" and not self.task_owned_by_window:
+                return "车端已有外部容器运行，当前仅观察，不接管"
+            if self.remote_status.get("field_map") != "1":
+                return "缺少 real_maps/field_map.yaml"
+        elif not (ROOT / "real_maps/field_map.yaml").is_file():
+            return "缺少 real_maps/field_map.yaml"
+        if not self.race_ready_for_go:
+            return "等待本窗口全程任务就绪" if self._has_running_process() else "请先启动系统"
+        return "起跑条件已满足"
+
+    def _update_race_controls(self):
+        if not hasattr(self, "race_phase_label"):
+            return
+        if self.pending_task_mode == "race":
+            phase = "检查中"
+        elif self.running_task_mode == "race":
+            phase = "等待起跑" if self.race_ready_for_go else "运行中"
+        elif self._task_busy():
+            phase = "被其他任务占用"
         else:
-            self.status_label.setStyleSheet("background:#153528;border:1px solid #2c8b65;padding:8px;color:#86edb6")
-        if self.ui_mode == "imu" and process_active and self.action_mode == "imu-cal" and self.calibration_started_at is not None:
-            elapsed = min(60, int(time.monotonic() - self.calibration_started_at))
-            self.progress.setValue(elapsed)
-            self.countdown_label.setText("60s 静止采样已满 · 等待保存确认" if elapsed >= 60
-                                         else f"60s 静止校准中 · 剩余 {60 - elapsed}s")
+            phase = "空闲"
+        self.race_phase_label.setText(f"阶段：{phase}")
+        reason = self._race_block_reason()
+        self.race_reason_label.setText(f"起跑不可用原因：{reason}" if reason != "起跑条件已满足" else reason)
+        self.go_button.setEnabled(self.running_task_mode == "race" and self.task_owned_by_window
+                                  and self.race_ready_for_go and not self.process_stop_requested)
+        busy_or_external = self._task_busy()
+        external = self.is_remote and self.remote_status.get("container") == "true" and not self.task_owned_by_window
+        self.race_start_button.setEnabled(not busy_or_external and not external)
+        for key in ("slam", "imu-cal", "imu-monitor"):
+            if key in self.buttons:
+                self.buttons[key].setEnabled(not busy_or_external and not external)
+        if "save-stop" in self.buttons:
+            self.buttons["save-stop"].setEnabled(self.running_task_mode == "slam" and self.task_owned_by_window)
+
+    def _refresh_shoot_diagnostics(self):
+        if not hasattr(self, "shoot_log_excerpt"):
+            return
+        fresh = self._remote_status_fresh()
+        if self.is_remote:
+            device = self.remote_status.get("dev_shoot") if fresh else None
+            container = self.remote_status.get("container", "unknown") if fresh else "unknown"
+        else:
+            device = "1" if Path("/dev/shoot").exists() else "0"
+            container = "true" if self._has_running_process() else "stopped"
+        self.device_state_labels["dev_shoot"].setText(
+            "射击设备 /dev/shoot：" + ("无法确认" if device is None else "已连接" if device == "1" else "未连接"))
+        self.device_state_labels["container"].setText(f"容器状态：{container}")
+        stale = self.last_camera_frame_at is None or time.monotonic() - self.last_camera_frame_at > 3.0
+        self.device_state_labels["camera"].setText("相机 / 画面帧：停帧（>3s）" if stale else "相机 / 画面帧：有新帧")
+        self.device_state_labels["camera"].setStyleSheet("color:#f07178;font-weight:700" if stale else "color:#53d68a")
+        excerpt = "\n".join((self.log_text("vision.log") + "\n" + self.log_text("control.log")).splitlines()[-12:])
+        if self.shoot_log_excerpt.toPlainText() != excerpt:
+            self.shoot_log_excerpt.setPlainText(excerpt or "暂无 vision.log / control.log 摘录")
+        faults = [line for line in excerpt.splitlines() if re.search(r"fatal|error|failed|failure|process has died|exception", line, re.I)]
+        self.shoot_fault_label.setText("最近故障：" + (faults[-1] if faults else "暂无"))
+
+    def _update_common_status(self):
+        fresh = self._remote_status_fresh()
+        if self.is_remote:
+            self.status_labels["ssh"].setText("SSH：" + ("已连接" if fresh else "无法确认"))
+            self.status_labels["tunnel"].setText("隧道：" + (self.tunnel_state if fresh else "无法确认"))
+            docker_state = self.remote_status.get("docker", "unknown") if fresh else "unknown"
+            container_state = self.remote_status.get("container", "unknown") if fresh else "unknown"
+        else:
+            self.status_labels["ssh"].setText("SSH：本地模式")
+            self.status_labels["tunnel"].setText("隧道：本地模式")
+            docker_state = "ready" if self.docker_ok else "offline"
+            container_state = "true" if self._has_running_process() else "unknown"
+        docker_text = {"ready": "可用", "offline": "不可用"}.get(docker_state, "无法确认")
+        container_text = {"true": "运行中", "false": "已停止", "stopped": "已停止"}.get(container_state, "无法确认")
+        self.status_labels["docker"].setText(f"Docker 服务：{docker_text}")
+        self.status_labels["container"].setText(f"车端容器：{container_text}")
+        task_mode = self.running_task_mode or self.pending_task_mode
+        task_text = "检查中" if self.pending_task_mode else self.MODE_NAMES.get(task_mode, "空闲") if task_mode else (
+            "外部任务（只读）" if container_state == "true" else "空闲")
+        self.status_labels["task"].setText(f"当前任务：{task_text}")
+        if task_mode and self.task_owned_by_window:
+            stop_text = {"race": "停止全程", "slam": "保存地图并停止", "imu": "停止 IMU", "shoot": "停止任务"}[task_mode]
+        elif self.pending_task_mode:
+            stop_text = "取消预检"
+        else:
+            stop_text = "停止任务"
+        self.stop_button.setText(stop_text)
+        self.stop_button.setEnabled(bool((self.task_owned_by_window and (task_mode or self._has_running_process()))
+                                         or self.remote_start_pending))
+        tunnel_lost = ((self.current_tab in ("race", "slam", "shoot") or task_mode in ("race", "slam", "shoot"))
+                       and ("断开" in self.tunnel_state or "不可用" in self.tunnel_state))
+        if not fresh or tunnel_lost:
+            reason = "SSH 隧道已断开" if tunnel_lost and fresh else "SSH 已断开或车端状态超过 6 秒未更新"
+            self.status_label.setText(f"无法确认：{reason}。")
+            self.status_label.setStyleSheet("background:#4b2028;border:1px solid #d94a5c;padding:6px;color:#ffdce0")
+        elif docker_state == "offline":
+            self.status_label.setText("车端 Docker 服务不可用。")
+            self.status_label.setStyleSheet("background:#4b2028;border:1px solid #d94a5c;padding:6px;color:#ffdce0")
+        else:
+            self.status_label.setText("状态已更新；切页不会停止或重启车端任务。")
+            self.status_label.setStyleSheet("background:#153528;border:1px solid #2c8b65;padding:6px;color:#86edb6")
 
     def _sync_bridge_workers(self):
-        process_active = self.process is not None and self.process.state() != QProcess.NotRunning
-        bridge_active = process_active or (self.is_remote and self.remote_status.get("container") == "true")
-        if hasattr(self, "telemetry"):
-            self.telemetry.set_active(bridge_active)
-        if hasattr(self, "camera_worker"):
-            self.camera_worker.set_active(bridge_active)
+        active = self._has_running_process() or (self.is_remote and self.remote_status.get("container") == "true")
+        self.telemetry.set_active(active)
+        self.camera_worker.set_active(active)
 
     def refresh_status_and_logs(self):
         self._drain_container_stop_messages()
         self._sync_bridge_workers()
-        if self.is_remote:
-            self._refresh_remote_status()
-            return
-        process_active = self.process is not None and self.process.state() != QProcess.NotRunning
-        if self.ui_mode == "imu" and self.action_mode != "imu-cal":
-            self.imu_calibration_status = "已校准" if (ROOT / "real_maps/imu_calibration.yaml").is_file() else "未校准"
-            self.imu_panel.set_calibration_status(self.imu_calibration_status)
-        docker_state = self.badge("Docker", "ready" if self.docker_ok else "offline")
-        if self.ui_mode == "race":
-            hardware = self.log_text("hardware.log")
-            nav = self.log_text("nav.log")
-            vision = self.log_text("vision.log")
-            control = self.log_text("control.log")
-            modules = [
-                ("底盘", process_active and Path("/dev/abot").exists(),
-                 process_active and "abot_base_driver" in hardware, hardware),
-                ("IMU 已校准", (ROOT / "real_maps/imu_calibration.yaml").is_file(),
-                 process_active and "abot_imu_filter" in hardware, hardware),
-                ("A1 雷达", process_active and Path("/dev/rplidar").exists(),
-                 process_active and ("rplidar_node" in nav or "sllidar_node" in nav), nav),
-                ("相机", process_active and Path(self.current_video_device()).exists(),
-                 process_active and ("v4l2_camera" in vision or "orbbec_camera" in vision), vision),
-                ("Nav2", process_active, process_active and "bt_navigator is active" in self.readiness_text,
-                 nav + self.readiness_text),
-                ("视觉", process_active,
-                 process_active and ("shoot_target_detector" in vision or "shoot_clue_detection" in vision), vision),
-                ("主控", process_active, process_active and "shoot_control" in control, control),
-                ("地图 field_map", (ROOT / "real_maps/field_map.yaml").is_file(),
-                 (ROOT / "real_maps/field_map.yaml").is_file(), ""),
-            ]
-        elif self.ui_mode == "slam":
-            hardware, nav = self.log_text("hardware.log"), self.log_text("nav.log")
-            modules = [
-                ("底盘", process_active and Path("/dev/abot").exists(),
-                 process_active and "abot_base_driver" in hardware, hardware),
-                ("IMU", (ROOT / "real_maps/imu_calibration.yaml").is_file(),
-                 process_active and "abot_imu_filter" in hardware, hardware),
-                ("A1 雷达", process_active and Path("/dev/rplidar").exists(),
-                 process_active and ("rplidar_node" in nav or "sllidar_node" in nav), nav),
-                ("SLAM", process_active, process_active and "slam_toolbox is active" in self.readiness_text,
-                 nav + self.readiness_text),
-            ]
-        elif self.ui_mode == "shoot":
-            shooter = self.log_text("control.log")
-            vision = self.log_text("vision.log")
-            modules = [
-                ("射击串口", process_active and Path("/dev/shoot").exists(),
-                 process_active and ("abot_shoot_driver" in shooter or "Shooter ready" in self.readiness_text),
-                 shooter + self.readiness_text),
-                ("相机", process_active and Path(self.current_video_device()).exists(),
-                 process_active and ("v4l2_camera" in vision or "orbbec_camera" in vision), vision),
-            ]
-        else:
-            hardware = self.log_text("hardware.log")
-            modules = [
-                ("底盘串口", process_active and Path("/dev/abot").exists(),
-                 process_active and "abot_base_driver" in hardware, hardware),
-                ("校准文件", (ROOT / "real_maps/imu_calibration.yaml").is_file(),
-                 (ROOT / "real_maps/imu_calibration.yaml").is_file(), ""),
-            ]
-        labels = [("Docker", docker_state)]
-        for name, present, ready, log_content in modules:
-            failed = self.log_has_failure(log_content, name)
-            state = "offline" if failed else "ready" if ready else "running" if process_active and present else "offline" if not present else "unknown"
-            labels.append((name, self.badge(name, state)))
-        for name, text in labels:
-            label = self.node_badges.get(name)
-            if label is None:
-                label = QLabel()
-                label.setProperty("class", "node")
-                self.node_badges[name] = label
-                self.node_status_layout.addWidget(label)
-            if label.text() != text:
-                label.setText(text)
-        if not self.node_status_stretch_added:
-            self.node_status_layout.addStretch(1)
-            self.node_status_stretch_added = True
-
-        missing_calibration = (
-            self.ui_mode in ("race", "slam")
-            and not (ROOT / "real_maps/imu_calibration.yaml").is_file()
-        )
-        status_parts = [
-            "Docker 权限正常" if self.docker_ok
-            else f"Docker 权限/服务不可用：{self.docker_error or 'docker info 失败'}"
-        ]
-        if missing_calibration:
-            status_parts.append(
-                "⚠ 未找到 real_maps/imu_calibration.yaml；IMU 可能启动 60 秒静止校准并造成数据断流"
-            )
-        self.status_label.setText("　｜　".join(status_parts))
-        if not self.docker_ok:
-            self.status_label.setStyleSheet("background:#4b2028;border:1px solid #d94a5c;padding:8px;color:#ffdce0")
-        elif missing_calibration:
-            self.status_label.setStyleSheet("background:#5a3d12;border:1px solid #d99b2b;padding:8px;color:#ffe4a3")
-        else:
-            self.status_label.setStyleSheet("background:#153528;border:1px solid #2c8b65;padding:8px;color:#86edb6")
-
-        process_active = self.process is not None and self.process.state() != QProcess.NotRunning
-        if self.ui_mode == "imu" and process_active and self.action_mode == "imu-cal" and self.calibration_started_at is not None:
-            elapsed = min(60, int(time.monotonic() - self.calibration_started_at))
-            self.progress.setValue(elapsed)
-            self.countdown_label.setText("60s 静止采样已满 · 等待保存确认" if elapsed >= 60
-                                         else f"60s 静止校准中 · 剩余 {60 - elapsed}s")
-        for _name, (widget, logfile) in self.log_widgets.items():
-            size_path = ROOT / "real_logs" / logfile
-            try:
-                size = size_path.stat().st_size
+        self._update_imu_stage()
+        if not self.is_remote:
+            for _title, (widget, logfile) in self.log_widgets.items():
+                path = ROOT / "real_logs" / logfile
+                try:
+                    size = path.stat().st_size
+                except FileNotFoundError:
+                    continue
                 offset = self.log_offsets.get(logfile, 0)
                 if size < offset:
                     offset = 0
                 if size > offset:
-                    with size_path.open("r", encoding="utf-8", errors="replace") as f:
-                        f.seek(offset)
-                        chunk = f.read()
-                        self.log_offsets[logfile] = f.tell()
+                    with path.open("r", encoding="utf-8", errors="replace") as stream:
+                        stream.seek(offset)
+                        chunk = stream.read()
+                        self.log_offsets[logfile] = stream.tell()
                     if chunk:
                         widget.appendPlainText(chunk.rstrip("\n"))
-                        widget.verticalScrollBar().setValue(widget.verticalScrollBar().maximum())
-                        process_active = self.process is not None and self.process.state() != QProcess.NotRunning
-                        if process_active and self.ui_mode == "imu" and self.action_mode == "imu-cal" and (
-                            "Starting a 60-second static IMU calibration" in chunk
-                            or "Static IMU calibration is active" in chunk
-                        ):
-                            self.calibration_started_at = time.monotonic()
-                            self.imu_calibration_status = "校准中"
-                            self.imu_panel.set_calibration_status(self.imu_calibration_status)
-                        if process_active and self.ui_mode == "imu" and self.action_mode == "imu-cal" and "60-second Welford calibration complete" in chunk:
-                            self.progress.setValue(60)
-                            self.calibration_started_at = None
-                            self.imu_calibration_status = "已校准"
-                            self.imu_panel.set_calibration_status(self.imu_calibration_status)
-                            self.countdown_label.setText("60s 校准完成并已保存 · 实时监控中")
-            except FileNotFoundError:
-                pass
+        self._update_common_status()
+        self._update_race_controls()
+        self._refresh_shoot_diagnostics()
+        errors = []
+        for _title, (_widget, logfile) in self.log_widgets.items():
+            for line in self.log_text(logfile).splitlines():
+                if re.search(r"fatal|error|failed|failure|process has died|exception", line, re.I):
+                    errors.append(line.strip())
+        self.recent_error_label.setText("最近异常：" + (errors[-1] if errors else "暂无"))
 
     def log_text(self, logfile):
         if self.is_remote:
@@ -1967,22 +2105,27 @@ class MainWindow(QMainWindow):
         }
         return content
 
-    def append_log(self, text):
-        name = {"race": "主控", "slam": "雷达/SLAM", "shoot": "主控/射击", "imu": "校准日志"}[self.ui_mode]
+    def append_log(self, text, mode=None):
+        mode = mode or self.running_task_mode or self.pending_task_mode or self.current_tab
+        name = {"race": "主控", "slam": "雷达/Nav2/SLAM", "shoot": "主控", "imu": "底盘/IMU"}[mode]
         widget = self.log_widgets[name][0]
         widget.appendPlainText(text.rstrip("\n"))
         widget.verticalScrollBar().setValue(widget.verticalScrollBar().maximum())
 
     def set_camera_waiting(self, text):
-        if self.camera.pixmap() is None:
-            self.camera.setText(text)
+        for camera in self.camera_widgets.values():
+            if camera.pixmap() is None:
+                camera.setText(text)
 
     def show_frame(self, jpeg):
-        if not self.process or self.process.state() == QProcess.NotRunning:
-            return
         image = QImage.fromData(jpeg, "JPEG")
         if not image.isNull():
-            self.camera.setPixmap(QPixmap.fromImage(image).scaled(self.camera.size(), Qt.KeepAspectRatio, Qt.FastTransformation))
+            self.last_camera_frame_at = time.monotonic()
+            for camera in self.camera_widgets.values():
+                camera.setPixmap(QPixmap.fromImage(image).scaled(
+                    camera.size(), _enum_value(Qt, "AspectRatioMode", "KeepAspectRatio"),
+                    _enum_value(Qt, "TransformationMode", "FastTransformation")))
+            self._refresh_shoot_diagnostics()
 
     def _prepare_remote_logs_for_start(self):
         name = shlex.quote(self.container_name)
@@ -2058,8 +2201,8 @@ class MainWindow(QMainWindow):
         self.log_cache.clear()
         return True
 
-    def _vision_settings_for_start(self):
-        if self.ui_mode == "shoot":
+    def _vision_settings_for_start(self, task_mode=None):
+        if (task_mode or self.ui_mode) == "shoot" and hasattr(self, "video_device_combo"):
             return self._vision_settings_from_controls()
         if self.is_remote:
             return normalize_vision_settings(self.vision_settings)
@@ -2081,166 +2224,186 @@ class MainWindow(QMainWindow):
             environment.insert(key, value)
         return values
 
-    def _start_remote_action(self, action):
+    @staticmethod
+    def _task_mode_for_action(action, fallback="race"):
+        return {"start": "race", "race": "race", "slam": "slam", "shoot": "shoot",
+                "imu-cal": "imu", "imu-monitor": "imu"}.get(action, fallback)
+
+    def _start_remote_action(self, action, task_mode):
+        if not self._remote_status_fresh():
+            self.pending_task_mode = None
+            self.append_log("车端 SSH 状态无法确认；预检未启动。")
+            return
+        if self.remote_status.get("docker") != "ready":
+            self.pending_task_mode = None
+            self.append_log("车端 Docker 不可用；预检未启动。")
+            return
+        if self.remote_status.get("container") == "true":
+            self.pending_task_mode = None
+            self.append_log("已有外部容器运行；工作台只读观察，不接管该容器。")
+            return
+        if task_mode in ("race", "slam", "shoot"):
+            self._ensure_tunnel_started()
         self.readiness_text = ""
         self.auto_start_pending = False
-        if self.remote_status.get("docker") != "ready":
-            state = self.remote_status.get("docker", "unknown")
-            message = "远端 Docker 尚未确认；等待 SSH 状态或稍后重试。" if state == "unknown" else "远端 Docker 不可用；任务未启动。"
-            self.append_log(message)
-            return
-        if self.remote_start_pending:
-            self.append_log("远端启动预检仍在运行，请稍候。")
-            return
         self.remote_start_cancelled = False
         self.remote_start_pending = True
-        self.remote_start_worker = RemoteStartPreflightWorker(
-            self.remote_config, self.container_name, self
-        )
+        generation = self._pending_task_generation
+        self.remote_start_worker = self.worker_factories["preflight"](self.remote_config, self.container_name, self)
         self.remote_start_worker.completed.connect(
-            lambda ok, message, requested=action: self._on_remote_start_preflight(ok, message, requested)
-        )
+            lambda ok, message, requested=action, mode=task_mode, gen=generation:
+                self._on_remote_start_preflight(ok, message, requested, mode, gen))
         self.remote_start_worker.start()
-        self.append_log("正在后台检查远端 Docker/容器并清理本轮旧日志…")
+        self.append_log("正在检查远端 Docker 与容器占用…")
+        self.refresh_status_and_logs()
 
-    def _on_remote_start_preflight(self, ok, message, action):
-        if self.remote_start_cancelled or not self.remote_start_pending:
+    def _on_remote_start_preflight(self, ok, message, action, task_mode=None, generation=None):
+        task_mode = task_mode or self.pending_task_mode
+        if (self.remote_start_cancelled or not self.remote_start_pending
+                or self.pending_task_mode != task_mode
+                or (generation is not None and generation != self._pending_task_generation)):
             return
         self.remote_start_pending = False
+        self.pending_task_mode = None
         self.append_log(message)
-        if ok:
-            for widget, _logfile in self.log_widgets.values():
-                widget.clear()
-            self.remote_logs.clear()
-            self.log_offsets = {logfile: 0 for _widget, logfile in self.log_widgets.values()}
-            self.log_cache.clear()
-            self.readiness_text = ""
-            if self.remote_status_worker:
-                self.remote_status_worker.reset_log_offsets()
-            self._launch_remote_action(action)
+        if not ok:
+            if "CONTAINER_ALREADY_RUNNING" in message:
+                self.remote_status["container"] = "true"
+            self.refresh_status_and_logs()
+            return
+        for widget, _logfile in self.log_widgets.values():
+            widget.clear()
+        self.remote_logs.clear()
+        self.log_offsets = {logfile: 0 for _widget, logfile in self.log_widgets.values()}
+        self.log_cache.clear()
+        self.readiness_text = ""
+        if self.remote_status_worker is not None:
+            self.remote_status_worker.reset_log_offsets()
+        self._launch_remote_action(action, task_mode)
 
-    def _launch_remote_action(self, action):
+    def _launch_remote_action(self, action, task_mode=None):
+        task_mode = task_mode or self._task_mode_for_action(action, self.current_tab)
         run_action = action if action in ("imu-cal", "imu-monitor") else {
-            "race": "start", "slam": "slam", "shoot": "shoot", "imu": "imu-cal"
-        }[self.ui_mode]
+            "race": "start", "slam": "slam", "shoot": "shoot", "imu": "imu-cal"}[task_mode]
         env = QProcessEnvironment.systemEnvironment()
-        values = self.apply_vision_environment(env, self._vision_settings_for_start())
+        values = self.apply_vision_environment(env, self._vision_settings_for_start(task_mode))
         values["SHOOT_ZHOU_CONTAINER_NAME"] = self.container_name
-        for passthrough_key in ("SHOOT_PULSE_MS", "SHOOT_CONTROL_ARGS", "CAMERA_BACKEND", "ORBBEC_LAUNCH_FILE", "CAMERA_PIXEL_FORMAT", "CAMERA_FPS"):
-            passthrough_value = os.environ.get(passthrough_key, "").strip()
-            if passthrough_value:
-                values[passthrough_key] = passthrough_value
-        assignments = " ".join(
-            shlex.quote(f"{key}={value}") for key, value in values.items()
-        )
+        for key in ("SHOOT_PULSE_MS", "SHOOT_CONTROL_ARGS", "CAMERA_BACKEND", "ORBBEC_LAUNCH_FILE",
+                    "CAMERA_PIXEL_FORMAT", "CAMERA_FPS"):
+            value = os.environ.get(key, "").strip()
+            if value:
+                values[key] = value
+        assignments = " ".join(shlex.quote(f"{key}={value}") for key, value in values.items())
         root = remote_root_expression(self.remote_config["remote_dir"])
         command = f"cd {root} && env {assignments} ./docker/run_real_car.sh {shlex.quote(run_action)}"
         args = build_ssh_args(self.remote_config, command)
-        self.process = QProcess(self)
+        self._launch_process(args[0], args[1:], action, task_mode, env, remote=True)
+
+    def _launch_process(self, program, arguments, action, task_mode, environment=None, remote=False):
+        process = self.worker_factories["process"](self)
+        self.process = process
         self._process_stdout_buffer = ""
         self.process_stop_requested = False
         self.race_ready_for_go = False
-        self.process.setProcessEnvironment(env)
-        self.process.setWorkingDirectory(str(ROOT))
-        self.process.setProgram(args[0])
-        self.process.setArguments(args[1:])
-        self.process.readyReadStandardOutput.connect(lambda: self._read_process(False))
-        self.process.readyReadStandardError.connect(lambda: self._read_process(True))
-        self.process.finished.connect(self._process_finished)
-        self.process.errorOccurred.connect(lambda error: self.append_log(f"SSH 进程错误：{error}"))
+        self.pending_stop_action = None
         self.action_mode = action
-        if self.ui_mode == "imu":
+        self.running_task_mode = task_mode
+        self.pending_task_mode = None
+        self.task_owned_by_window = True
+        process.setWorkingDirectory(str(ROOT))
+        if environment is not None:
+            process.setProcessEnvironment(environment)
+        elif not remote:
+            env = process.processEnvironment()
+            env.insert("TERM", "xterm-256color")
+            self.apply_vision_environment(env, self._vision_settings_for_start(task_mode))
+            process.setProcessEnvironment(env)
+        process.setProgram(program)
+        process.setArguments(list(arguments))
+        process.readyReadStandardOutput.connect(lambda p=process: self._read_process(False, p))
+        process.readyReadStandardError.connect(lambda p=process: self._read_process(True, p))
+        process.finished.connect(lambda code, status, p=process, mode=task_mode:
+                                 self._process_finished(code, status, p, mode))
+        process.errorOccurred.connect(lambda error: self.append_log(f"进程错误：{error}"))
+        if task_mode == "imu":
             self.imu_panel.reset_stream()
-        self.process.start()
-        if self.ui_mode == "imu" and action == "imu-cal":
-            self.calibration_started_at = None
-            self.imu_calibration_status = "校准中"
+            self.progress.setValue(0 if action == "imu-cal" else self.progress.value())
+            self.imu_stage = "静止采样" if action == "imu-cal" else "已保存"
+            self.imu_calibration_status = "校准中" if action == "imu-cal" else "已校准"
             self.imu_panel.set_calibration_status(self.imu_calibration_status)
-            self.progress.setValue(0)
-            self.countdown_label.setText("等待校准启动")
-        elif self.ui_mode == "imu" and action == "imu-monitor":
-            self.imu_calibration_status = "已校准"
-            self.imu_panel.set_calibration_status(self.imu_calibration_status)
-            self.countdown_label.setText("实时监控中 · 已加载校准文件")
-        self.append_log(f"远端启动：{self.remote_config['remote']} · {run_action}")
+            self.countdown_label.setText("等待静止采样启动" if action == "imu-cal" else "实时监控 · 使用已有校准文件")
+        if task_mode == "slam":
+            self.slam_save_state.setText("地图保存：未请求")
+        for camera in self.camera_widgets.values():
+            camera.setPixmap(QPixmap())
+            camera.setText("等待相机画面")
+        self.last_camera_frame_at = None
+        process.start()
+        self.append_log(f"{'远端启动' if remote else '启动'}：{self.MODE_NAMES[task_mode]} · {action}")
         self.refresh_status_and_logs()
 
     def start_action(self, action):
-        if self.process and self.process.state() != QProcess.NotRunning:
-            self.append_log("已有任务运行，请先急停。")
-            return
+        task_mode = self._task_mode_for_action(action, self.current_tab)
+        if self._task_busy() or self.remote_start_pending:
+            owner = self.running_task_mode or self.pending_task_mode or "未知任务"
+            self.append_log(f"已有任务占用：{self.MODE_NAMES.get(owner, owner)}；新任务未启动。")
+            return False
+        if self.is_remote and self.remote_status.get("container") == "true":
+            self.append_log("车端已有外部容器运行；新任务未启动，当前容器保持只读观察。")
+            self.refresh_status_and_logs()
+            return False
+        self.pending_task_mode = task_mode
+        self._pending_task_generation += 1
+        self.refresh_status_and_logs()
         if self.is_remote:
-            self._start_remote_action(action)
-            return
+            self._start_remote_action(action, task_mode)
+            return self.remote_start_pending
         self.readiness_text = ""
         self.auto_start_pending = False
         self.docker_ok, self.docker_error = self.check_docker()
         if not self.docker_ok:
-            self.append_log("docker info 未通过；请先在终端配置 Docker daemon 权限，再启动任务。")
-            return
-        program = "/usr/bin/script"
-        if not Path(program).exists():
-            self.append_log("缺少 /usr/bin/script（util-linux），无法连接交互式 Docker 输入。")
-            return
+            self.pending_task_mode = None
+            self.append_log("docker info 未通过；任务未启动。")
+            self.refresh_status_and_logs()
+            return False
+        if not Path("/usr/bin/script").exists():
+            self.pending_task_mode = None
+            self.append_log("缺少 /usr/bin/script（util-linux）；任务未启动。")
+            self.refresh_status_and_logs()
+            return False
         if not self._prepare_logs_for_start():
-            return
+            self.pending_task_mode = None
+            self.refresh_status_and_logs()
+            return False
         run_action = action if action in ("imu-cal", "imu-monitor") else {
-            "race": "start", "slam": "slam", "shoot": "shoot", "imu": "imu-cal"
-        }[self.ui_mode]
-        command = f"./docker/run_real_car.sh {run_action}"
-        self.process = QProcess(self)
-        self._process_stdout_buffer = ""
-        self.process_stop_requested = False
-        self.race_ready_for_go = False
-        self.process.setWorkingDirectory(str(ROOT))
-        env = self.process.processEnvironment()
-        env.insert("TERM", "xterm-256color")
-        self.apply_vision_environment(env, self._vision_settings_for_start())
-        self.process.setProcessEnvironment(env)
-        self.process.setProgram(program)
-        self.process.setArguments(["-qefc", command, "/dev/null"])
-        self.process.readyReadStandardOutput.connect(lambda: self._read_process(False))
-        self.process.readyReadStandardError.connect(lambda: self._read_process(True))
-        self.process.finished.connect(self._process_finished)
-        self.process.errorOccurred.connect(lambda error: self.append_log(f"进程错误：{error}"))
-        self.action_mode = action
-        if self.ui_mode == "imu":
-            self.imu_panel.reset_stream()
-        self.process.start()
-        if self.ui_mode == "imu" and action == "imu-cal":
-            self.calibration_started_at = None
-            self.imu_calibration_status = "校准中"
-            self.imu_panel.set_calibration_status(self.imu_calibration_status)
-            self.progress.setValue(0)
-            self.countdown_label.setText("等待校准启动")
-        elif self.ui_mode == "imu" and action == "imu-monitor":
-            self.imu_calibration_status = "已校准"
-            self.imu_panel.set_calibration_status(self.imu_calibration_status)
-            self.countdown_label.setText("实时监控中 · 已加载校准文件")
-        self.append_log(f"启动：{command}")
-        self.refresh_status_and_logs()
+            "race": "start", "slam": "slam", "shoot": "shoot", "imu": "imu-cal"}[task_mode]
+        self._launch_process("/usr/bin/script", ["-qefc", f"./docker/run_real_car.sh {run_action}", "/dev/null"],
+                             action, task_mode)
+        return True
 
-    def _read_process(self, is_error):
-        if not self.process:
+    def _read_process(self, is_error, process=None):
+        process = process or self.process
+        if process is None or process is not self.process:
             return
-        data = self.process.readAllStandardError() if is_error else self.process.readAllStandardOutput()
+        data = process.readAllStandardError() if is_error else process.readAllStandardOutput()
         text = bytes(data).decode(errors="replace")
         if not text:
             return
         if is_error:
-            self.append_log(text)
-            if self.process.state() != QProcess.NotRunning:
+            if self._has_running_process():
                 self.readiness_text += text
-        else:
-            self._process_stdout_buffer += text
-            lines = self._process_stdout_buffer.split("\n")
-            self._process_stdout_buffer = lines.pop()
-            for line in lines:
-                self._handle_process_output_line(line)
+            self.append_log(text, self.running_task_mode)
+            return
+        self._process_stdout_buffer += text
+        lines = self._process_stdout_buffer.split("\n")
+        self._process_stdout_buffer = lines.pop()
+        for line in lines:
+            self._handle_process_output_line(line)
 
     def _handle_process_output_line(self, line):
         line = line.rstrip("\r")
-        if line.startswith("IMU_DATA ") and self.ui_mode == "imu":
+        task_mode = self.running_task_mode
+        if line.startswith("IMU_DATA ") and task_mode == "imu":
             parts = line.split()
             if len(parts) == 8:
                 try:
@@ -2250,55 +2413,85 @@ class MainWindow(QMainWindow):
                 else:
                     self.imu_panel.add_sample(*values)
             return
-        if line:
-            self.append_log(line)
-            if self.process and self.process.state() != QProcess.NotRunning:
-                self.readiness_text += line + "\n"
-                if self.ui_mode == "imu" and self.action_mode == "imu-cal" and (
-                    "IMU calibration saved to /ws/real_maps/imu_calibration.yaml" in line
-                ):
-                    self.progress.setValue(60)
+        if not line:
+            return
+        self.append_log(line, task_mode)
+        if self._has_running_process() and self.task_owned_by_window:
+            self.readiness_text += line + "\n"
+            if task_mode == "imu" and self.action_mode == "imu-cal":
+                if "Starting a 60-second static IMU calibration" in line or "Static IMU calibration is active" in line:
+                    self.calibration_started_at = time.monotonic()
+                    self.imu_stage = "静止采样"
+                    self.countdown_label.setText("静止采样中 · 剩余 60s")
+                if "60-second Welford calibration complete" in line:
                     self.calibration_started_at = None
+                    self.progress.setValue(60)
+                    self.imu_stage = "等待保存"
+                    self.countdown_label.setText("60s 采样完成 · 等待保存回执")
+                if "IMU calibration saved to /ws/real_maps/imu_calibration.yaml" in line:
+                    self.calibration_started_at = None
+                    self.progress.setValue(60)
+                    self.imu_stage = "已保存"
                     self.imu_calibration_status = "已校准"
                     self.imu_panel.set_calibration_status(self.imu_calibration_status)
-                    self.countdown_label.setText("60s 校准完成并已保存 · 实时监控中")
-                if self.ui_mode == "race" and "Enter 1 in the foreground" in self.readiness_text:
-                    self.race_ready_for_go = True
-                    if self.auto_start_pending:
-                        self.auto_start_pending = False
-                        target_process = self.process
-                        QTimer.singleShot(400, lambda process=target_process: self._send_start_signal(process))
+                    self.countdown_label.setText("校准文件已保存 · 实时监控中")
+            elif task_mode == "race" and "Enter 1 in the foreground" in self.readiness_text:
+                self.race_ready_for_go = True
+                if self.auto_start_pending:
+                    self.auto_start_pending = False
+                    target_process = self.process
+                    QTimer.singleShot(400, lambda p=target_process: self._send_start_signal(p))
+            elif task_mode == "slam" and "Saving map to" in line:
+                self.slam_save_state.setText("地图保存：等待回执")
+        self._update_imu_stage()
+        self._update_common_status()
+        self._update_race_controls()
 
-    def _process_finished(self, code, status):
+    def _process_finished(self, code, status, process=None, task_mode=None):
+        process = process or self.process
+        if process is not self.process:
+            return
+        task_mode = task_mode or self.running_task_mode
         completed_action = self.action_mode
+        stop_action = self.pending_stop_action
         stop_requested = self.process_stop_requested
+        if self._process_stdout_buffer:
+            self._handle_process_output_line(self._process_stdout_buffer)
         self.process_stop_requested = False
         self.race_ready_for_go = False
         self.auto_start_pending = False
         self.readiness_text = ""
-        if self.ui_mode == "imu":
-            self.calibration_started_at = None
-        if hasattr(self, "camera") and hasattr(self, "camera_title"):
-            self.camera.setPixmap(QPixmap())
-            self.camera.setText("任务已停止 · 等待相机画面")
-            self.camera_title.setText("LIVE CAMERA  /  已停止")
-        self.append_log(f"任务结束：退出码 {code}，状态 {'正常' if status == QProcess.NormalExit else '异常'}")
+        self.calibration_started_at = None
+        self.running_task_mode = None
+        self.pending_task_mode = None
+        self.task_owned_by_window = False
         self.action_mode = None
-        if (self.ui_mode == "imu" and completed_action == "imu-cal" and code != 0
-                and self.imu_calibration_status != "已校准"):
-            self.imu_calibration_status = "未校准"
-            self.imu_panel.set_calibration_status(self.imu_calibration_status)
-            self.countdown_label.setText("校准已中止")
-        elif (self.ui_mode == "imu" and completed_action == "imu-monitor" and code != 0
-              and not stop_requested):
-            self.imu_calibration_status = "未校准"
-            self.imu_panel.set_calibration_status(self.imu_calibration_status)
-            self.countdown_label.setText("监控启动失败 · 校准文件未加载")
-        self._process_stdout_buffer = ""
+        self.pending_stop_action = None
+        if hasattr(self, "camera_widgets"):
+            for camera in self.camera_widgets.values():
+                camera.setPixmap(QPixmap())
+                camera.setText("任务已停止 · 等待相机画面")
+            for title in self.camera_titles.values():
+                title.setText("LIVE CAMERA  /  已停止")
+        self.append_log(f"任务结束：退出码 {code}，状态 {'正常' if status == _enum_value(QProcess, 'ExitStatus', 'NormalExit') else '异常'}", task_mode)
+        if task_mode == "imu":
+            if completed_action == "imu-cal" and self.imu_stage != "已保存":
+                self.imu_calibration_status = "未校准"
+                self.imu_panel.set_calibration_status(self.imu_calibration_status)
+                self.imu_stage = "静止采样"
+                self.countdown_label.setText("校准已中止" if stop_requested or code != 0 else "校准结束但未收到保存回执")
+            elif completed_action == "imu-monitor" and code != 0 and not stop_requested:
+                self.imu_calibration_status = "未校准"
+                self.imu_panel.set_calibration_status(self.imu_calibration_status)
+                self.countdown_label.setText("监控启动失败 · 校准文件未加载")
+        if task_mode == "slam" and stop_action == "save-stop":
+            self.slam_save_state.setText("地图保存：成功" if code == 0 else f"地图保存：失败（退出码 {code}）")
+        elif task_mode == "slam" and stop_requested:
+            self.slam_save_state.setText("地图保存：未请求")
         self.refresh_status_and_logs()
 
     def send_input(self, data):
-        if self.process and self.process.state() != QProcess.NotRunning:
+        if self.process and self.process.state() != _enum_value(QProcess, "ProcessState", "NotRunning"):
             self.process.write(data)
             self.process.waitForBytesWritten(100)
         else:
@@ -2306,7 +2499,7 @@ class MainWindow(QMainWindow):
 
     def _send_start_signal(self, target_process):
         if (target_process is not None and self.process is target_process
-                and target_process.state() != QProcess.NotRunning and not self.process_stop_requested):
+                and target_process.state() != _enum_value(QProcess, "ProcessState", "NotRunning") and not self.process_stop_requested):
             self.send_input(b"1\n")
             self.append_log("已自动发送起跑信号 1。")
 
@@ -2354,69 +2547,74 @@ class MainWindow(QMainWindow):
             return f"docker rm 失败：{(removed.stderr or removed.stdout).strip()}"
         return f"远端命名容器 {self.container_name} 已停止并清理。"
 
+    def _global_stop_action(self):
+        return "save-stop" if self.running_task_mode == "slam" else "stop"
+
     def action(self, key):
         if key in ("start", "slam", "shoot", "imu-cal", "imu-monitor"):
             self.start_action(key)
-        elif key == "imu-zero":
-            self.imu_panel.zero_yaw()
-        elif key == "go":
-            if not self.process or self.process.state() == QProcess.NotRunning:
-                self.append_log("请先启动系统，再一键起跑。")
-            elif self.race_ready_for_go or "Enter 1 in the foreground" in self.readiness_text:
+            return
+        if key == "imu-zero":
+            if self.current_tab == "imu":
+                self.imu_panel.zero_yaw()
+            return
+        if key == "go":
+            if self.running_task_mode != "race" or not self.task_owned_by_window or not self._has_running_process():
+                self.append_log("当前没有本窗口全程任务；起跑信号未发送。")
+            elif self.race_ready_for_go:
                 self.send_input(b"1\n")
                 self.append_log("已发送起跑信号 1。")
             else:
                 self.auto_start_pending = True
-                self.append_log("已排队：Nav2 就绪并进入起跑等待后自动发送 1。")
-        elif key == "fire":
-            if not self.process or self.process.state() == QProcess.NotRunning:
-                self.append_log("请先点“连接驱动”，再单发射击。")
-                return
-            self.send_input(b"\n")
-            self.append_log("已发送单发射击输入。")
-        elif key in ("save-stop", "stop"):
-            target_proc = self.process
-            self.process_stop_requested = True
-            self.auto_start_pending = False
-            self.race_ready_for_go = False
-            self.readiness_text = ""
-            if self.ui_mode == "imu":
-                self.calibration_started_at = None
-                if self.action_mode == "imu-cal" and self.imu_calibration_status != "已校准":
-                    self.imu_calibration_status = "未校准"
-                    self.imu_panel.set_calibration_status(self.imu_calibration_status)
-                    self.countdown_label.setText("校准已中止")
-            if self.is_remote:
-                if self.remote_start_pending:
-                    self.remote_start_cancelled = True
-                    self.remote_start_pending = False
-                    if self.remote_start_worker is not None and self.remote_start_worker.isRunning():
-                        self.remote_start_worker.stop()
-                    self.append_log("已取消尚未完成的远端启动预检。")
-                running = target_proc and target_proc.state() != QProcess.NotRunning
-                if running and self.ui_mode == "shoot" and key == "stop":
-                    self.send_input(b"q\n")
-                timeout = 15 if key == "save-stop" else 2
-                self._stop_named_container(stop_timeout=timeout)
-                self.append_log("已通过 SSH 请求停止并清理远端命名容器。")
-                if running:
-                    QTimer.singleShot((timeout + 5) * 1000,
-                                      lambda process=target_proc: self._force_stop_if_needed(process))
-                return
-            if target_proc and target_proc.state() != QProcess.NotRunning:
-                self.send_input(b"\x03")
-                if key == "save-stop":
-                    self.append_log("已请求停止建图并保存 field_map.yaml。")
-                else:
-                    self.append_log("已发送急停/清理信号。")
-                timeout_ms = 15000 if key == "save-stop" else 3000
-                QTimer.singleShot(
-                    timeout_ms,
-                    lambda process=target_proc: self._force_stop_if_needed(process),
-                )
+                self.append_log("已排队：等待本窗口全程任务进入起跑阶段。")
+            return
+        if key == "fire":
+            self.append_log("射击测试页为只读诊断页，不提供发射操作。")
+            return
+        if key not in ("stop", "save-stop"):
+            return
+        if self.remote_start_pending:
+            self.remote_start_cancelled = True
+            self.remote_start_pending = False
+            self.pending_task_mode = None
+            self._pending_task_generation += 1
+            if self.remote_start_worker is not None and self.remote_start_worker.isRunning():
+                self.remote_start_worker.stop()
+            self.append_log("已取消尚未完成的远端预检；未停止或接管车端容器。")
+            self.refresh_status_and_logs()
+            return
+        if not self.task_owned_by_window or self.running_task_mode is None:
+            self.append_log("当前没有本窗口拥有的任务；外部容器保持运行且只读观察。")
+            return
+        task_mode = self.running_task_mode
+        target_proc = self.process
+        running = self._has_running_process()
+        self.process_stop_requested = True
+        self.pending_stop_action = key
+        self.auto_start_pending = False
+        self.race_ready_for_go = False
+        self.readiness_text = ""
+        if task_mode == "imu":
+            self.calibration_started_at = None
+            if self.action_mode == "imu-cal" and self.imu_stage != "已保存":
+                self.imu_stage = "静止采样"
+                self.imu_calibration_status = "未校准"
+                self.imu_panel.set_calibration_status(self.imu_calibration_status)
+                self.countdown_label.setText("校准已中止")
+        if task_mode == "slam":
+            self.slam_save_state.setText("地图保存：等待回执" if key == "save-stop" else "地图保存：未请求")
+        if running:
+            if task_mode == "shoot":
+                self.send_input(b"q\n")
             else:
-                self._stop_named_container(stop_timeout=15 if key == "save-stop" else 2)
-                self.append_log("当前没有前台任务；已检查命名容器。")
+                self.send_input(b"\x03")
+        timeout = 15 if key == "save-stop" else 2
+        self._stop_named_container(stop_timeout=timeout)
+        self.append_log("已请求停止本窗口拥有的车端任务。")
+        if running and target_proc is not None:
+            QTimer.singleShot((timeout + 5) * 1000,
+                              lambda process=target_proc: self._force_stop_if_needed(process))
+        self.refresh_status_and_logs()
 
     def _drain_container_stop_messages(self):
         while True:
@@ -2536,95 +2734,67 @@ class MainWindow(QMainWindow):
         self.container_stop_thread.start()
 
     def _force_stop_if_needed(self, target_process=None):
-        if target_process is None or self.process is not target_process or target_process.state() == QProcess.NotRunning:
+        if target_process is None or self.process is not target_process or target_process.state() == _enum_value(QProcess, "ProcessState", "NotRunning"):
             return
         self.append_log("停止等待超时，开始停止命名 Docker 容器。")
         self._stop_named_container()
-        if self.process is target_process and target_process.state() != QProcess.NotRunning:
+        if self.process is target_process and target_process.state() != _enum_value(QProcess, "ProcessState", "NotRunning"):
             target_process.terminate()
             QTimer.singleShot(
                 1500,
                 lambda process=target_process: process.kill()
-                if self.process is process and process.state() != QProcess.NotRunning
+                if self.process is process and process.state() != _enum_value(QProcess, "ProcessState", "NotRunning")
                 else None,
             )
 
-    def _close_remote(self, event):
-        if hasattr(self, "teleop_timer"):
-            self.teleop_timer.stop()
-            self.teleop_keys.clear()
-        if hasattr(self, "timer"):
-            self.timer.stop()
-        self.remote_start_cancelled = True
-        self.remote_start_pending = False
-        process_running = self.process is not None and self.process.state() != QProcess.NotRunning
-        container_running = self.remote_status.get("container") == "true"
-        stoppable = [
-            worker for worker in (
-                self.remote_start_worker,
-                self.remote_status_worker,
-                self.remote_tunnel_worker,
-                getattr(self, "telemetry", None),
-                getattr(self, "camera_worker", None),
-            )
-            if worker is not None
-        ]
-        for worker in stoppable:
-            worker.stop()
-        for worker in stoppable:
-            if worker.isRunning():
-                worker.wait(600)
-        for worker in self._vision_workers:
-            if worker.isRunning():
-                worker.wait(1500)
-        for worker in list(self.remote_workers):
-            if worker.isRunning():
-                worker.wait(1000)
-        if process_running or container_running:
-            timeout = 15 if self.ui_mode == "slam" and process_running else 2
-            self._stop_named_container(minimal_blocking=True, stop_timeout=timeout)
-        if self.process and self.process.state() != QProcess.NotRunning:
-            self.process.waitForFinished(400)
-            if self.process.state() != QProcess.NotRunning:
-                self.process.terminate()
-                self.process.waitForFinished(600)
-            if self.process.state() != QProcess.NotRunning:
-                self.process.kill()
-                self.process.waitForFinished(500)
-        event.accept()
-
-    def closeEvent(self, event):
-        if self.is_remote:
-            self._close_remote(event)
+    def _cleanup_window(self, event):
+        if self._cleanup_done:
+            event.accept()
             return
+        self._cleanup_done = True
         if hasattr(self, "teleop_timer"):
             self.teleop_timer.stop()
+        if self.teleop_keys:
             self.teleop_keys.clear()
+            self._post_cmd_vel(0.0, 0.0, 0.0)
         if hasattr(self, "timer"):
             self.timer.stop()
-        process_running = self.process is not None and self.process.state() != QProcess.NotRunning
-        for worker in (getattr(self, "telemetry", None), getattr(self, "camera_worker", None)):
+        if self.remote_start_pending:
+            self.remote_start_cancelled = True
+            self.remote_start_pending = False
+            self.pending_task_mode = None
+            self._pending_task_generation += 1
+            if self.remote_start_worker is not None:
+                self.remote_start_worker.stop()
+        owns_running_task = self.task_owned_by_window and self._has_running_process()
+        if owns_running_task:
+            self.send_input(b"\x03")
+            self.process.waitForFinished(1500)
+        if self.task_owned_by_window:
+            self._stop_named_container(minimal_blocking=True,
+                                       stop_timeout=15 if self.running_task_mode == "slam" else 2)
+        workers = (self.remote_start_worker, self.remote_status_worker, self.remote_tunnel_worker,
+                   self.telemetry, self.camera_worker)
+        for worker in workers:
             if worker is not None:
                 worker.stop()
-        for worker in (getattr(self, "telemetry", None), getattr(self, "camera_worker", None)):
+        for worker in workers + tuple(self._vision_workers) + tuple(self.remote_workers):
             if worker is not None and worker.isRunning():
-                worker.wait(600)
-        for worker in self._vision_workers:
-            if worker.isRunning():
-                worker.wait(1500)
-        if process_running:
-            self.send_input(b"\x03")
-            self.process.waitForFinished(2500)
-            self._stop_named_container(minimal_blocking=True)
-        if self.process and self.process.state() != QProcess.NotRunning:
-            self.process.waitForFinished(1500)
-            if self.process.state() != QProcess.NotRunning:
-                self.process.terminate()
-                self.process.waitForFinished(1000)
-            if self.process.state() != QProcess.NotRunning:
+                worker.wait(1000)
+        if owns_running_task and self._has_running_process():
+            self.process.terminate()
+            self.process.waitForFinished(800)
+            if self._has_running_process():
                 self.process.kill()
-                self.process.waitForFinished(1000)
+                self.process.waitForFinished(800)
         event.accept()
+
+    def _close_remote(self, event):
+        self._cleanup_window(event)
+
+    def closeEvent(self, event):
+        self._cleanup_window(event)
+
 
 
 def main():

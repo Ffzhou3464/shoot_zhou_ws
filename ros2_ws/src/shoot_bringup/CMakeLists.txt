@@ -54,7 +54,7 @@ install(DIRECTORY launch config models DESTINATION share/${PROJECT_NAME})
 install(FILES maps/shoot.yaml DESTINATION share/${PROJECT_NAME}/maps)
 install(FILES "${SHOOT_MAP_PGM}" DESTINATION share/${PROJECT_NAME}/maps RENAME shoot.pgm)
 install(FILES ${GENERATED_WORLDS} DESTINATION share/${PROJECT_NAME}/worlds)
-install(PROGRAMS scripts/shoot_sim.py scripts/map_scan.py scripts/target_motion.py scripts/truth_odom.py scripts/sim_disturbance.py scripts/web_telemetry_bridge.py DESTINATION lib/${PROJECT_NAME})
+install(PROGRAMS scripts/shoot_sim.py scripts/map_scan.py scripts/target_motion.py scripts/truth_odom.py scripts/sim_disturbance.py scripts/web_telemetry_bridge.py scripts/scan_box_filter.py DESTINATION lib/${PROJECT_NAME})
 install(FILES scripts/map_io.py DESTINATION lib/${PROJECT_NAME})
 
 ament_package()

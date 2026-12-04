@@ -160,7 +160,7 @@ wait_for_active() {
 }
 launch_logged hardware ros2 launch abot_driver_ros2 hardware.launch.py \
     perform_calibration:=false imu_calibration_file:=/ws/real_maps/imu_calibration.yaml \
-    use_shooter:=true use_ekf:=true
+    use_shooter:=true use_ekf:=true fire_pulse_ms:="${SHOOT_PULSE_MS:-180}"
 slam_enabled=false
 if [[ "$mode" == slam ]]; then slam_enabled=true; fi
 nav_args=(ros2 launch shoot_bringup real_car.launch.py \
@@ -317,6 +317,7 @@ else
 fi
 setsid ros2 run abot_driver_ros2 abot_shoot_driver --ros-args \
   -p use_sim_time:=false -p serial_port:="$1" -p baud_rate:="$2" \
+  -p fire_pulse_ms:="${SHOOT_PULSE_MS:-180}" \
   >>/ws/real_logs/control.log 2>&1 &
 driver_pid=$!
 pids+=("$driver_pid")
@@ -375,6 +376,7 @@ docker_args=(
     -e "TAG_SIZE=${TAG_SIZE:-0.07}"
     -e "TARGET_RATE=${TARGET_RATE:-15.0}"
     -e "SHOOT_CONTROL_ARGS=${SHOOT_CONTROL_ARGS:-}"
+    -e "SHOOT_PULSE_MS=${SHOOT_PULSE_MS:-180}"
     -e "CAMERA_APPLY_V4L2=${CAMERA_APPLY_V4L2:-0}"
     -e "CAMERA_EXPOSURE_AUTO=${CAMERA_EXPOSURE_AUTO:-}"
     -e "CAMERA_EXPOSURE_ABSOLUTE=${CAMERA_EXPOSURE_ABSOLUTE:-}"
@@ -383,6 +385,10 @@ pulse_socket="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 pulse_socket="$pulse_socket/pulse/native"
 if [[ -S "$pulse_socket" ]]; then
     docker_args+=(-v "$pulse_socket:/tmp/pulse-native" -e "PULSE_SERVER=unix:/tmp/pulse-native")
+fi
+pulse_cookie="$HOME/.config/pulse/cookie"
+if [[ -r "$pulse_cookie" ]]; then
+    docker_args+=(-v "$pulse_cookie:/tmp/pulse-cookie:ro" -e "PULSE_COOKIE=/tmp/pulse-cookie")
 fi
 
 active_containers="$(docker ps -q)"

@@ -50,6 +50,7 @@ def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument("base_port", default_value="/dev/abot"),
         DeclareLaunchArgument("shoot_port", default_value="/dev/shoot"),
+        DeclareLaunchArgument("fire_pulse_ms", default_value="180"),
         DeclareLaunchArgument("perform_calibration", default_value="false"),
         DeclareLaunchArgument("imu_calibration_file", default_value=calibration_file),
         DeclareLaunchArgument("use_shooter", default_value="true"),
@@ -91,6 +92,9 @@ def generate_launch_description():
                 "use_sim_time": False,
                 "serial_port": LaunchConfiguration("shoot_port"),
                 "baud_rate": 9600,
+                "fire_pulse_ms": ParameterValue(
+                    LaunchConfiguration("fire_pulse_ms"), value_type=int
+                ),
             }],
             condition=IfCondition(LaunchConfiguration("use_shooter")),
         ),

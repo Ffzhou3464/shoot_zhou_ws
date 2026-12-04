@@ -96,13 +96,31 @@ def generate_launch_description():
             "inverted": False,
             "angle_compensate": True,
         })
-        return [Node(
-            package=package,
-            executable=executable,
-            name="rplidar_node" if package == "rplidar_ros" else "sllidar_node",
-            output="screen",
-            parameters=[parameters],
-        )]
+        return [
+            Node(
+                package=package,
+                executable=executable,
+                name="rplidar_node" if package == "rplidar_ros" else "sllidar_node",
+                output="screen",
+                parameters=[parameters],
+                remappings=[("scan", "/scan_raw")],
+            ),
+            Node(
+                package="shoot_bringup",
+                executable="scan_box_filter.py",
+                name="scan_box_filter",
+                output="screen",
+                parameters=[{
+                    "use_sim_time": False,
+                    "input_topic": "/scan_raw",
+                    "output_topic": "/scan",
+                    "min_x": -0.28,
+                    "max_x": 0.12,
+                    "min_y": -0.175,
+                    "max_y": 0.175,
+                }],
+            ),
+        ]
 
     lidar = OpaqueFunction(function=build_lidar)
     camera_calibration_path = (

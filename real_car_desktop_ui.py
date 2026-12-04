@@ -12,6 +12,7 @@ import subprocess
 import sys
 import time
 import urllib.request
+from collections import deque
 from pathlib import Path
 
 from remote_car_control import (
@@ -23,12 +24,12 @@ from remote_car_control import (
 import numpy as np
 
 from PyQt5.QtCore import QProcess, QProcessEnvironment, QThread, QTimer, Qt, pyqtSignal
-from PyQt5.QtGui import QColor, QImage, QPainter, QPen, QPixmap, QPolygonF
+from PyQt5.QtGui import QColor, QImage, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
 from PyQt5.QtCore import QPointF, QRectF
 from PyQt5.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout, QGroupBox,
     QHBoxLayout, QLabel, QMainWindow, QMessageBox, QPushButton, QPlainTextEdit,
-    QProgressBar, QScrollArea, QSpinBox, QSplitter, QTabWidget, QVBoxLayout, QWidget,
+    QGridLayout, QProgressBar, QScrollArea, QSpinBox, QSplitter, QTabWidget, QVBoxLayout, QWidget,
 )
 
 ROOT = Path(__file__).resolve().parent
@@ -272,6 +273,243 @@ class CameraWorker(QThread):
             except Exception:
                 self.state.emit(f"等待相机/遥测桥（{self.bridge_url}）")
                 self.msleep(1500)
+
+
+class ImuMonitorPanel(QWidget):
+    SERIES_COLORS = (QColor("#ff5c68"), QColor("#54d98c"), QColor("#4e9cff"))
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.samples = deque()
+        self.last_sample_time = None
+        self.roll = 0.0
+        self.pitch = 0.0
+        self.yaw_unwrapped = 0.0
+        self.yaw_zero = 0.0
+        self.orientation_initialized = False
+        self.frame_count = 0
+        self.window_seconds = 10
+        self.paused = False
+        self.metric_values = {}
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(4, 2, 4, 2)
+        layout.setSpacing(6)
+        cards = QGridLayout()
+        cards.setSpacing(6)
+        for index, title in enumerate((
+            "横滚 Roll (°)", "俯仰 Pitch (°)", "航向 Yaw (°)", "采样率 (Hz)",
+            "角速度 X (°/s)", "角速度 Y (°/s)", "角速度 Z (°/s)", "校准状态",
+        )):
+            card = QGroupBox(title)
+            card_layout = QVBoxLayout(card)
+            value = QLabel("--")
+            value.setAlignment(Qt.AlignCenter)
+            value.setStyleSheet("font-size:20px;font-weight:700;color:#eaf2fa;padding:2px")
+            card_layout.addWidget(value)
+            cards.addWidget(card, index // 4, index % 4)
+            self.metric_values[title] = value
+        layout.addLayout(cards)
+
+        toolbar = QHBoxLayout()
+        toolbar.addWidget(QLabel("波形"))
+        self.plot_mode = QComboBox()
+        self.plot_mode.addItems(("姿态角", "角速度"))
+        toolbar.addWidget(self.plot_mode)
+        toolbar.addWidget(QLabel("时间窗"))
+        self.time_window = QComboBox()
+        self.time_window.addItems(("5s", "10s", "30s", "60s"))
+        self.time_window.setCurrentText("10s")
+        self.time_window.currentTextChanged.connect(self._set_time_window)
+        toolbar.addWidget(self.time_window)
+        self.axis_checks = []
+        for axis in ("X", "Y", "Z"):
+            check = QCheckBox(axis)
+            check.setChecked(True)
+            check.stateChanged.connect(lambda _state: self._refresh_waveform())
+            self.axis_checks.append(check)
+            toolbar.addWidget(check)
+        self.pause_button = QPushButton("暂停波形")
+        self.pause_button.setCheckable(True)
+        self.pause_button.toggled.connect(self._set_paused)
+        toolbar.addWidget(self.pause_button)
+        clear_button = QPushButton("清空")
+        clear_button.clicked.connect(self.clear_waveform)
+        toolbar.addWidget(clear_button)
+        toolbar.addStretch(1)
+        layout.addLayout(toolbar)
+
+        self.waveform = ImuWaveformWidget(self)
+        self.waveform.setMinimumHeight(230)
+        layout.addWidget(self.waveform, 1)
+        stats = QHBoxLayout()
+        self.stats_values = {}
+        for title in ("接收帧数", "Yaw 漂移 (°/min)", "Gz 均值 (°/s)", "Gz 标准差 (°/s)"):
+            label = QLabel(f"{title}：--")
+            label.setStyleSheet("color:#bdcad8;padding:4px 10px")
+            stats.addWidget(label)
+            self.stats_values[title] = label
+        stats.addStretch(1)
+        layout.addLayout(stats)
+        self.plot_mode.currentIndexChanged.connect(self._refresh_waveform)
+
+    def _set_time_window(self, value):
+        self.window_seconds = int(value.rstrip("s"))
+        self._refresh_waveform()
+
+    def _set_paused(self, paused):
+        self.paused = paused
+        self.pause_button.setText("继续波形" if paused else "暂停波形")
+        if not paused:
+            self._refresh_waveform()
+
+    def set_calibration_status(self, status):
+        self.metric_values["校准状态"].setText(status)
+
+    def zero_yaw(self):
+        self.yaw_zero = self.yaw_unwrapped
+        self._refresh_values()
+
+    def clear_waveform(self):
+        self.samples.clear()
+        self._refresh_waveform()
+        self._refresh_values()
+
+    def reset_stream(self):
+        self.samples.clear()
+        self.last_sample_time = None
+        self.roll = 0.0
+        self.pitch = 0.0
+        self.yaw_unwrapped = 0.0
+        self.yaw_zero = 0.0
+        self.orientation_initialized = False
+        self.frame_count = 0
+        for title in ("横滚 Roll (°)", "俯仰 Pitch (°)", "航向 Yaw (°)", "采样率 (Hz)",
+                      "角速度 X (°/s)", "角速度 Y (°/s)", "角速度 Z (°/s)"):
+            self.metric_values[title].setText("--")
+        for title in self.stats_values:
+            self.stats_values[title].setText(f"{title}：--")
+        self._refresh_waveform()
+
+    def add_sample(self, ax, ay, az, gx, gy, gz):
+        self.frame_count += 1
+        now = time.monotonic()
+        dt = 0.0 if self.last_sample_time is None else min(0.1, max(0.0, now - self.last_sample_time))
+        self.last_sample_time = now
+        roll_acc = math.degrees(math.atan2(ay, az))
+        pitch_acc = math.degrees(math.atan2(-ax, math.hypot(ay, az)))
+        gx_deg, gy_deg, gz_deg = map(math.degrees, (gx, gy, gz))
+        if not self.orientation_initialized:
+            self.roll, self.pitch = roll_acc, pitch_acc
+            self.orientation_initialized = True
+        else:
+            alpha = 0.98
+            self.roll = alpha * (self.roll + gx_deg * dt) + (1.0 - alpha) * roll_acc
+            self.pitch = alpha * (self.pitch + gy_deg * dt) + (1.0 - alpha) * pitch_acc
+            self.yaw_unwrapped += gz_deg * dt
+        self.samples.append((now, self.roll, self.pitch, self.yaw_unwrapped, gx_deg, gy_deg, gz_deg))
+        while self.samples and now - self.samples[0][0] > 60.0:
+            self.samples.popleft()
+        self._refresh_values()
+        self._refresh_waveform()
+
+    def _refresh_values(self):
+        now = time.monotonic()
+        recent = [sample for sample in self.samples if now - sample[0] <= 1.0]
+        rate = (len(recent) - 1) / max(1e-3, recent[-1][0] - recent[0][0]) if len(recent) > 1 else 0.0
+        yaw = (self.yaw_unwrapped - self.yaw_zero + 180.0) % 360.0 - 180.0
+        values = (self.roll, self.pitch, yaw, rate)
+        for title, value in zip(("横滚 Roll (°)", "俯仰 Pitch (°)", "航向 Yaw (°)", "采样率 (Hz)"), values):
+            self.metric_values[title].setText(f"{value:.1f}")
+        if self.samples:
+            for title, value in zip(("角速度 X (°/s)", "角速度 Y (°/s)", "角速度 Z (°/s)"), self.samples[-1][4:7]):
+                self.metric_values[title].setText(f"{value:.2f}")
+            mean_gz = sum(sample[6] for sample in self.samples) / len(self.samples)
+            std_gz = math.sqrt(sum((sample[6] - mean_gz) ** 2 for sample in self.samples) / len(self.samples))
+            drift = 0.0
+            if len(self.samples) > 1:
+                t0 = self.samples[0][0]
+                mean_t = sum(sample[0] - t0 for sample in self.samples) / len(self.samples)
+                mean_yaw = sum(sample[3] for sample in self.samples) / len(self.samples)
+                variance_t = sum(((sample[0] - t0) - mean_t) ** 2 for sample in self.samples)
+                if variance_t > 0:
+                    drift = 60.0 * sum(((sample[0] - t0) - mean_t) * (sample[3] - mean_yaw)
+                                       for sample in self.samples) / variance_t
+            self.stats_values["接收帧数"].setText(f"接收帧数：{self.frame_count}")
+            self.stats_values["Yaw 漂移 (°/min)"].setText(f"Yaw 漂移：{drift:.2f} °/min")
+            self.stats_values["Gz 均值 (°/s)"].setText(f"Gz 均值：{mean_gz:.3f} °/s")
+            self.stats_values["Gz 标准差 (°/s)"].setText(f"Gz 标准差：{std_gz:.3f} °/s")
+
+    def _refresh_waveform(self):
+        if not self.paused:
+            self.waveform.set_samples(self.samples, self.window_seconds, self.plot_mode.currentIndex(),
+                                      [check.isChecked() for check in self.axis_checks])
+
+
+class ImuWaveformWidget(QWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.samples = ()
+        self.window_seconds = 10
+        self.mode = 0
+        self.axes = (True, True, True)
+        self.setMinimumHeight(180)
+
+    def set_samples(self, samples, window_seconds, mode, axes):
+        self.samples = tuple(samples)
+        self.window_seconds = window_seconds
+        self.mode = mode
+        self.axes = tuple(axes)
+        self.update()
+
+    def paintEvent(self, _event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.fillRect(self.rect(), QColor("#0e151e"))
+        area = self.rect().adjusted(48, 14, -16, -28)
+        painter.setPen(QPen(QColor("#263443"), 1))
+        for row in range(5):
+            y = area.top() + area.height() * row / 4.0
+            painter.drawLine(area.left(), int(y), area.right(), int(y))
+        for col in range(5):
+            x = area.left() + area.width() * col / 4.0
+            painter.drawLine(int(x), area.top(), int(x), area.bottom())
+        now = time.monotonic()
+        visible = [sample for sample in self.samples if now - sample[0] <= self.window_seconds]
+        if not visible:
+            painter.setPen(QColor("#8795a4"))
+            painter.drawText(area, Qt.AlignCenter, "等待 IMU 数据…")
+            return
+        indices = (1, 2, 3) if self.mode == 0 else (4, 5, 6)
+        series = [[sample[index] if self.mode == 0 else sample[index]
+                   for sample in visible] for index in indices]
+        if self.mode == 0:
+            series[2] = [(value - self.parent().yaw_zero + 180.0) % 360.0 - 180.0
+                         for value in series[2]]
+        max_abs = max((abs(value) for values in series for value in values), default=0.0)
+        limit = max(45.0, min(180.0, max_abs * 1.15)) if self.mode == 0 else max(5.0, max_abs * 1.2)
+        painter.setPen(QColor("#9aaaba"))
+        painter.drawText(4, int(area.top() + 5), f"+{limit:.0f}")
+        painter.drawText(12, int(area.center().y() + 4), "0")
+        painter.drawText(4, int(area.bottom()), f"-{limit:.0f}")
+        painter.drawText(area.left(), self.height() - 6, f"-{self.window_seconds}s")
+        painter.drawText(area.right() - 24, self.height() - 6, "现在")
+        end = visible[-1][0]
+        for axis, values in enumerate(series):
+            if not self.axes[axis]:
+                continue
+            points = [QPointF(area.left() + area.width() * (sample[0] - (now - self.window_seconds)) / self.window_seconds,
+                              area.center().y() - value / limit * area.height() * 0.46)
+                      for sample, value in zip(visible, values)]
+            if len(points) < 2:
+                continue
+            path = QPainterPath(points[0])
+            for index in range(1, len(points) - 1):
+                midpoint = (points[index] + points[index + 1]) / 2
+                path.quadTo(points[index], midpoint)
+            path.lineTo(points[-1])
+            painter.setPen(QPen(self.parent().SERIES_COLORS[axis], 2))
+            painter.drawPath(path)
 
 
 class MapCanvas(QWidget):
@@ -616,6 +854,8 @@ class MainWindow(QMainWindow):
         self.readiness_text = ""
         self.auto_start_pending = False
         self.calibration_started_at = None
+        self._process_stdout_buffer = ""
+        self.imu_calibration_status = "未校准"
         self.docker_ok, self.docker_error = self.check_docker()
         root = QWidget()
         layout = QVBoxLayout(root)
@@ -663,7 +903,7 @@ class MainWindow(QMainWindow):
             self.telemetry = TelemetryWorker(self.bridge_url)
             self.telemetry.received.connect(self.update_telemetry)
             self.telemetry.start()
-        else:
+        elif mode == "imu":
             self.countdown_label = QLabel("等待校准启动")
             self.countdown_label.setObjectName("section")
             layout.addWidget(self.countdown_label)
@@ -671,6 +911,9 @@ class MainWindow(QMainWindow):
             self.progress.setRange(0, 60)
             self.progress.setValue(0)
             layout.addWidget(self.progress)
+            self.imu_panel = ImuMonitorPanel()
+            self.imu_panel.set_calibration_status(self.imu_calibration_status)
+            layout.addWidget(self.imu_panel, 1)
 
         if mode != "imu":
             self.camera_worker = CameraWorker(self.bridge_url)
@@ -736,9 +979,12 @@ class MainWindow(QMainWindow):
         return result.returncode == 0, result.stderr.strip()
 
     def _start_remote_connections(self):
-        self.remote_tunnel_worker = RemoteTunnelWorker(self.remote_config, self.bridge_port, self)
-        self.remote_tunnel_worker.connection_state.connect(self._on_tunnel_state)
-        self.remote_tunnel_worker.start()
+        if self.ui_mode == "imu":
+            self.tunnel_state = "无需隧道"
+        else:
+            self.remote_tunnel_worker = RemoteTunnelWorker(self.remote_config, self.bridge_port, self)
+            self.remote_tunnel_worker.connection_state.connect(self._on_tunnel_state)
+            self.remote_tunnel_worker.start()
 
         self.remote_status_worker = RemoteStatusWorker(
             self.remote_config, self.current_video_device(), self.container_name, self
@@ -785,8 +1031,6 @@ class MainWindow(QMainWindow):
             self.remote_settings_ready = not bool(error)
             if self.ui_mode == "shoot" and hasattr(self, "video_device_combo"):
                 self._populate_vision_controls(self.vision_settings)
-            if self.remote_status_worker:
-                self.remote_status_worker.set_video_device(self.current_video_device())
         if error:
             self.append_log(error)
         elif fetch_settings:
@@ -802,8 +1046,6 @@ class MainWindow(QMainWindow):
         self.vision_settings_status.setText(message)
         if ok:
             self.vision_settings = settings
-            if self.remote_status_worker:
-                self.remote_status_worker.set_video_device(settings["video_device"])
         self.append_log(message)
 
     def _selected_video_device_changed(self, _device):
@@ -842,15 +1084,23 @@ class MainWindow(QMainWindow):
             if name == logfile:
                 widget.appendPlainText(content.rstrip("\n"))
                 widget.verticalScrollBar().setValue(widget.verticalScrollBar().maximum())
+        process_active = self.process is not None and self.process.state() != QProcess.NotRunning
+        if not process_active:
+            return
         self.readiness_text += content
-        if self.ui_mode == "imu" and (
+        if self.ui_mode == "imu" and self.action_mode == "imu-cal" and (
             "Starting a 60-second static IMU calibration" in content
             or "Static IMU calibration is active" in content
         ):
             self.calibration_started_at = time.monotonic()
-        if self.ui_mode == "imu" and "60-second Welford calibration complete" in content:
+            self.imu_calibration_status = "校准中"
+            self.imu_panel.set_calibration_status(self.imu_calibration_status)
+        if self.ui_mode == "imu" and self.action_mode == "imu-cal" and "60-second Welford calibration complete" in self.readiness_text:
             self.progress.setValue(60)
-            self.countdown_label.setText("60s 校准完成并已保存")
+            self.calibration_started_at = None
+            self.imu_calibration_status = "已校准"
+            self.imu_panel.set_calibration_status(self.imu_calibration_status)
+            self.countdown_label.setText("60s 校准完成并已保存 · 实时监控中")
         if self.ui_mode == "race" and self.auto_start_pending and "Enter 1 in the foreground" in self.readiness_text:
             self.auto_start_pending = False
             QTimer.singleShot(1200, self._send_start_signal)
@@ -864,7 +1114,8 @@ class MainWindow(QMainWindow):
         elif self.ui_mode == "shoot":
             actions = [("连接驱动", "shoot", False), ("单发射击", "fire", False), ("急停", "stop", True)]
         else:
-            actions = [("开始 60s 校准", "imu-cal", False), ("中止", "stop", True)]
+            actions = [("开始 60s 校准", "imu-cal", False), ("实时监控", "imu-monitor", False),
+                       ("姿态归零", "imu-zero", False), ("停止", "stop", True)]
         for label, key, emergency in actions:
             button = QPushButton(label)
             if emergency:
@@ -1133,6 +1384,8 @@ class MainWindow(QMainWindow):
     def update_telemetry(self, data):
         if hasattr(self, "map_canvas"):
             self.map_canvas.set_telemetry(data)
+        if not self.process or self.process.state() == QProcess.NotRunning:
+            return
         source = data.get("image_source")
         source_label = {"detection": "/target/detection_image · 视觉框选", "raw": "/camera/image_raw · 原图"}.get(
             source, "等待图像源"
@@ -1176,6 +1429,13 @@ class MainWindow(QMainWindow):
 
     def _refresh_remote_status(self):
         process_active = self.process is not None and self.process.state() != QProcess.NotRunning
+        if self.ui_mode == "imu" and self.action_mode != "imu-cal":
+            calibration_file = self.remote_status.get("imu_calibration")
+            if calibration_file == "1":
+                self.imu_calibration_status = "已校准"
+            elif calibration_file == "0" and self.imu_calibration_status != "已校准":
+                self.imu_calibration_status = "未校准"
+            self.imu_panel.set_calibration_status(self.imu_calibration_status)
         docker_value = self.remote_status.get("docker", "unknown")
         docker_badge = self.badge("远端 Docker", "ready" if docker_value == "ready" else "offline" if docker_value == "offline" else "unknown")
         hardware = self.log_text("hardware.log")
@@ -1253,10 +1513,11 @@ class MainWindow(QMainWindow):
             self.status_label.setStyleSheet("background:#5a3d12;border:1px solid #d99b2b;padding:8px;color:#ffe4a3")
         else:
             self.status_label.setStyleSheet("background:#153528;border:1px solid #2c8b65;padding:8px;color:#86edb6")
-        if self.ui_mode == "imu" and self.calibration_started_at is not None:
+        if self.ui_mode == "imu" and process_active and self.action_mode == "imu-cal" and self.calibration_started_at is not None:
             elapsed = min(60, int(time.monotonic() - self.calibration_started_at))
             self.progress.setValue(elapsed)
-            self.countdown_label.setText("校准完成" if elapsed >= 60 else f"60s 静止校准中 · 剩余 {60 - elapsed}s")
+            self.countdown_label.setText("60s 静止采样已满 · 等待保存确认" if elapsed >= 60
+                                         else f"60s 静止校准中 · 剩余 {60 - elapsed}s")
 
     def refresh_status_and_logs(self):
         self._drain_container_stop_messages()
@@ -1264,6 +1525,9 @@ class MainWindow(QMainWindow):
             self._refresh_remote_status()
             return
         process_active = self.process is not None and self.process.state() != QProcess.NotRunning
+        if self.ui_mode == "imu" and self.action_mode != "imu-cal":
+            self.imu_calibration_status = "已校准" if (ROOT / "real_maps/imu_calibration.yaml").is_file() else "未校准"
+            self.imu_panel.set_calibration_status(self.imu_calibration_status)
         docker_state = self.badge("Docker", "ready" if self.docker_ok else "offline")
         if self.ui_mode == "race":
             hardware = self.log_text("hardware.log")
@@ -1355,10 +1619,12 @@ class MainWindow(QMainWindow):
         else:
             self.status_label.setStyleSheet("background:#153528;border:1px solid #2c8b65;padding:8px;color:#86edb6")
 
-        if self.ui_mode == "imu" and self.calibration_started_at is not None:
+        process_active = self.process is not None and self.process.state() != QProcess.NotRunning
+        if self.ui_mode == "imu" and process_active and self.action_mode == "imu-cal" and self.calibration_started_at is not None:
             elapsed = min(60, int(time.monotonic() - self.calibration_started_at))
             self.progress.setValue(elapsed)
-            self.countdown_label.setText("校准完成" if elapsed >= 60 else f"60s 静止校准中 · 剩余 {60 - elapsed}s")
+            self.countdown_label.setText("60s 静止采样已满 · 等待保存确认" if elapsed >= 60
+                                         else f"60s 静止校准中 · 剩余 {60 - elapsed}s")
         for _name, (widget, logfile) in self.log_widgets.items():
             size_path = ROOT / "real_logs" / logfile
             try:
@@ -1374,14 +1640,20 @@ class MainWindow(QMainWindow):
                     if chunk:
                         widget.appendPlainText(chunk.rstrip("\n"))
                         widget.verticalScrollBar().setValue(widget.verticalScrollBar().maximum())
-                        if self.ui_mode == "imu" and (
+                        process_active = self.process is not None and self.process.state() != QProcess.NotRunning
+                        if process_active and self.ui_mode == "imu" and self.action_mode == "imu-cal" and (
                             "Starting a 60-second static IMU calibration" in chunk
                             or "Static IMU calibration is active" in chunk
                         ):
                             self.calibration_started_at = time.monotonic()
-                        if self.ui_mode == "imu" and "60-second Welford calibration complete" in chunk:
+                            self.imu_calibration_status = "校准中"
+                            self.imu_panel.set_calibration_status(self.imu_calibration_status)
+                        if process_active and self.ui_mode == "imu" and self.action_mode == "imu-cal" and "60-second Welford calibration complete" in chunk:
                             self.progress.setValue(60)
-                            self.countdown_label.setText("60s 校准完成并已保存")
+                            self.calibration_started_at = None
+                            self.imu_calibration_status = "已校准"
+                            self.imu_panel.set_calibration_status(self.imu_calibration_status)
+                            self.countdown_label.setText("60s 校准完成并已保存 · 实时监控中")
             except FileNotFoundError:
                 pass
 
@@ -1426,6 +1698,8 @@ class MainWindow(QMainWindow):
             self.camera.setText(text)
 
     def show_frame(self, jpeg):
+        if not self.process or self.process.state() == QProcess.NotRunning:
+            return
         image = QImage.fromData(jpeg, "JPEG")
         if not image.isNull():
             self.camera.setPixmap(QPixmap.fromImage(image).scaled(self.camera.size(), Qt.KeepAspectRatio, Qt.FastTransformation))
@@ -1566,7 +1840,9 @@ class MainWindow(QMainWindow):
             self._launch_remote_action(action)
 
     def _launch_remote_action(self, action):
-        run_action = {"race": "start", "slam": "slam", "shoot": "shoot", "imu": "imu-cal"}[self.ui_mode]
+        run_action = action if action in ("imu-cal", "imu-monitor") else {
+            "race": "start", "slam": "slam", "shoot": "shoot", "imu": "imu-cal"
+        }[self.ui_mode]
         env = QProcessEnvironment.systemEnvironment()
         values = self.apply_vision_environment(env, self._vision_settings_for_start())
         values["SHOOT_ZHOU_CONTAINER_NAME"] = self.container_name
@@ -1586,11 +1862,19 @@ class MainWindow(QMainWindow):
         self.process.finished.connect(self._process_finished)
         self.process.errorOccurred.connect(lambda error: self.append_log(f"SSH 进程错误：{error}"))
         self.action_mode = action
-        self.process.start()
         if self.ui_mode == "imu":
+            self.imu_panel.reset_stream()
+        self.process.start()
+        if self.ui_mode == "imu" and action == "imu-cal":
             self.calibration_started_at = None
+            self.imu_calibration_status = "校准中"
+            self.imu_panel.set_calibration_status(self.imu_calibration_status)
             self.progress.setValue(0)
             self.countdown_label.setText("等待校准启动")
+        elif self.ui_mode == "imu" and action == "imu-monitor":
+            self.imu_calibration_status = "已校准"
+            self.imu_panel.set_calibration_status(self.imu_calibration_status)
+            self.countdown_label.setText("实时监控中 · 已加载校准文件")
         self.append_log(f"远端启动：{self.remote_config['remote']} · {run_action}")
         self.refresh_status_and_logs()
 
@@ -1613,7 +1897,9 @@ class MainWindow(QMainWindow):
             return
         if not self._prepare_logs_for_start():
             return
-        run_action = {"race": "start", "slam": "slam", "shoot": "shoot", "imu": "imu-cal"}[self.ui_mode]
+        run_action = action if action in ("imu-cal", "imu-monitor") else {
+            "race": "start", "slam": "slam", "shoot": "shoot", "imu": "imu-cal"
+        }[self.ui_mode]
         command = f"./docker/run_real_car.sh {run_action}"
         self.process = QProcess(self)
         self.process.setWorkingDirectory(str(ROOT))
@@ -1628,11 +1914,19 @@ class MainWindow(QMainWindow):
         self.process.finished.connect(self._process_finished)
         self.process.errorOccurred.connect(lambda error: self.append_log(f"进程错误：{error}"))
         self.action_mode = action
-        self.process.start()
         if self.ui_mode == "imu":
+            self.imu_panel.reset_stream()
+        self.process.start()
+        if self.ui_mode == "imu" and action == "imu-cal":
             self.calibration_started_at = None
+            self.imu_calibration_status = "校准中"
+            self.imu_panel.set_calibration_status(self.imu_calibration_status)
             self.progress.setValue(0)
             self.countdown_label.setText("等待校准启动")
+        elif self.ui_mode == "imu" and action == "imu-monitor":
+            self.imu_calibration_status = "已校准"
+            self.imu_panel.set_calibration_status(self.imu_calibration_status)
+            self.countdown_label.setText("实时监控中 · 已加载校准文件")
         self.append_log(f"启动：{command}")
         self.refresh_status_and_logs()
 
@@ -1641,20 +1935,68 @@ class MainWindow(QMainWindow):
             return
         data = self.process.readAllStandardError() if is_error else self.process.readAllStandardOutput()
         text = bytes(data).decode(errors="replace")
-        if text:
+        if not text:
+            return
+        if is_error:
             self.append_log(text)
-            self.readiness_text += text
-            if self.ui_mode == "race" and "Enter 1 in the foreground" in self.readiness_text:
-                if self.auto_start_pending:
+            if self.process.state() != QProcess.NotRunning:
+                self.readiness_text += text
+        else:
+            self._process_stdout_buffer += text
+            lines = self._process_stdout_buffer.split("\n")
+            self._process_stdout_buffer = lines.pop()
+            for line in lines:
+                self._handle_process_output_line(line)
+
+    def _handle_process_output_line(self, line):
+        if line.startswith("IMU_DATA ") and self.ui_mode == "imu":
+            parts = line.split()
+            if len(parts) == 8:
+                try:
+                    values = [float(value) for value in parts[2:]]
+                except ValueError:
+                    self.append_log(f"IMU 数据行解析失败：{line}")
+                else:
+                    self.imu_panel.add_sample(*values)
+            return
+        if line:
+            self.append_log(line)
+            if self.process and self.process.state() != QProcess.NotRunning:
+                self.readiness_text += line + "\n"
+                if self.ui_mode == "imu" and self.action_mode == "imu-cal" and (
+                    "IMU calibration saved to /ws/real_maps/imu_calibration.yaml" in line
+                ):
+                    self.progress.setValue(60)
+                    self.calibration_started_at = None
+                    self.imu_calibration_status = "已校准"
+                    self.imu_panel.set_calibration_status(self.imu_calibration_status)
+                    self.countdown_label.setText("60s 校准完成并已保存 · 实时监控中")
+                if self.ui_mode == "race" and self.auto_start_pending and "Enter 1 in the foreground" in self.readiness_text:
                     self.auto_start_pending = False
                     QTimer.singleShot(1200, self._send_start_signal)
 
     def _process_finished(self, code, status):
+        completed_action = self.action_mode
+        self.auto_start_pending = False
+        self.readiness_text = ""
+        if self.ui_mode == "imu":
+            self.calibration_started_at = None
+        if hasattr(self, "camera") and hasattr(self, "camera_title"):
+            self.camera.setPixmap(QPixmap())
+            self.camera.setText("任务已停止 · 等待相机画面")
+            self.camera_title.setText("LIVE CAMERA  /  已停止")
         self.append_log(f"任务结束：退出码 {code}，状态 {'正常' if status == QProcess.NormalExit else '异常'}")
         self.action_mode = None
-        if self.ui_mode == "imu" and code == 0:
-            self.progress.setValue(60)
-            self.countdown_label.setText("60s 校准完成并已保存")
+        if (self.ui_mode == "imu" and completed_action == "imu-cal" and code != 0
+                and self.imu_calibration_status != "已校准"):
+            self.imu_calibration_status = "未校准"
+            self.imu_panel.set_calibration_status(self.imu_calibration_status)
+            self.countdown_label.setText("校准已中止")
+        elif self.ui_mode == "imu" and completed_action == "imu-monitor" and code != 0:
+            self.imu_calibration_status = "未校准"
+            self.imu_panel.set_calibration_status(self.imu_calibration_status)
+            self.countdown_label.setText("监控启动失败 · 校准文件未加载")
+        self._process_stdout_buffer = ""
         self.refresh_status_and_logs()
 
     def send_input(self, data):
@@ -1714,8 +2056,10 @@ class MainWindow(QMainWindow):
         return f"远端命名容器 {self.container_name} 已停止并清理。"
 
     def action(self, key):
-        if key in ("start", "slam", "shoot", "imu-cal"):
+        if key in ("start", "slam", "shoot", "imu-cal", "imu-monitor"):
             self.start_action(key)
+        elif key == "imu-zero":
+            self.imu_panel.zero_yaw()
         elif key == "go":
             if not self.process or self.process.state() == QProcess.NotRunning:
                 self.append_log("请先启动系统，再一键起跑。")
@@ -1726,9 +2070,21 @@ class MainWindow(QMainWindow):
                 self.auto_start_pending = True
                 self.append_log("已排队：Nav2 就绪并进入起跑等待后自动发送 1。")
         elif key == "fire":
+            if not self.process or self.process.state() == QProcess.NotRunning:
+                self.append_log("请先点“连接驱动”，再单发射击。")
+                return
             self.send_input(b"\n")
             self.append_log("已发送单发射击输入。")
         elif key in ("save-stop", "stop"):
+            target_proc = self.process
+            self.auto_start_pending = False
+            self.readiness_text = ""
+            if self.ui_mode == "imu":
+                self.calibration_started_at = None
+                if self.action_mode == "imu-cal" and self.imu_calibration_status != "已校准":
+                    self.imu_calibration_status = "未校准"
+                    self.imu_panel.set_calibration_status(self.imu_calibration_status)
+                    self.countdown_label.setText("校准已中止")
             if self.is_remote:
                 if self.remote_start_pending:
                     self.remote_start_cancelled = True
@@ -1736,16 +2092,17 @@ class MainWindow(QMainWindow):
                     if self.remote_start_worker is not None and self.remote_start_worker.isRunning():
                         self.remote_start_worker.stop()
                     self.append_log("已取消尚未完成的远端启动预检。")
-                running = self.process and self.process.state() != QProcess.NotRunning
+                running = target_proc and target_proc.state() != QProcess.NotRunning
                 if running and self.ui_mode == "shoot" and key == "stop":
                     self.send_input(b"q\n")
                 timeout = 15 if key == "save-stop" else 2
                 self._stop_named_container(stop_timeout=timeout)
                 self.append_log("已通过 SSH 请求停止并清理远端命名容器。")
                 if running:
-                    QTimer.singleShot((timeout + 5) * 1000, self._force_stop_if_needed)
+                    QTimer.singleShot((timeout + 5) * 1000,
+                                      lambda process=target_proc: self._force_stop_if_needed(process))
                 return
-            if self.process and self.process.state() != QProcess.NotRunning:
+            if target_proc and target_proc.state() != QProcess.NotRunning:
                 self.send_input(b"\x03")
                 if key == "save-stop":
                     self.append_log("已请求停止建图并保存 field_map.yaml。")
@@ -1754,7 +2111,7 @@ class MainWindow(QMainWindow):
                 timeout_ms = 15000 if key == "save-stop" else 3000
                 QTimer.singleShot(
                     timeout_ms,
-                    self._force_stop_if_needed,
+                    lambda process=target_proc: self._force_stop_if_needed(process),
                 )
             else:
                 self._stop_named_container(stop_timeout=15 if key == "save-stop" else 2)
@@ -1877,16 +2234,17 @@ class MainWindow(QMainWindow):
         self.container_stop_thread = threading.Thread(target=stop_container, daemon=True)
         self.container_stop_thread.start()
 
-    def _force_stop_if_needed(self):
-        if self.process and self.process.state() != QProcess.NotRunning:
-            self.append_log("停止等待超时，开始停止命名 Docker 容器。")
+    def _force_stop_if_needed(self, target_process=None):
+        if target_process is None or self.process is not target_process or target_process.state() == QProcess.NotRunning:
+            return
+        self.append_log("停止等待超时，开始停止命名 Docker 容器。")
         self._stop_named_container()
-        if self.process and self.process.state() != QProcess.NotRunning:
-            self.process.terminate()
+        if self.process is target_process and target_process.state() != QProcess.NotRunning:
+            target_process.terminate()
             QTimer.singleShot(
                 1500,
-                lambda: self.process.kill()
-                if self.process and self.process.state() != QProcess.NotRunning
+                lambda process=target_process: process.kill()
+                if self.process is process and process.state() != QProcess.NotRunning
                 else None,
             )
 

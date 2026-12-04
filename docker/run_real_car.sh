@@ -47,7 +47,7 @@ trap 'handle_host_signal INT' INT
 trap 'handle_host_signal TERM' TERM
 
 usage() {
-    echo "Usage: $0 {start|slam|nav|lidar|control|imu-cal|shoot|shell} [arguments...]" >&2
+    echo "Usage: $0 {start|slam|nav|lidar|control|imu-cal|imu-monitor|shoot|shell} [arguments...]" >&2
     echo "  shoot [serial_port] [baud_rate] (defaults: /dev/shoot 9600)" >&2
 }
 
@@ -211,30 +211,80 @@ case "$action" in
         fi
         container_command=(bash -lc "$stack_script" bash "$action" "$selected_map" "$@")
         ;;
-    imu-cal)
+    imu-cal|imu-monitor)
         container_script='set -euo pipefail
+mode="$1"
 mkdir -p /ws/real_logs /ws/real_maps
+if [[ "$mode" == imu-monitor && ! -f /ws/real_maps/imu_calibration.yaml ]]; then
+  echo "IMU calibration file is missing: /ws/real_maps/imu_calibration.yaml" >&2
+  exit 1
+fi
 : > /ws/real_logs/hardware.log
+perform_calibration=false
+if [[ "$mode" == imu-cal ]]; then perform_calibration=true; fi
 setsid ros2 launch abot_driver_ros2 hardware.launch.py \
-  perform_calibration:=true imu_calibration_file:=/ws/real_maps/imu_calibration.yaml \
+  perform_calibration:="$perform_calibration" imu_calibration_file:=/ws/real_maps/imu_calibration.yaml \
   use_shooter:=false use_ekf:=false >>/ws/real_logs/hardware.log 2>&1 &
-calibration_pid=$!
+hardware_pid=$!
+setsid bash -lc "source /opt/ros/jazzy/setup.bash && exec python3 -" <<PY_IMU &
+import time
+import rclpy
+from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data
+from sensor_msgs.msg import Imu
+
+class ImuStream(Node):
+    def __init__(self):
+        super().__init__("shoot_zhou_imu_stream")
+        self.last_emit = 0.0
+        self.subscription = self.create_subscription(Imu, "/imu/data", self.on_imu,
+                                                     qos_profile_sensor_data)
+
+    def on_imu(self, message):
+        now = time.monotonic()
+        if now - self.last_emit < 0.05:
+            return
+        self.last_emit = now
+        print("IMU_DATA {:.3f} {:.6f} {:.6f} {:.6f} {:.6f} {:.6f} {:.6f}".format(
+            time.time(), message.linear_acceleration.x, message.linear_acceleration.y,
+            message.linear_acceleration.z, message.angular_velocity.x,
+            message.angular_velocity.y, message.angular_velocity.z), flush=True)
+
+rclpy.init()
+node = ImuStream()
+try:
+    rclpy.spin(node)
+except KeyboardInterrupt:
+    pass
+finally:
+    node.destroy_node()
+    rclpy.shutdown()
+PY_IMU
+imu_data_pid=$!
 cleanup() {
   status=$?
   trap - EXIT INT TERM
-  if kill -0 -- "-$calibration_pid" 2>/dev/null; then kill -INT -- "-$calibration_pid" 2>/dev/null || true; fi
-  wait "$calibration_pid" 2>/dev/null || true
+  for pid in "$imu_data_pid" "$hardware_pid"; do
+    if kill -0 -- "-$pid" 2>/dev/null; then kill -INT -- "-$pid" 2>/dev/null || true; fi
+  done
+  wait "$imu_data_pid" 2>/dev/null || true
+  wait "$hardware_pid" 2>/dev/null || true
   exit "$status"
 }
 trap cleanup EXIT
 trap "exit 130" INT TERM
+if [[ "$mode" == imu-monitor ]]; then
+  wait "$hardware_pid"
+  exit $?
+fi
 for ((elapsed = 0; elapsed < 180; elapsed++)); do
   if grep -q "60-second Welford calibration complete" /ws/real_logs/hardware.log; then
     echo "IMU calibration saved to /ws/real_maps/imu_calibration.yaml"
-    exit 0
+    wait "$hardware_pid"
+    exit $?
   fi
-  if ! kill -0 "$calibration_pid" 2>/dev/null; then
-    wait "$calibration_pid" || true
+  if ! kill -0 "$hardware_pid" 2>/dev/null; then
+    wait "$hardware_pid" || true
     echo "Hardware launch exited before calibration completed; inspect hardware.log." >&2
     exit 1
   fi
@@ -242,7 +292,7 @@ for ((elapsed = 0; elapsed < 180; elapsed++)); do
 done
 echo "Timed out waiting for IMU calibration; inspect hardware.log." >&2
 exit 1'
-        container_command=(bash -lc "$container_script")
+        container_command=(bash -lc "$container_script" bash "$action")
         ;;
     shoot)
         shoot_port="${1:-/dev/shoot}"

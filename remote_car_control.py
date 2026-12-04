@@ -132,6 +132,7 @@ def remote_bash_command(script):
 
 def build_remote_status_script(remote_dir, video_device, container_name):
     lines = [
+        "trap 'exit 0' PIPE HUP TERM INT",
         "set -u",
         "root=" + remote_root_expression(remote_dir),
         "video_device=" + shlex.quote(str(video_device)),
@@ -141,7 +142,7 @@ def build_remote_status_script(remote_dir, video_device, container_name):
         "frame_n=0",
         "while :; do",
         "  frame_n=$((frame_n + 1))",
-        "  printf 'FRAME\\n'",
+        "  printf 'FRAME\\n' || exit 0",
         "  for item in 'dev_abot:/dev/abot' 'dev_shoot:/dev/shoot' 'dev_rplidar:/dev/rplidar'; do",
         '    key=${item%%:*}; path=${item#*:}',
         '    if [[ -e "$path" ]]; then value=1; else value=0; fi',
@@ -175,7 +176,7 @@ def build_remote_status_script(remote_dir, video_device, container_name):
         '      offsets[$name]=$((offset + count))',
         "    else offsets[$name]=$offset; fi",
         "  done",
-        "  printf 'END\\n'",
+        "  printf 'END\\n' || exit 0",
         "  sleep 1.5",
         "done",
     ]
@@ -346,7 +347,12 @@ class RemoteTunnelWorker(QThread):
                 self._process = process
             self.connection_state.emit("SSH 隧道连接中")
             while not self.isInterruptionRequested() and not self._stop_event.wait(0.25) and process.poll() is None:
-                pass
+                try:
+                    with socket.create_connection(("127.0.0.1", self.local_port), timeout=0.25):
+                        self.connection_state.emit("已就绪")
+                        break
+                except OSError:
+                    continue
             if process.poll() is None:
                 process.terminate()
                 try:

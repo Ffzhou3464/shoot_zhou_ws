@@ -29,6 +29,14 @@ public:
     RCLCPP_INFO(get_logger(), "Shooter driver ready on %s at %ld baud", port.c_str(), baud);
   }
 
+  ~AbotShootDriver() override
+  {
+    timer_.reset();
+    if (stage_ == 1 && !serial_.write_bytes(stop_command_)) {
+      RCLCPP_ERROR(get_logger(), "Failed writing stop-shoot serial frame during shutdown");
+    }
+  }
+
 private:
   void shoot_callback(const std_msgs::msg::String::SharedPtr message)
   {

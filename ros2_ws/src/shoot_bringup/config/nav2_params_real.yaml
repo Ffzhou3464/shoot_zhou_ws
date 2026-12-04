@@ -14,7 +14,7 @@ amcl:
     global_frame_id: "map"
     lambda_short: 0.1
     laser_likelihood_max_dist: 2.0
-    laser_max_range: 100.0
+    laser_max_range: 12.0
     laser_min_range: -1.0
     laser_model_type: "likelihood_field"
     max_beams: 60
@@ -107,7 +107,7 @@ controller_server:
       plugin: "nav2_mppi_controller::MPPIController"
       time_steps: 56
       model_dt: 0.05
-      batch_size: 300
+      batch_size: 180
       ax_max: 2.0
       ax_min: -2.0
       ay_max: 2.0
@@ -218,7 +218,7 @@ local_costmap:
       static_layer:
         plugin: "nav2_costmap_2d::StaticLayer"
         map_subscribe_transient_local: True
-      always_send_full_costmap: True
+      always_send_full_costmap: False
 
 global_costmap:
   global_costmap:
@@ -253,7 +253,7 @@ global_costmap:
         plugin: "nav2_costmap_2d::InflationLayer"
         cost_scaling_factor: 8.0
         inflation_radius: 0.30
-      always_send_full_costmap: True
+      always_send_full_costmap: False
 
 # The yaml_filename does not need to be specified since it going to be set by defaults in launch.
 # If you'd rather set it in the yaml, remove the default "map" value in the tb3_simulation_launch.py
@@ -367,7 +367,7 @@ velocity_smoother:
     use_sim_time: false
     smoothing_frequency: 20.0
     stamp_smoothed_velocity_with_smoothing_time: False
-    scale_velocities: False
+    scale_velocities: True
     feedback: "OPEN_LOOP"
     max_velocity: [0.50, 0.50, 2.4]
     min_velocity: [-0.50, -0.50, -2.4]

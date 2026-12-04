@@ -4,7 +4,47 @@ set -euo pipefail
 IMAGE="${SHOOT_ZHOU_IMAGE:-shoot_zhou_real:jazzy}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DEFAULT_MAP="/ws/ros2_ws/install/shoot_bringup/share/shoot_bringup/maps/shoot.yaml"
+HOST_UID="$(id -u)"
+HOST_GID="$(id -g)"
+container_name="${SHOOT_ZHOU_CONTAINER_NAME:-shoot_zhou_real_active}"
+container_run_attempted=false
+docker_pid=""
+stop_timeout=5
 mkdir -p "$ROOT/real_maps" "$ROOT/real_logs"
+
+cleanup_host_outputs() {
+    status=$?
+    trap - EXIT
+    trap '' INT TERM
+    if [[ "$container_run_attempted" == true ]] && docker image inspect "$IMAGE" >/dev/null 2>&1; then
+        if ! docker run --rm --network=none \
+            -v "$ROOT/real_maps:/ws/real_maps" \
+            -v "$ROOT/real_logs:/ws/real_logs" \
+            --entrypoint /usr/bin/chown "$IMAGE" -R "$HOST_UID:$HOST_GID" \
+            /ws/real_maps /ws/real_logs >/dev/null 2>&1; then
+            echo "Could not restore host ownership on real_maps/real_logs." >&2
+        fi
+    fi
+    exit "$status"
+}
+trap cleanup_host_outputs EXIT
+handle_host_signal() {
+    local signal_name="$1"
+    local signal_status=130
+    case "$signal_name" in
+        TERM) signal_status=143 ;;
+    esac
+    trap '' INT TERM
+    if [[ "$container_run_attempted" == true ]]; then
+        docker stop -t "$stop_timeout" "$container_name" >/dev/null 2>&1 || true
+    fi
+    if [[ -n "$docker_pid" ]]; then
+        kill -TERM "$docker_pid" 2>/dev/null || true
+    fi
+    exit "$signal_status"
+}
+trap 'handle_host_signal INT' INT
+trap 'handle_host_signal TERM' TERM
 
 usage() {
     echo "Usage: $0 {start|slam|nav|lidar|control|imu-cal|shoot|shell} [arguments...]" >&2
@@ -18,6 +58,7 @@ fi
 
 action="$1"
 shift
+if [[ "$action" == slam ]]; then stop_timeout=15; fi
 
 select_navigation_map() {
     if [[ -f "$ROOT/real_maps/field_map.yaml" ]]; then
@@ -38,6 +79,22 @@ for name in hardware nav vision control bridge; do : > "/ws/real_logs/${name}.lo
 pids=()
 nav_pid=
 save_map_on_exit=false
+configure_camera() {
+    [[ "${CAMERA_APPLY_V4L2:-0}" == 1 ]] || return 0
+    local device="${VIDEO_DEVICE:-/dev/video0}"
+    [[ -e "$device" ]] || { echo "Camera device $device is unavailable; skipping V4L2 setup."; return 0; }
+    v4l2-ctl -d "$device" --set-fmt-video=width=640,height=480,pixelformat=MJPG
+    local exposure_controls=()
+    if [[ -n "${CAMERA_EXPOSURE_AUTO:-}" ]]; then
+        exposure_controls+=("exposure_auto=${CAMERA_EXPOSURE_AUTO}")
+    fi
+    if [[ -n "${CAMERA_EXPOSURE_ABSOLUTE:-}" ]]; then
+        exposure_controls+=("exposure_absolute=${CAMERA_EXPOSURE_ABSOLUTE}")
+    fi
+    if ((${#exposure_controls[@]})); then
+        v4l2-ctl -d "$device" --set-ctrl="$(IFS=,; echo "${exposure_controls[*]}")"
+    fi
+}
 cleanup() {
     status=$?
     trap - EXIT INT TERM
@@ -77,17 +134,25 @@ wait_for_active() {
 launch_logged hardware ros2 launch abot_driver_ros2 hardware.launch.py \
     perform_calibration:=false imu_calibration_file:=/ws/real_maps/imu_calibration.yaml \
     use_shooter:=true use_ekf:=true
+slam_enabled=false
+if [[ "$mode" == slam ]]; then slam_enabled=true; fi
 nav_args=(ros2 launch shoot_bringup real_car.launch.py \
     use_hardware:=false use_navigation:=true use_vision:=false \
-    use_lidar:=true use_camera:=false use_slam:=false)
-if [[ "$mode" == slam ]]; then nav_args[-1]='use_slam:=true'; fi
+    use_lidar:=true use_camera:=false "use_slam:=$slam_enabled" \
+    "video_device:=${VIDEO_DEVICE:-/dev/video0}" \
+    "target_tag_size:=${TAG_SIZE:-0.07}" \
+    "target_processing_rate:=${TARGET_RATE:-15.0}")
 if [[ -n "$map_arg" ]]; then nav_args+=("$map_arg"); fi
 nav_args+=("$@")
 launch_logged nav "${nav_args[@]}"
 nav_pid="${pids[-1]}"
+configure_camera
 launch_logged vision ros2 launch shoot_bringup real_car.launch.py \
     use_hardware:=false use_navigation:=false use_lidar:=false \
-    use_camera:=true use_vision:=true use_slam:=false
+    use_camera:=true use_vision:=true use_slam:=false \
+    "video_device:=${VIDEO_DEVICE:-/dev/video0}" \
+    "target_tag_size:=${TAG_SIZE:-0.07}" \
+    "target_processing_rate:=${TARGET_RATE:-15.0}")
 launch_logged bridge ros2 run shoot_bringup web_telemetry_bridge.py
 if [[ "$mode" == slam ]]; then
     wait_for_active /slam_toolbox
@@ -97,10 +162,13 @@ if [[ "$mode" == slam ]]; then
 elif [[ "$mode" == start ]]; then
     wait_for_active /bt_navigator
     echo "All modules are running. Enter 1 in the foreground to start the match."
-    setsid bash -c "ros2 launch shoot_control_ros2 shoot_control.launch.py use_sim_time:=false auto_start:=false mock_clue:=false fast_omni_executor:=true 2>&1 | tee -a /ws/real_logs/control.log" &
-    control_pid=$!
-    pids+=("$control_pid")
-    wait "$control_pid"
+    control_args=()
+    if [[ -n "${SHOOT_CONTROL_ARGS:-}" ]]; then
+        read -r -a control_args <<< "$SHOOT_CONTROL_ARGS"
+    fi
+    ros2 launch shoot_control_ros2 shoot_control.launch.py \
+        use_sim_time:=false auto_start:=false mock_clue:=false fast_omni_executor:=true \
+        "${control_args[@]}" > >(tee -a /ws/real_logs/control.log) 2>&1
 else
     wait_for_active /bt_navigator
     echo "Navigation is active. Press Ctrl+C to stop all modules."
@@ -167,8 +235,17 @@ cleanup() {
 }
 trap cleanup EXIT
 trap "exit 130" INT TERM
-if [[ -e /dev/video0 ]]; then
-  setsid ros2 launch shoot_bringup real_car.launch.py use_hardware:=false use_navigation:=false use_lidar:=false use_camera:=true use_vision:=true use_slam:=false >>/ws/real_logs/vision.log 2>&1 &
+if [[ -e "${VIDEO_DEVICE:-/dev/video0}" ]]; then
+  if [[ "${CAMERA_APPLY_V4L2:-0}" == 1 ]]; then
+    v4l2-ctl -d "${VIDEO_DEVICE:-/dev/video0}" --set-fmt-video=width=640,height=480,pixelformat=MJPG
+    exposure_controls=()
+    [[ -z "${CAMERA_EXPOSURE_AUTO:-}" ]] || exposure_controls+=("exposure_auto=${CAMERA_EXPOSURE_AUTO}")
+    [[ -z "${CAMERA_EXPOSURE_ABSOLUTE:-}" ]] || exposure_controls+=("exposure_absolute=${CAMERA_EXPOSURE_ABSOLUTE}")
+    if ((${#exposure_controls[@]})); then
+      v4l2-ctl -d "${VIDEO_DEVICE:-/dev/video0}" --set-ctrl="$(IFS=,; echo "${exposure_controls[*]}")"
+    fi
+  fi
+  setsid ros2 launch shoot_bringup real_car.launch.py use_hardware:=false use_navigation:=false use_lidar:=false use_camera:=true use_vision:=true use_slam:=false video_device:="${VIDEO_DEVICE:-/dev/video0}" target_tag_size:="${TAG_SIZE:-0.07}" target_processing_rate:="${TARGET_RATE:-15.0}" >>/ws/real_logs/vision.log 2>&1 &
   pids+=("$!")
   setsid ros2 run shoot_bringup web_telemetry_bridge.py >>/ws/real_logs/bridge.log 2>&1 &
   pids+=("$!")
@@ -198,11 +275,11 @@ done'
         container_command=(bash -lc "$container_script" bash "$shoot_port" "$shoot_baud")
         ;;
     control)
-        container_script='mkdir -p /ws/real_logs; exec ros2 launch shoot_control_ros2 shoot_control.launch.py use_sim_time:=false auto_start:=true mock_clue:=false fast_omni_executor:=true 2>&1 | tee -a /ws/real_logs/control.log'
+        container_script='mkdir -p /ws/real_logs; control_args=(); if [[ -n "$SHOOT_CONTROL_ARGS" ]]; then read -r -a control_args <<< "$SHOOT_CONTROL_ARGS"; fi; exec ros2 launch shoot_control_ros2 shoot_control.launch.py use_sim_time:=false auto_start:=true mock_clue:=false fast_omni_executor:=true "${control_args[@]}" 2>&1 | tee -a /ws/real_logs/control.log'
         container_command=(bash -lc "$container_script" bash "$@")
         ;;
     lidar)
-        container_command=(bash -lc 'mkdir -p /ws/real_logs; if ros2 pkg list | grep -Fxq rplidar_ros; then ros2 launch shoot_bringup rplidar_ros2_template.launch.py serial_port:=/dev/rplidar serial_baudrate:=115200; else ros2 launch sllidar_ros2 sllidar_a1_launch.py serial_port:=/dev/rplidar serial_baudrate:=115200; fi 2>&1 | tee -a /ws/real_logs/nav.log')
+        container_command=(bash -lc 'mkdir -p /ws/real_logs; ros2 launch abot_driver_ros2 rplidar_ros2_template.launch.py serial_port:=/dev/rplidar serial_baudrate:=115200 frame_id:=laser_link 2>&1 | tee -a /ws/real_logs/nav.log')
         ;;
     shell)
         container_command=(bash "$@")
@@ -213,11 +290,57 @@ done'
         ;;
 esac
 
-exec docker run --rm -it \
-    --network=host \
-    --ipc=host \
-    --privileged \
-    -v /dev:/dev \
-    -v "$ROOT/real_maps:/ws/real_maps" \
-    -v "$ROOT/real_logs:/ws/real_logs" \
-    "$IMAGE" "${container_command[@]}"
+if existing_state="$(docker inspect --format '{{.State.Running}}' "$container_name" 2>/dev/null)"; then
+    if [[ "$existing_state" == true ]]; then
+        echo "Container $container_name is already running; refusing a second hardware stack." >&2
+        exit 1
+    fi
+    docker rm "$container_name" >/dev/null
+fi
+
+tty_args=(-i)
+if [[ -t 0 ]]; then tty_args=(-it); fi
+docker_args=(
+    --rm "${tty_args[@]}"
+    --name "$container_name"
+    --network=host
+    --ipc=host
+    --privileged
+    -v /dev:/dev
+    -v "$ROOT/real_maps:/ws/real_maps"
+    -v "$ROOT/real_logs:/ws/real_logs"
+    -e "VIDEO_DEVICE=${VIDEO_DEVICE:-/dev/video0}"
+    -e "TAG_SIZE=${TAG_SIZE:-0.07}"
+    -e "TARGET_RATE=${TARGET_RATE:-15.0}"
+    -e "SHOOT_CONTROL_ARGS=${SHOOT_CONTROL_ARGS:-}"
+    -e "CAMERA_APPLY_V4L2=${CAMERA_APPLY_V4L2:-0}"
+    -e "CAMERA_EXPOSURE_AUTO=${CAMERA_EXPOSURE_AUTO:-}"
+    -e "CAMERA_EXPOSURE_ABSOLUTE=${CAMERA_EXPOSURE_ABSOLUTE:-}"
+)
+pulse_socket="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+pulse_socket="$pulse_socket/pulse/native"
+if [[ -S "$pulse_socket" ]]; then
+    docker_args+=(-v "$pulse_socket:/tmp/pulse-native" -e "PULSE_SERVER=unix:/tmp/pulse-native")
+fi
+
+active_containers="$(docker ps -q)"
+if [[ -z "$active_containers" ]]; then
+    shopt -s nullglob
+    stale_shm=(/dev/shm/fastrtps_*)
+    if ((${#stale_shm[@]})); then
+        if ! rm -f -- "${stale_shm[@]}" 2>/dev/null; then
+            docker run --rm --ipc=host --network=none --entrypoint /bin/rm "$IMAGE" \
+                -f -- "${stale_shm[@]}" >/dev/null 2>&1 || true
+        fi
+        echo "Removed ${#stale_shm[@]} stale Fast DDS shared-memory lock file(s)."
+    fi
+    shopt -u nullglob
+fi
+
+container_run_attempted=true
+docker run "${docker_args[@]}" "$IMAGE" "${container_command[@]}" <&0 &
+docker_pid=$!
+run_status=0
+wait "$docker_pid" || run_status=$?
+docker_pid=""
+exit "$run_status"

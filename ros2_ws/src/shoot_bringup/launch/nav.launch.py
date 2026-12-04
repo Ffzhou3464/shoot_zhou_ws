@@ -60,7 +60,10 @@ def generate_launch_description():
             "illumination_preprocess": LaunchConfiguration("illumination_preprocess"),
             "simulation_mode": "true",
             "target_processing_rate": "10.0",
-            "target_camera_info_topic": "/camera/camera_info",
+            # The simulated camera supplies its own intrinsics; the real calibration
+            # is still published separately for hardware runs.
+            "target_camera_info_topic": "/camera/gz_camera_info",
+            "target_tag_size": "0.04921875",
         }.items(),
     )
     rviz = Node(

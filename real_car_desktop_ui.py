@@ -3,11 +3,16 @@
 import json
 import math
 import os
+import queue
+import re
+import threading
 import subprocess
 import sys
 import time
 import urllib.request
 from pathlib import Path
+
+import numpy as np
 
 from PyQt5.QtCore import QProcess, QThread, QTimer, Qt, pyqtSignal
 from PyQt5.QtGui import QColor, QImage, QPainter, QPen, QPixmap, QPolygonF
@@ -25,12 +30,26 @@ class TelemetryWorker(QThread):
     received = pyqtSignal(dict)
 
     def run(self):
+        map_version = None
+        cached_map = None
         while not self.isInterruptionRequested():
             try:
-                with urllib.request.urlopen(BRIDGE + "/api/telemetry", timeout=1.2) as response:
-                    self.received.emit(json.loads(response.read()))
+                url = BRIDGE + "/api/telemetry"
+                if map_version is not None:
+                    url += "?map_version={}".format(map_version)
+                with urllib.request.urlopen(url, timeout=1.2) as response:
+                    data = json.loads(response.read())
+                current_version = data.get("map_version")
+                if current_version is not None and current_version != map_version:
+                    map_version = current_version
+                    cached_map = data.get("map")
+                elif data.get("map") is not None:
+                    cached_map = data["map"]
+                data["map"] = cached_map
+                self.received.emit(data)
             except Exception:
-                self.received.emit({})
+                map_version = None
+                cached_map = None
             self.msleep(500)
 
 
@@ -74,9 +93,31 @@ class MapCanvas(QWidget):
         self.telemetry = {}
         self.zoom = 1.0
         self.center = None
+        self.map_image = None
+        self.map_key = None
         self.setFocusPolicy(Qt.StrongFocus)
 
     def set_telemetry(self, data):
+        grid = data.get("map")
+        if grid:
+            width = int(grid.get("width", 0))
+            height = int(grid.get("height", 0))
+            key = (data.get("map_version"), width, height)
+            if key != self.map_key and width > 0 and height > 0:
+                cells = np.asarray(grid.get("data", []), dtype=np.int16)
+                if cells.size >= width * height:
+                    cells = cells[:width * height].reshape((height, width))
+                    shades = np.where(
+                        cells < 0,
+                        28,
+                        245 - np.clip(cells, 0, 100) * 1.8,
+                    ).astype(np.uint8)
+                    pixels = np.ascontiguousarray(np.flipud(shades))
+                    self.map_image = QImage(
+                        pixels.data, width, height, int(pixels.strides[0]),
+                        QImage.Format_Grayscale8,
+                    ).copy()
+                    self.map_key = key
         self.telemetry = data
         self.update()
 
@@ -103,16 +144,9 @@ class MapCanvas(QWidget):
             return
         w, h, res = int(grid.get("width", 0)), int(grid.get("height", 0)), float(grid.get("resolution", 0.05))
         origin = grid.get("origin") or {"x": 0, "y": 0}
-        cells = grid.get("data", [])
-        if not w or not h or len(cells) < w * h or res <= 0:
+        if not w or not h or res <= 0 or self.map_image is None:
             return
-        image = QImage(w, h, QImage.Format_RGB32)
-        for row in range(h):
-            for col in range(w):
-                value = cells[row * w + col]
-                shade = 28 if value < 0 else int(245 - min(100, max(0, value)) * 1.8)
-                image.setPixelColor(col, h - 1 - row, QColor(shade, shade, shade))
-        image = image.scaled(w, h, Qt.IgnoreAspectRatio, Qt.FastTransformation)
+        image = self.map_image
         world_w, world_h = w * res, h * res
         scale = min((self.width() - 40) / world_w, (self.height() - 40) / world_h) * self.zoom
         pxw, pxh = world_w * scale, world_h * scale
@@ -169,6 +203,19 @@ class CrosshairCamera(QLabel):
 
 class MainWindow(QMainWindow):
     MODE_NAMES = {"race": "一键跑全程", "slam": "一键建图", "shoot": "射击测试", "imu": "IMU 60s 校准"}
+    FAILURE_KEYWORDS = {
+        "底盘": ("abot_base_driver", "base_driver", "/dev/abot"),
+        "底盘串口": ("abot_base_driver", "base_driver", "/dev/abot"),
+        "IMU 已校准": ("abot_imu_filter", "imu_filter", "imu"),
+        "IMU": ("abot_imu_filter", "imu_filter", "imu"),
+        "A1 雷达": ("rplidar", "sllidar", "/dev/rplidar"),
+        "相机": ("v4l2_camera", "/dev/video", "camera"),
+        "Nav2": ("nav2", "bt_navigator", "controller_server", "planner_server", "lifecycle_manager"),
+        "SLAM": ("slam_toolbox", "async_slam_toolbox_node"),
+        "视觉": ("shoot_target_detector", "shoot_clue_detection"),
+        "主控": ("shoot_control", "competition_node"),
+        "射击串口": ("abot_shoot_driver", "/dev/shoot", "shooter"),
+    }
 
     def __init__(self, mode):
         super().__init__()
@@ -178,7 +225,10 @@ class MainWindow(QMainWindow):
         self.process = None
         self.action_mode = None
         self.log_offsets = {}
+        self.log_cache = {}
         self.log_widgets = {}
+        self.container_stop_thread = None
+        self.container_stop_messages = queue.Queue()
         self.readiness_text = ""
         self.auto_start_pending = False
         self.calibration_started_at = None
@@ -194,6 +244,8 @@ class MainWindow(QMainWindow):
         self.status_label.setObjectName("status")
         layout.addWidget(self.status_label)
         self.node_status_layout = QHBoxLayout()
+        self.node_badges = {}
+        self.node_status_stretch_added = False
         layout.addLayout(self.node_status_layout)
         self.buttons = {}
         self.add_action_buttons(layout)
@@ -330,52 +382,121 @@ class MainWindow(QMainWindow):
         text = {"ready": "就绪", "running": "运行中/待确认", "offline": "离线", "unknown": "等待"}[state]
         return f"<span style='color:{colors[state]}'>●</span> {label} {text}"
 
+    @staticmethod
+    def log_has_failure(text, module_name):
+        keywords = MainWindow.FAILURE_KEYWORDS.get(module_name, ())
+        for line in (text or "").splitlines():
+            lowered = line.lower()
+            if not any(keyword in lowered for keyword in keywords):
+                continue
+            if (
+                "[fatal]" in lowered
+                or "process has died" in lowered
+                or re.search(r"\bexit code\s*[1-9]\d*\b", lowered)
+            ):
+                return True
+            serial_initialization_failure = (
+                "serial" in lowered
+                and any(word in lowered for word in ("fail", "failure", "error", "unable", "cannot", "could not"))
+                and any(word in lowered for word in ("open", "initializ", "initialis"))
+            )
+            if serial_initialization_failure:
+                return True
+        return False
+
     def refresh_status_and_logs(self):
+        self._drain_container_stop_messages()
         process_active = self.process is not None and self.process.state() != QProcess.NotRunning
         docker_state = self.badge("Docker", "ready" if self.docker_ok else "offline")
         if self.ui_mode == "race":
             hardware = self.log_text("hardware.log")
             nav = self.log_text("nav.log")
             vision = self.log_text("vision.log")
+            control = self.log_text("control.log")
             modules = [
-                ("底盘", process_active and Path("/dev/abot").exists(), process_active and "abot_base_driver" in hardware),
-                ("IMU 已校准", (ROOT / "real_maps/imu_calibration.yaml").is_file(), process_active and "abot_imu_filter" in hardware),
-                ("A1 雷达", process_active and Path("/dev/rplidar").exists(), process_active and "rplidar_node" in nav),
-                ("相机", process_active and Path("/dev/video0").exists(), process_active and "v4l2_camera" in vision),
-                ("Nav2", process_active, process_active and "bt_navigator is active" in self.readiness_text),
-                ("视觉", process_active, process_active and ("shoot_target_detector" in vision or "shoot_clue_detection" in vision)),
-                ("地图 field_map", (ROOT / "real_maps/field_map.yaml").is_file(), (ROOT / "real_maps/field_map.yaml").is_file()),
+                ("底盘", process_active and Path("/dev/abot").exists(),
+                 process_active and "abot_base_driver" in hardware, hardware),
+                ("IMU 已校准", (ROOT / "real_maps/imu_calibration.yaml").is_file(),
+                 process_active and "abot_imu_filter" in hardware, hardware),
+                ("A1 雷达", process_active and Path("/dev/rplidar").exists(),
+                 process_active and ("rplidar_node" in nav or "sllidar_node" in nav), nav),
+                ("相机", process_active and Path(os.environ.get("VIDEO_DEVICE", "/dev/video0")).exists(),
+                 process_active and "v4l2_camera" in vision, vision),
+                ("Nav2", process_active, process_active and "bt_navigator is active" in self.readiness_text,
+                 nav + self.readiness_text),
+                ("视觉", process_active,
+                 process_active and ("shoot_target_detector" in vision or "shoot_clue_detection" in vision), vision),
+                ("主控", process_active, process_active and "shoot_control" in control, control),
+                ("地图 field_map", (ROOT / "real_maps/field_map.yaml").is_file(),
+                 (ROOT / "real_maps/field_map.yaml").is_file(), ""),
             ]
         elif self.ui_mode == "slam":
             hardware, nav = self.log_text("hardware.log"), self.log_text("nav.log")
-            modules = [("底盘", process_active and Path("/dev/abot").exists(), process_active and "abot_base_driver" in hardware),
-                       ("IMU", (ROOT / "real_maps/imu_calibration.yaml").is_file(), process_active and "abot_imu_filter" in hardware),
-                       ("A1 雷达", process_active and Path("/dev/rplidar").exists(), process_active and "rplidar_node" in nav),
-                       ("SLAM", process_active, process_active and "slam_toolbox is active" in self.readiness_text)]
+            modules = [
+                ("底盘", process_active and Path("/dev/abot").exists(),
+                 process_active and "abot_base_driver" in hardware, hardware),
+                ("IMU", (ROOT / "real_maps/imu_calibration.yaml").is_file(),
+                 process_active and "abot_imu_filter" in hardware, hardware),
+                ("A1 雷达", process_active and Path("/dev/rplidar").exists(),
+                 process_active and ("rplidar_node" in nav or "sllidar_node" in nav), nav),
+                ("SLAM", process_active, process_active and "slam_toolbox is active" in self.readiness_text,
+                 nav + self.readiness_text),
+            ]
         elif self.ui_mode == "shoot":
             shooter = self.log_text("control.log")
             vision = self.log_text("vision.log")
-            modules = [("射击串口", process_active and Path("/dev/shoot").exists(), process_active and ("abot_shoot_driver" in shooter or "Shooter ready" in self.readiness_text)),
-                       ("相机", process_active and Path("/dev/video0").exists(), process_active and "v4l2_camera" in vision)]
+            modules = [
+                ("射击串口", process_active and Path("/dev/shoot").exists(),
+                 process_active and ("abot_shoot_driver" in shooter or "Shooter ready" in self.readiness_text),
+                 shooter + self.readiness_text),
+                ("相机", process_active and Path(os.environ.get("VIDEO_DEVICE", "/dev/video0")).exists(),
+                 process_active and "v4l2_camera" in vision, vision),
+            ]
         else:
-            modules = [("底盘串口", process_active and Path("/dev/abot").exists(), process_active and "abot_base_driver" in self.log_text("hardware.log")),
-                       ("校准文件", (ROOT / "real_maps/imu_calibration.yaml").is_file(), (ROOT / "real_maps/imu_calibration.yaml").is_file())]
-        while self.node_status_layout.count():
-            item = self.node_status_layout.takeAt(0)
-            widget = item.widget()
-            if widget:
-                widget.deleteLater()
-        labels = [docker_state]
-        for name, present, ready in modules:
-            state = "ready" if ready else "running" if process_active and present else "offline" if not present else "unknown"
-            labels.append(self.badge(name, state))
-        for text in labels:
-            label = QLabel(text)
-            label.setProperty("class", "node")
-            self.node_status_layout.addWidget(label)
-        self.node_status_layout.addStretch(1)
-        self.status_label.setText("Docker 权限正常" if self.docker_ok else f"Docker 权限/服务不可用：{self.docker_error or 'docker info 失败'}")
-        self.status_label.setStyleSheet("background:#153528;border:1px solid #2c8b65;padding:8px;color:#86edb6" if self.docker_ok else "background:#4b2028;border:1px solid #d94a5c;padding:8px;color:#ffdce0")
+            hardware = self.log_text("hardware.log")
+            modules = [
+                ("底盘串口", process_active and Path("/dev/abot").exists(),
+                 process_active and "abot_base_driver" in hardware, hardware),
+                ("校准文件", (ROOT / "real_maps/imu_calibration.yaml").is_file(),
+                 (ROOT / "real_maps/imu_calibration.yaml").is_file(), ""),
+            ]
+        labels = [("Docker", docker_state)]
+        for name, present, ready, log_content in modules:
+            failed = self.log_has_failure(log_content, name)
+            state = "offline" if failed else "ready" if ready else "running" if process_active and present else "offline" if not present else "unknown"
+            labels.append((name, self.badge(name, state)))
+        for name, text in labels:
+            label = self.node_badges.get(name)
+            if label is None:
+                label = QLabel()
+                label.setProperty("class", "node")
+                self.node_badges[name] = label
+                self.node_status_layout.addWidget(label)
+            if label.text() != text:
+                label.setText(text)
+        if not self.node_status_stretch_added:
+            self.node_status_layout.addStretch(1)
+            self.node_status_stretch_added = True
+
+        missing_calibration = (
+            self.ui_mode in ("race", "slam")
+            and not (ROOT / "real_maps/imu_calibration.yaml").is_file()
+        )
+        status_parts = [
+            "Docker 权限正常" if self.docker_ok
+            else f"Docker 权限/服务不可用：{self.docker_error or 'docker info 失败'}"
+        ]
+        if missing_calibration:
+            status_parts.append(
+                "⚠ 未找到 real_maps/imu_calibration.yaml；IMU 可能启动 60 秒静止校准并造成数据断流"
+            )
+        self.status_label.setText("　｜　".join(status_parts))
+        if not self.docker_ok:
+            self.status_label.setStyleSheet("background:#4b2028;border:1px solid #d94a5c;padding:8px;color:#ffdce0")
+        elif missing_calibration:
+            self.status_label.setStyleSheet("background:#5a3d12;border:1px solid #d99b2b;padding:8px;color:#ffe4a3")
+        else:
+            self.status_label.setStyleSheet("background:#153528;border:1px solid #2c8b65;padding:8px;color:#86edb6")
 
         if self.ui_mode == "imu" and self.calibration_started_at is not None:
             elapsed = min(60, int(time.monotonic() - self.calibration_started_at))
@@ -396,7 +517,10 @@ class MainWindow(QMainWindow):
                     if chunk:
                         widget.appendPlainText(chunk.rstrip("\n"))
                         widget.verticalScrollBar().setValue(widget.verticalScrollBar().maximum())
-                        if self.ui_mode == "imu" and "Starting a 60-second static IMU calibration" in chunk:
+                        if self.ui_mode == "imu" and (
+                            "Starting a 60-second static IMU calibration" in chunk
+                            or "Static IMU calibration is active" in chunk
+                        ):
                             self.calibration_started_at = time.monotonic()
                         if self.ui_mode == "imu" and "60-second Welford calibration complete" in chunk:
                             self.progress.setValue(60)
@@ -405,10 +529,32 @@ class MainWindow(QMainWindow):
                 pass
 
     def log_text(self, logfile):
+        path = ROOT / "real_logs" / logfile
         try:
-            return (ROOT / "real_logs" / logfile).read_text(encoding="utf-8", errors="replace")
+            stat = path.stat()
         except FileNotFoundError:
+            self.log_cache.pop(logfile, None)
             return ""
+        key = (stat.st_size, stat.st_mtime_ns)
+        cached = self.log_cache.get(logfile)
+        if cached and cached["key"] == key:
+            return cached["text"]
+        offset = 0 if cached is None else cached["offset"]
+        content = "" if cached is None else cached["text"]
+        if stat.st_size < offset or (stat.st_size == offset and cached and stat.st_mtime_ns != cached["key"][1]):
+            offset = max(0, stat.st_size - 262144)
+            content = ""
+        with path.open("r", encoding="utf-8", errors="replace") as stream:
+            stream.seek(offset)
+            chunk = stream.read()
+            offset = stream.tell()
+        content = (content + chunk)[-262144:]
+        self.log_cache[logfile] = {
+            "key": key,
+            "offset": offset,
+            "text": content,
+        }
+        return content
 
     def append_log(self, text):
         name = {"race": "主控", "slam": "雷达/SLAM", "shoot": "主控/射击", "imu": "校准日志"}[self.ui_mode]
@@ -423,18 +569,56 @@ class MainWindow(QMainWindow):
     def show_frame(self, jpeg):
         image = QImage.fromData(jpeg, "JPEG")
         if not image.isNull():
-            self.camera.setPixmap(QPixmap.fromImage(image).scaled(self.camera.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
+            self.camera.setPixmap(QPixmap.fromImage(image).scaled(self.camera.size(), Qt.KeepAspectRatio, Qt.FastTransformation))
+
+    def _prepare_logs_for_start(self):
+        name = os.environ.get("SHOOT_ZHOU_CONTAINER_NAME", "shoot_zhou_real_active")
+        try:
+            state = subprocess.run(
+                ["docker", "inspect", "--format", "{{.State.Running}}", name],
+                capture_output=True, text=True, timeout=3, check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            self.append_log(f"无法确认命名容器状态，未清空旧日志：{exc}")
+            return False
+        missing = any(marker in state.stderr.lower() for marker in ("no such object", "no such container"))
+        if state.returncode == 0 and state.stdout.strip().lower() == "true":
+            self.append_log(f"容器 {name} 正在运行；未清空日志，也未启动重复任务。")
+            return False
+        if state.returncode != 0 and not missing:
+            self.append_log(f"无法确认命名容器状态，未清空旧日志：{state.stderr.strip()}")
+            return False
+
+        for widget, _logfile in self.log_widgets.values():
+            widget.clear()
+        log_dir = ROOT / "real_logs"
+        try:
+            for logfile in log_dir.glob("*.log"):
+                if logfile.is_file():
+                    with logfile.open("w", encoding="utf-8"):
+                        pass
+        except OSError as exc:
+            self.append_log(f"清理本轮旧日志失败，任务未启动：{exc}")
+            return False
+        self.log_offsets = {logfile: 0 for _widget, logfile in self.log_widgets.values()}
+        self.log_cache.clear()
+        return True
 
     def start_action(self, action):
         if self.process and self.process.state() != QProcess.NotRunning:
             self.append_log("已有任务运行，请先急停。")
             return
+        self.readiness_text = ""
+        self.auto_start_pending = False
+        self.docker_ok, self.docker_error = self.check_docker()
         if not self.docker_ok:
             self.append_log("docker info 未通过；请先在终端配置 Docker daemon 权限，再启动任务。")
             return
         program = "/usr/bin/script"
         if not Path(program).exists():
             self.append_log("缺少 /usr/bin/script（util-linux），无法连接交互式 Docker 输入。")
+            return
+        if not self._prepare_logs_for_start():
             return
         run_action = {"race": "start", "slam": "slam", "shoot": "shoot", "imu": "imu-cal"}[self.ui_mode]
         command = f"./docker/run_real_car.sh {run_action}"
@@ -513,15 +697,133 @@ class MainWindow(QMainWindow):
                     self.append_log("已请求停止建图并保存 field_map.yaml。")
                 else:
                     self.append_log("已发送急停/清理信号。")
-                QTimer.singleShot(2500, self._force_stop_if_needed)
+                timeout_ms = 15000 if key == "save-stop" else 3000
+                QTimer.singleShot(
+                    timeout_ms,
+                    self._force_stop_if_needed,
+                )
             else:
-                self.append_log("当前没有运行中的任务。")
+                self._stop_named_container(stop_timeout=15 if key == "save-stop" else 2)
+                self.append_log("当前没有前台任务；已检查命名容器。")
+
+    def _drain_container_stop_messages(self):
+        while True:
+            try:
+                message = self.container_stop_messages.get_nowait()
+            except queue.Empty:
+                return
+            self.append_log(message)
+
+    def _stop_named_container(self, minimal_blocking=False, stop_timeout=2):
+        name = os.environ.get("SHOOT_ZHOU_CONTAINER_NAME", "shoot_zhou_real_active")
+        if minimal_blocking:
+            try:
+                state = subprocess.run(
+                    ["docker", "inspect", "--format", "{{.State.Running}}", name],
+                    capture_output=True, text=True, timeout=0.8, check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                self.append_log(f"关闭时无法检查容器 {name}：{exc}")
+                return
+            missing = any(marker in state.stderr.lower() for marker in ("no such object", "no such container"))
+            if state.returncode != 0:
+                if not missing:
+                    self.append_log(f"关闭时无法检查容器 {name}：{state.stderr.strip()}")
+                return
+            if state.stdout.strip().lower() == "true":
+                try:
+                    stopped = subprocess.run(
+                        ["docker", "stop", "-t", str(stop_timeout), name],
+                        capture_output=True, text=True, timeout=stop_timeout + 0.5, check=False,
+                    )
+                    if stopped.returncode != 0:
+                        subprocess.run(
+                            ["docker", "kill", name], capture_output=True, text=True,
+                            timeout=0.8, check=False,
+                        )
+                except (OSError, subprocess.TimeoutExpired):
+                    try:
+                        subprocess.run(
+                            ["docker", "kill", name], capture_output=True, text=True,
+                            timeout=0.8, check=False,
+                        )
+                    except (OSError, subprocess.TimeoutExpired) as exc:
+                        self.append_log(f"关闭时无法强制停止容器 {name}：{exc}")
+            try:
+                subprocess.run(
+                    ["docker", "rm", name], capture_output=True, text=True,
+                    timeout=0.8, check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                self.append_log(f"关闭时无法清理容器 {name}：{exc}")
+            return
+
+        if self.container_stop_thread and self.container_stop_thread.is_alive():
+            return
+        messages = self.container_stop_messages
+
+        def stop_container():
+            def run(args, timeout):
+                try:
+                    return subprocess.run(args, capture_output=True, text=True, timeout=timeout, check=False)
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    messages.put(f"容器清理命令失败：{exc}")
+                    return None
+
+            inspect_args = ["docker", "inspect", "--format", "{{.State.Running}}", name]
+            state = run(inspect_args, 2.0)
+            if state is None:
+                return
+            missing = any(marker in state.stderr.lower() for marker in ("no such object", "no such container"))
+            if state.returncode != 0:
+                if not missing:
+                    messages.put(f"无法检查 Docker 容器 {name}：{state.stderr.strip()}")
+                return
+            if state.stdout.strip().lower() == "true":
+                stopped = run(
+                    ["docker", "stop", "-t", str(stop_timeout), name],
+                    float(stop_timeout) + 1.5,
+                )
+                state = run(inspect_args, 2.0)
+                if state is None:
+                    return
+                if state.returncode == 0 and state.stdout.strip().lower() == "true":
+                    killed = run(["docker", "kill", name], 2.0)
+                    if killed is None or killed.returncode != 0:
+                        messages.put(f"docker kill 未能清理容器 {name}。")
+                        return
+                elif state.returncode != 0 and not any(
+                    marker in state.stderr.lower() for marker in ("no such object", "no such container")
+                ):
+                    messages.put(f"无法复核 Docker 容器 {name}：{state.stderr.strip()}")
+                    return
+                if stopped is None:
+                    return
+            removed = run(["docker", "rm", name], 2.0)
+            if removed is None:
+                return
+            if removed.returncode != 0 and not any(
+                marker in removed.stderr.lower() for marker in ("no such object", "no such container")
+            ):
+                messages.put(f"docker rm 未能清理容器 {name}：{removed.stderr.strip()}")
+            else:
+                messages.put(f"命名容器 {name} 已停止并清理。")
+
+        self.container_stop_thread = threading.Thread(target=stop_container, daemon=True)
+        self.container_stop_thread.start()
 
     def _force_stop_if_needed(self):
         if self.process and self.process.state() != QProcess.NotRunning:
-            self.append_log("等待清理超时，向任务进程发送终止信号。")
+            self.append_log("停止等待超时，开始停止命名 Docker 容器。")
+        self._stop_named_container()
+        if self.process and self.process.state() != QProcess.NotRunning:
             self.process.terminate()
-            QTimer.singleShot(1500, lambda: self.process.kill() if self.process and self.process.state() != QProcess.NotRunning else None)
+            QTimer.singleShot(
+                1500,
+                lambda: self.process.kill()
+                if self.process and self.process.state() != QProcess.NotRunning
+                else None,
+            )
 
     def closeEvent(self, event):
         if hasattr(self, "telemetry"):
@@ -533,8 +835,14 @@ class MainWindow(QMainWindow):
         if self.process and self.process.state() != QProcess.NotRunning:
             self.send_input(b"\x03")
             self.process.waitForFinished(2500)
+        self._stop_named_container(minimal_blocking=True)
+        if self.process and self.process.state() != QProcess.NotRunning:
+            self.process.waitForFinished(1500)
             if self.process.state() != QProcess.NotRunning:
                 self.process.terminate()
+                self.process.waitForFinished(1000)
+            if self.process.state() != QProcess.NotRunning:
+                self.process.kill()
                 self.process.waitForFinished(1000)
         event.accept()
 

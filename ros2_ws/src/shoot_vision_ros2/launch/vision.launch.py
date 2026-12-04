@@ -24,6 +24,7 @@ def generate_launch_description():
         DeclareLaunchArgument("simulation_mode", default_value="false"),
         DeclareLaunchArgument("target_processing_rate", default_value="5.0"),
         DeclareLaunchArgument("target_camera_info_topic", default_value="/camera/camera_info"),
+        DeclareLaunchArgument("target_tag_size", default_value="0.07"),
         Node(
             package="shoot_vision_ros2",
             executable="camera_info_calibrator.py",
@@ -67,6 +68,9 @@ def generate_launch_description():
                     LaunchConfiguration("target_processing_rate"), value_type=float
                 ),
                 "camera_info_topic": LaunchConfiguration("target_camera_info_topic"),
+                "tag_size": ParameterValue(
+                    LaunchConfiguration("target_tag_size"), value_type=float
+                ),
             }],
             condition=IfCondition(LaunchConfiguration("target_detection")),
         ),

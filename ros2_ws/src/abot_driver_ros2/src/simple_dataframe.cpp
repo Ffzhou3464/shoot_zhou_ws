@@ -79,20 +79,20 @@ bool SimpleDataframe::write_frame(uint8_t id, const uint8_t * data, size_t lengt
   if (fd_ < 0 || id >= ID_MESSAGE_MAX || length > 255 || (length > 0 && data == nullptr)) {
     return false;
   }
-  std::vector<uint8_t> packet;
-  packet.reserve(length + 4);
-  packet.push_back(0x5A);
-  packet.push_back(id);
-  packet.push_back(static_cast<uint8_t>(length));
+  std::array<uint8_t, 260> packet{};
+  size_t packet_size = 0;
+  packet[packet_size++] = 0x5A;
+  packet[packet_size++] = id;
+  packet[packet_size++] = static_cast<uint8_t>(length);
   uint8_t checksum = static_cast<uint8_t>(0x5A + id + length);
   for (size_t index = 0; index < length; ++index) {
-    packet.push_back(data[index]);
+    packet[packet_size++] = data[index];
     checksum = static_cast<uint8_t>(checksum + data[index]);
   }
-  packet.push_back(checksum);
+  packet[packet_size++] = checksum;
   size_t written = 0;
-  while (written < packet.size()) {
-    const auto result = ::write(fd_, packet.data() + written, packet.size() - written);
+  while (written < packet_size) {
+    const auto result = ::write(fd_, packet.data() + written, packet_size - written);
     if (result < 0 && errno == EINTR) {
       continue;
     }
@@ -104,22 +104,29 @@ bool SimpleDataframe::write_frame(uint8_t id, const uint8_t * data, size_t lengt
   return true;
 }
 
+bool SimpleDataframe::flush()
+{
+  return fd_ >= 0 && tcflush(fd_, TCIOFLUSH) == 0;
+}
+
 bool SimpleDataframe::transact(
   uint8_t id, const uint8_t * data, size_t length, Frame & response, int timeout_ms)
 {
-  return write_frame(id, data, length) && read_frame(response, timeout_ms);
+  return write_frame(id, data, length) && read_frame(id, response, timeout_ms);
 }
 
-bool SimpleDataframe::read_frame(Frame & response, int timeout_ms)
+bool SimpleDataframe::read_frame(uint8_t expected_id, Frame & response, int timeout_ms)
 {
-  if (fd_ < 0) {
+  if (fd_ < 0 || expected_id >= ID_MESSAGE_MAX || timeout_ms <= 0) {
     return false;
   }
   enum class State { Head, Id, Length, Data, Check };
   State state = State::Head;
   uint8_t checksum = 0;
+  uint8_t frame_id = 0;
   size_t expected = 0;
-  std::vector<uint8_t> payload;
+  size_t received = 0;
+  response.payload_size = 0;
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
   std::array<uint8_t, 512> buffer{};
   while (std::chrono::steady_clock::now() < deadline) {
@@ -146,13 +153,13 @@ bool SimpleDataframe::read_frame(Frame & response, int timeout_ms)
         case State::Head:
           if (byte == 0x5A) {
             checksum = byte;
-            payload.clear();
+            received = 0;
             state = State::Id;
           }
           break;
         case State::Id:
           if (byte < ID_MESSAGE_MAX) {
-            response.id = byte;
+            frame_id = byte;
             checksum = static_cast<uint8_t>(checksum + byte);
             state = State::Length;
           } else {
@@ -165,16 +172,17 @@ bool SimpleDataframe::read_frame(Frame & response, int timeout_ms)
           state = expected == 0 ? State::Check : State::Data;
           break;
         case State::Data:
-          payload.push_back(byte);
+          response.payload[received++] = byte;
           checksum = static_cast<uint8_t>(checksum + byte);
-          if (payload.size() >= expected) {
+          if (received == expected) {
             state = State::Check;
           }
           break;
         case State::Check:
           state = State::Head;
-          if (checksum == byte) {
-            response.payload = std::move(payload);
+          if (checksum == byte && frame_id == expected_id) {
+            response.id = frame_id;
+            response.payload_size = expected;
             return true;
           }
           break;

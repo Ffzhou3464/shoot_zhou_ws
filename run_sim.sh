@@ -16,23 +16,47 @@ if [[ $# -gt 1 ]]; then
     exit 2
 fi
 
+set +u
 source /opt/ros/jazzy/setup.bash
 source "$ROOT/ros2_ws/install/setup.bash"
+set -u
 
 bringup_pid=
+control_pid=
+stop_child() {
+    local pid="$1"
+    [[ -n "$pid" ]] || return 0
+    kill -0 -- "-$pid" 2>/dev/null || return 0
+    kill -INT "$pid" 2>/dev/null || true
+    for _ in {1..100}; do
+        kill -0 -- "-$pid" 2>/dev/null || break
+        sleep 0.2
+    done
+    if kill -0 -- "-$pid" 2>/dev/null; then
+        kill -TERM -- "-$pid" 2>/dev/null || true
+        for _ in {1..25}; do
+            kill -0 -- "-$pid" 2>/dev/null || break
+            sleep 0.2
+        done
+    fi
+    if kill -0 -- "-$pid" 2>/dev/null; then
+        kill -KILL -- "-$pid" 2>/dev/null || true
+    fi
+    wait "$pid" 2>/dev/null || true
+}
 cleanup() {
     status=$?
     trap - EXIT INT TERM
-    if [[ -n "$bringup_pid" ]] && kill -0 -- "-$bringup_pid" 2>/dev/null; then
-        kill -INT -- "-$bringup_pid" 2>/dev/null || true
-        wait "$bringup_pid" || true
-    fi
+    stop_child "$control_pid"
+    stop_child "$bringup_pid"
     exit "$status"
 }
 trap cleanup EXIT
-trap "exit 130" INT TERM
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
-setsid ros2 launch shoot_bringup nav.launch.py \
+setsid python3 -c 'import os,signal,sys; signal.signal(signal.SIGINT, signal.SIG_DFL); signal.signal(signal.SIGTERM, signal.SIG_DFL); os.execvp("ros2", ["ros2", "launch"] + sys.argv[1:])' \
+    shoot_bringup nav.launch.py \
     "headless:=$headless" rviz:=false render_engine:=ogre \
     scan_source:=map realistic_sim:=false &
 bringup_pid=$!
@@ -55,5 +79,10 @@ if [[ "$state" != active* ]]; then
     exit 1
 fi
 
-ros2 launch shoot_control_ros2 shoot_control.launch.py \
-    use_sim_time:=true auto_start:=false mock_clue:=false fast_omni_executor:=true
+setsid python3 -c 'import os,signal,sys; signal.signal(signal.SIGINT, signal.SIG_DFL); signal.signal(signal.SIGTERM, signal.SIG_DFL); os.execvp("ros2", ["ros2", "launch"] + sys.argv[1:])' \
+    shoot_control_ros2 shoot_control.launch.py \
+    use_sim_time:=true auto_start:=false mock_clue:=false fast_omni_executor:=true \
+    rotating_y_high:=-0.24 <&0 &
+control_pid=$!
+wait "$control_pid"
+control_pid=

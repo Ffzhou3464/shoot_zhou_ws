@@ -1,0 +1,7 @@
+# Device-specific template: replace each serial token with ID_SERIAL_SHORT
+# reported by: udevadm info --query=property --name=/dev/ttyUSB<N>.
+# Install with administrator privileges, then reload udev rules.
+# Keep each serial value unique; these placeholders are not real device IDs.
+# SUBSYSTEM=="tty", ENV{ID_SERIAL_SHORT}=="REPLACE_BASE_SERIAL_SHORT", MODE="0660", GROUP="dialout", SYMLINK+="abot"
+# SUBSYSTEM=="tty", ENV{ID_SERIAL_SHORT}=="REPLACE_SHOOT_SERIAL_SHORT", MODE="0660", GROUP="dialout", SYMLINK+="shoot"
+# SUBSYSTEM=="tty", ENV{ID_SERIAL_SHORT}=="REPLACE_RPLIDAR_SERIAL_SHORT", MODE="0660", GROUP="dialout", SYMLINK+="rplidar"

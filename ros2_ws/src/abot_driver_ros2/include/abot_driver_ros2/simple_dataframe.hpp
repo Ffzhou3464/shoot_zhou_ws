@@ -1,9 +1,9 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <string>
-#include <vector>
 
 namespace abot_driver_ros2
 {
@@ -77,7 +77,8 @@ static_assert(sizeof(RobotFirmware) == 32, "simple_dataframe firmware size chang
 struct Frame
 {
   uint8_t id{0};
-  std::vector<uint8_t> payload;
+  std::array<uint8_t, 255> payload{};
+  size_t payload_size{0};
 };
 
 class SimpleDataframe
@@ -95,10 +96,11 @@ public:
     return transact(id, nullptr, 0, response, timeout_ms);
   }
   bool write_frame(uint8_t id, const uint8_t * data, size_t length);
+  bool flush();
   bool is_open() const { return fd_ >= 0; }
 
 private:
-  bool read_frame(Frame & response, int timeout_ms);
+  bool read_frame(uint8_t expected_id, Frame & response, int timeout_ms);
   int fd_{-1};
 };
 

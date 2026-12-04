@@ -16,6 +16,37 @@ def generate_launch_description():
         if Path("/ws/real_maps").is_dir()
         else str(Path.home() / ".ros" / "imu_calibration.yaml")
     )
+    model_share = Path(get_package_share_directory("abot_model"))
+    urdf_file = model_share / "urdf" / "abot_model.urdf"
+    robot_state_publisher = Node(
+        package="robot_state_publisher",
+        executable="robot_state_publisher",
+        name="robot_state_publisher",
+        parameters=[{
+            "robot_description": urdf_file.read_text(encoding="utf-8-sig"),
+            "use_sim_time": False,
+        }],
+        output="screen",
+    )
+    joint_state_publisher = Node(
+        package="joint_state_publisher",
+        executable="joint_state_publisher",
+        name="joint_state_publisher",
+        parameters=[{"use_sim_time": False}],
+        output="screen",
+    )
+    camera_optical_tf = Node(
+        package="tf2_ros",
+        executable="static_transform_publisher",
+        name="camera_optical_frame_publisher",
+        arguments=[
+            "--x", "0.08", "--y", "0", "--z", "0",
+            "--roll", "-1.57079632679", "--pitch", "0", "--yaw", "-1.57079632679",
+            "--frame-id", "camera_link", "--child-frame-id", "camera_optical_frame",
+        ],
+        parameters=[{"use_sim_time": False}],
+        output="screen",
+    )
     return LaunchDescription([
         DeclareLaunchArgument("base_port", default_value="/dev/abot"),
         DeclareLaunchArgument("shoot_port", default_value="/dev/shoot"),
@@ -23,6 +54,9 @@ def generate_launch_description():
         DeclareLaunchArgument("imu_calibration_file", default_value=calibration_file),
         DeclareLaunchArgument("use_shooter", default_value="true"),
         DeclareLaunchArgument("use_ekf", default_value="true"),
+        robot_state_publisher,
+        joint_state_publisher,
+        camera_optical_tf,
         Node(
             package="abot_driver_ros2",
             executable="abot_base_driver",

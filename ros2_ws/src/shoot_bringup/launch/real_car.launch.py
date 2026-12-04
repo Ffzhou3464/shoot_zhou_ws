@@ -1,10 +1,11 @@
 from pathlib import Path
 
-from ament_index_python.packages import get_package_share_directory
+from ament_index_python.packages import get_package_share_directory, get_packages_with_prefixes
 from launch import LaunchDescription
 from launch.actions import (
     DeclareLaunchArgument,
     IncludeLaunchDescription,
+    OpaqueFunction,
     SetEnvironmentVariable,
 )
 from launch.conditions import IfCondition
@@ -32,19 +33,36 @@ def generate_launch_description():
         }.items(),
         condition=IfCondition(LaunchConfiguration("use_hardware")),
     )
-    navigation = IncludeLaunchDescription(
-        PythonLaunchDescriptionSource(str(nav2_share / "launch" / "bringup_launch.py")),
-        launch_arguments={
-            "map": LaunchConfiguration("map"),
-            "params_file": str(bringup_share / "config" / "nav2_params_real.yaml"),
-            "slam_params_file": str(bringup_share / "config" / "slam_toolbox.yaml"),
-            "use_sim_time": "false",
-            "slam": LaunchConfiguration("use_slam"),
-            "autostart": "true",
-            "use_composition": "False",
-        }.items(),
-        condition=IfCondition(LaunchConfiguration("use_navigation")),
-    )
+    def build_navigation(context, *args, **kwargs):
+        if LaunchConfiguration("use_navigation").perform(context).lower() != "true":
+            return []
+        if LaunchConfiguration("use_slam").perform(context).lower() == "true":
+            slam_share = Path(get_package_share_directory("slam_toolbox"))
+            slam_launch = slam_share / "launch" / "online_async_launch.py"
+            if not slam_launch.is_file():
+                raise RuntimeError("slam_toolbox online_async_launch.py is missing")
+            return [IncludeLaunchDescription(
+                PythonLaunchDescriptionSource(str(slam_launch)),
+                launch_arguments={
+                    "slam_params_file": str(bringup_share / "config" / "slam_toolbox.yaml"),
+                    "use_sim_time": "false",
+                    "autostart": "true",
+                    "use_lifecycle_manager": "false",
+                }.items(),
+            )]
+        return [IncludeLaunchDescription(
+            PythonLaunchDescriptionSource(str(nav2_share / "launch" / "bringup_launch.py")),
+            launch_arguments={
+                "map": LaunchConfiguration("map"),
+                "params_file": str(bringup_share / "config" / "nav2_params_real.yaml"),
+                "use_sim_time": "false",
+                "slam": "false",
+                "autostart": "true",
+                "use_composition": "False",
+            }.items(),
+        )]
+
+    navigation = OpaqueFunction(function=build_navigation)
     vision = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(str(vision_share / "launch" / "vision.launch.py")),
         launch_arguments={
@@ -53,27 +71,44 @@ def generate_launch_description():
             "target_detection": "true",
             "calibrate_camera_info": "false",
             "simulation_mode": "false",
-            "target_processing_rate": "50.0",
+            "target_processing_rate": LaunchConfiguration("target_processing_rate"),
+            "target_tag_size": LaunchConfiguration("target_tag_size"),
         }.items(),
         condition=IfCondition(LaunchConfiguration("use_vision")),
     )
 
-    lidar = Node(
-        package="rplidar_ros",
-        executable="rplidar_composition",
-        name="rplidar_node",
-        output="screen",
-        parameters=[{
+    def build_lidar(context, *args, **kwargs):
+        if LaunchConfiguration("use_lidar").perform(context).lower() != "true":
+            return []
+        packages = get_packages_with_prefixes()
+        if "rplidar_ros" in packages:
+            package, executable = "rplidar_ros", "rplidar_composition"
+            parameters = {}
+        elif "sllidar_ros2" in packages:
+            package, executable = "sllidar_ros2", "sllidar_node"
+            parameters = {"channel_type": "serial"}
+        else:
+            raise RuntimeError("Neither rplidar_ros nor sllidar_ros2 is installed")
+        parameters.update({
             "serial_port": LaunchConfiguration("serial_port"),
-            "serial_baudrate": ParameterValue(
-                LaunchConfiguration("serial_baudrate"), value_type=int
-            ),
+            "serial_baudrate": ParameterValue(LaunchConfiguration("serial_baudrate"), value_type=int),
             "frame_id": LaunchConfiguration("lidar_frame"),
             "inverted": False,
             "angle_compensate": True,
-        }],
-        condition=IfCondition(LaunchConfiguration("use_lidar")),
-    )
+        })
+        return [Node(
+            package=package,
+            executable=executable,
+            name="rplidar_node" if package == "rplidar_ros" else "sllidar_node",
+            output="screen",
+            parameters=[parameters],
+        )]
+
+    lidar = OpaqueFunction(function=build_lidar)
+    camera_calibration_path = (
+        vision_share / "config" / "camera_calibration.yaml"
+    ).resolve()
+    camera_calibration_url = "file://" + str(camera_calibration_path)
     camera = Node(
         package="v4l2_camera",
         executable="v4l2_camera_node",
@@ -82,6 +117,8 @@ def generate_launch_description():
         parameters=[{
             "video_device": LaunchConfiguration("video_device"),
             "image_size": [640, 480],
+            "camera_name": "usb_cam",
+            "camera_info_url": camera_calibration_url,
         }],
         remappings=[
             ("image_raw", "/camera/image_raw"),
@@ -116,6 +153,8 @@ def generate_launch_description():
         DeclareLaunchArgument("use_camera", default_value="true"),
         DeclareLaunchArgument("video_device", default_value="/dev/video0"),
         DeclareLaunchArgument("use_slam", default_value="false"),
+        DeclareLaunchArgument("target_processing_rate", default_value="15.0"),
+        DeclareLaunchArgument("target_tag_size", default_value="0.07"),
         hardware_launch,
         lidar,
         camera,

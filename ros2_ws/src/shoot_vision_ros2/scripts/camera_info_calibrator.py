@@ -24,7 +24,7 @@ class CameraInfoCalibrator(Node):
             calibration = yaml.safe_load(stream)
         self.width = int(calibration["image_width"])
         self.height = int(calibration["image_height"])
-        self.distortion_model = str(calibration["camera_model"])
+        self.distortion_model = str(calibration.get("distortion_model") or calibration["camera_model"])
         self.distortion = list(calibration["distortion_coefficients"]["data"])
         self.camera_matrix = list(calibration["camera_matrix"]["data"])
         self.rectification = list(calibration["rectification_matrix"]["data"])
@@ -84,9 +84,12 @@ def main(args=None):
     node = CameraInfoCalibrator()
     try:
         rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
     finally:
         node.destroy_node()
-        rclpy.shutdown()
+        if rclpy.ok():
+            rclpy.shutdown()
 
 
 if __name__ == "__main__":

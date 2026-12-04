@@ -7,7 +7,8 @@ import random
 import rclpy
 from nav_msgs.msg import Odometry
 from rclpy.node import Node
-from std_msgs.msg import Bool, Float64MultiArray, String, UInt8, UInt32
+from sensor_msgs.msg import JointState
+from std_msgs.msg import Bool, String, UInt8, UInt32
 
 
 ROBOT_FOOTPRINT = ((0.175, 0.15), (0.175, -0.15), (-0.175, -0.15), (-0.175, 0.15))
@@ -182,20 +183,24 @@ class ShootRequestLogger(Node):
         self.no_entry_violations = 0
         self.no_entry_active = False
         self.min_clearance = math.inf
-        self.target_state = None
-        self.target_state_received_ns = None
+        self.joint_states = {}
         self.selected_target_id = None
         self.finish_reported = False
         self.count_pub = self.create_publisher(UInt32, "/shoot_sim/request_count", 10)
         self.create_subscription(String, "/shoot", self.on_request, 10)
         self.create_subscription(Odometry, "/sim/ground_truth_odom", self.on_truth, 10)
         self.create_subscription(
-            Float64MultiArray, "/shoot_sim/target_state", self.on_target_state, 10
+            JointState, "/shoot_sim/rotating_joint_state",
+            lambda message: self.on_joint_state(message, "rotor_joint"), 10,
+        )
+        self.create_subscription(
+            JointState, "/shoot_sim/moving_joint_state",
+            lambda message: self.on_joint_state(message, "moving_slide"), 10,
         )
         self.create_subscription(UInt8, "/shoot_sim/target_id", self.on_target_id, 10)
         self.create_subscription(Bool, "/shoot_sim/mission_complete", self.on_mission_complete, 10)
         self.get_logger().info(
-            "Simulation hit model ready: truth odom, target joint phase, projectile_speed={:.1f} m/s, "
+            "Simulation hit model ready: truth odom and Gazebo joint states, projectile_speed={:.1f} m/s, "
             "trigger_delay={:.3f}s, collision_monitor={}".format(
                 self.projectile_speed, self.trigger_delay_s, self.check_collisions
             )
@@ -227,11 +232,59 @@ class ShootRequestLogger(Node):
             elif clearance >= 0.02:
                 self.collision_active = False
 
-    def on_target_state(self, message):
-        if len(message.data) < 3:
+    def on_joint_state(self, message, joint_name):
+        stamp_ns = message.header.stamp.sec * 1_000_000_000 + message.header.stamp.nanosec
+        if stamp_ns <= 0 or joint_name not in message.name:
             return
-        self.target_state = tuple(float(value) for value in message.data[:3])
-        self.target_state_received_ns = self.get_clock().now().nanoseconds
+        index = message.name.index(joint_name)
+        if index >= len(message.position):
+            return
+        position = float(message.position[index])
+        previous = self.joint_states.get(joint_name)
+        velocity = None
+        if index < len(message.velocity):
+            velocity = float(message.velocity[index])
+        if previous is not None:
+            previous_position, _previous_velocity, previous_stamp_ns = previous
+            delta_time = (stamp_ns - previous_stamp_ns) / 1e9
+            if delta_time <= 0.0:
+                return
+            if joint_name == "rotor_joint":
+                delta = math.atan2(
+                    math.sin(position - previous_position),
+                    math.cos(position - previous_position),
+                )
+                position = previous_position + delta
+                if velocity is None:
+                    velocity = delta / delta_time
+            elif velocity is None:
+                velocity = (position - previous_position) / delta_time
+        if velocity is None or not math.isfinite(velocity) or not math.isfinite(position):
+            return
+        self.joint_states[joint_name] = (position, velocity, stamp_ns)
+
+    def _fresh_joint_state(self, joint_name):
+        sample = self.joint_states.get(joint_name)
+        if sample is None:
+            return None
+        position, velocity, stamp_ns = sample
+        now_ns = self.get_clock().now().nanoseconds
+        age_ns = now_ns - stamp_ns
+        if age_ns < 0 or age_ns > 250_000_000:
+            return None
+        age = age_ns / 1e9
+        return position + velocity * age, velocity, age, stamp_ns
+
+    def _target_from_joint(self, target_id, stage, base, position):
+        base_x, plane_y = base
+        if stage == "rotating":
+            local_y, local_z = ROTATING_TAGS[target_id]
+            rotated_y = math.cos(position) * local_y - math.sin(position) * local_z
+            rotated_z = math.sin(position) * local_y + math.cos(position) * local_z
+            return base_x + rotated_y, plane_y, 0.26 + rotated_z
+        if stage == "moving":
+            return base_x + position, plane_y, 0.26
+        return base_x, plane_y, 0.26
 
     def on_target_id(self, message):
         self.selected_target_id = int(message.data)
@@ -274,33 +327,6 @@ class ShootRequestLogger(Node):
             return "moving", 2, (1.10, -1.00), 0.26, 0.05
         return None
 
-    def _state_elapsed(self):
-        if self.target_state is None:
-            return None
-        now_ns = self.get_clock().now().nanoseconds
-        age = max(0.0, (now_ns - self.target_state_received_ns) / 1e9)
-        angle, offset, elapsed = self.target_state
-        return angle + self.rotation_speed * age, offset, elapsed + age
-
-    def _target_at(self, target_id, stage, base, elapsed):
-        base_x, plane_y = base
-        if stage == "ring":
-            return base_x, plane_y, 0.26
-        if stage == "rotating":
-            angle = self.target_state[0] + self.rotation_speed * max(
-                0.0, elapsed - self.target_state[2]
-            )
-            local_y, local_z = ROTATING_TAGS[target_id]
-            rotated_y = math.cos(angle) * local_y - math.sin(angle) * local_z
-            rotated_z = math.sin(angle) * local_y + math.cos(angle) * local_z
-            return base_x + rotated_y, plane_y, 0.26 + rotated_z
-        if self.moving_speed == 0.0:
-            offset = 0.0
-        else:
-            phase = self.moving_speed / self.moving_travel * elapsed
-            offset = self.moving_travel * math.sin(phase)
-        return base_x + offset, plane_y, 0.26
-
     def _evaluate_shot(self, target_id):
         if self.truth_pose is None:
             return "truth_pose=UNAVAILABLE"
@@ -308,8 +334,19 @@ class ShootRequestLogger(Node):
         if stage_info is None:
             return "target_id={} status=UNAVAILABLE".format(target_id)
         stage, task_index, target_base, target_z, target_size = stage_info
-        if self.target_state is None:
-            return "target_id={} status=TARGET_STATE_UNAVAILABLE".format(target_id)
+        joint_name = None
+        joint_position = 0.0
+        joint_velocity = 0.0
+        joint_age = 0.0
+        joint_stamp_ns = 0
+        if stage != "ring":
+            joint_name = "rotor_joint" if stage == "rotating" else "moving_slide"
+            joint_sample = self._fresh_joint_state(joint_name)
+            if joint_sample is None:
+                return "target_id={} status=JOINT_STATE_UNAVAILABLE joint={}".format(
+                    target_id, joint_name
+                )
+            joint_position, joint_velocity, joint_age, joint_stamp_ns = joint_sample
 
         x, y, _body_z, yaw = self.truth_pose
         center_x, center_y = body_center(x, y, yaw)
@@ -318,8 +355,9 @@ class ShootRequestLogger(Node):
         in_task = contains_all(footprint, task_x, task_y, 0.38, 0.32)
         task_center_error = math.hypot(center_x - task_x, center_y - task_y)
         muzzle_x, muzzle_y, muzzle_z = center_x, center_y, 0.26
-        state_angle, state_offset, elapsed_now = self._state_elapsed()
-        target_now = self._target_at(target_id, stage, target_base, elapsed_now)
+        target_now = self._target_from_joint(
+            target_id, stage, target_base, joint_position
+        )
         target_x, target_y, target_z = target_now
         shot_yaw = yaw
         if self.spread_yaw_std > 0.0:
@@ -349,10 +387,11 @@ class ShootRequestLogger(Node):
             + (impact_z - muzzle_z) ** 2
         )
         flight_time = flight_distance / self.projectile_speed
-        elapsed_now = self._state_elapsed()[2]
-        impact_elapsed = elapsed_now + self.trigger_delay_s + flight_time
-        target_impact_x, _target_impact_y, target_impact_z = self._target_at(
-            target_id, stage, target_base, impact_elapsed
+        target_impact_position = joint_position + joint_velocity * (
+            self.trigger_delay_s + flight_time
+        )
+        target_impact_x, _target_impact_y, target_impact_z = self._target_from_joint(
+            target_id, stage, target_base, target_impact_position
         )
         error_x = impact_x - target_impact_x
         error_z = impact_z - target_impact_z
@@ -369,7 +408,9 @@ class ShootRequestLogger(Node):
             "stage={} target_id={} body_pose=({:.3f},{:.3f},{:.1f}deg) base_footprint=({:.3f},{:.3f}) "
             "flight_ms={:.1f} impact_error_x_cm={:.2f} impact_error_z_cm={:.2f} "
             "body_in_task={} task_center_error_cm={:.2f} task_center=({:.2f},{:.2f}) "
-            "target_now_x={:.3f} target_impact_x={:.3f} joint_phase={:.3f} joint_offset={:.3f} "
+            "target_now_x={:.3f} target_impact_x={:.3f} joint={} joint_position_now={:.6f} "
+            "joint_velocity={:.6f} joint_age_ms={:.1f} joint_stamp_sec={:.3f} "
+            "rotor_joint_angle_rad={:.6f} moving_slide_position_m={:.6f} "
             "body_bounds_x=({:.3f},{:.3f}) body_bounds_y=({:.3f},{:.3f}) result={} "
             "shot_score={} match_score={} collisions={} min_clearance_cm={:.2f} "
             "trigger_delay_s={:.3f} shot_yaw_deg={:.3f}".format(
@@ -389,8 +430,13 @@ class ShootRequestLogger(Node):
                 task_y,
                 target_x,
                 target_impact_x,
-                state_angle,
-                state_offset,
+                joint_name or "none",
+                joint_position,
+                joint_velocity,
+                joint_age * 1000.0,
+                joint_stamp_ns / 1e9 if joint_stamp_ns else 0.0,
+                joint_position if stage == "rotating" else 0.0,
+                joint_position if stage == "moving" else 0.0,
                 min(xs),
                 max(xs),
                 min(ys),
@@ -435,7 +481,8 @@ def main(args=None):
         pass
     finally:
         node.destroy_node()
-        rclpy.shutdown()
+        if rclpy.ok():
+            rclpy.shutdown()
 
 
 if __name__ == "__main__":

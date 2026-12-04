@@ -7,6 +7,7 @@ import subprocess
 import sys
 import time
 from collections import deque
+from statistics import median
 from pathlib import Path
 
 import cv2
@@ -58,8 +59,6 @@ VISION_LOST_TIMEOUT_SEC = 6.0
 MOVING_AIM = 0.0
 MOVING_AIM_TOLERANCE = 0.015
 MOVING_CONFIRM_TOLERANCE = 0.035
-# The previous three simulated shots require about 0.11 s more target travel.
-SIM_MOVING_FIRE_LEAD_CORRECTION = 0.11
 # The simulated cart follows a 0.15 m, 0.25 m/s sinusoid (period ~= 3.77 s).
 MOVING_ALIGNMENT_WINDOW_SEC = 2.0 * (2.0 * math.pi * 0.15 / 0.25)
 MOVING_ALIGNMENT_MAX_OFFSET = 0.30
@@ -77,6 +76,13 @@ class ShootControlNode(Node):
         self.declare_parameter("vision_timeout_sec", 20.0)
         self.declare_parameter("vision_lateral_tolerance", 0.010)
         self.declare_parameter("pose_trim_timeout_sec", 12.0)
+        self.declare_parameter("real_trim_pos_tolerance", 0.025)
+        self.declare_parameter("real_trim_yaw_tolerance_deg", 1.5)
+        self.declare_parameter("post_shot_dwell_sec", 0.45)
+        self.declare_parameter("allow_ring_blind_fire", False)
+        self.declare_parameter("field_origin_offset_x", 0.0)
+        self.declare_parameter("field_origin_offset_y", 0.0)
+        self.declare_parameter("field_origin_offset_yaw", 0.0)
         self.declare_parameter("projectile_speed", 15.0)
         self.declare_parameter("camera_to_muzzle_offset", 0.21)
         self.declare_parameter("moving_fire_lead", 0.0)
@@ -101,10 +107,20 @@ class ShootControlNode(Node):
         self.vision_timeout_sec = float(self.get_parameter("vision_timeout_sec").value)
         self.vision_lateral_tolerance = float(self.get_parameter("vision_lateral_tolerance").value)
         self.pose_trim_timeout_sec = float(self.get_parameter("pose_trim_timeout_sec").value)
+        self.real_trim_pos_tolerance = float(self.get_parameter("real_trim_pos_tolerance").value)
+        self.real_trim_yaw_tolerance_deg = float(
+            self.get_parameter("real_trim_yaw_tolerance_deg").value
+        )
+        self.allow_ring_blind_fire = bool(self.get_parameter("allow_ring_blind_fire").value)
+        self.field_origin_offset_x = float(self.get_parameter("field_origin_offset_x").value)
+        self.field_origin_offset_y = float(self.get_parameter("field_origin_offset_y").value)
+        self.field_origin_offset_yaw = float(self.get_parameter("field_origin_offset_yaw").value)
         self.projectile_speed = float(self.get_parameter("projectile_speed").value)
         self.camera_to_muzzle_offset = float(self.get_parameter("camera_to_muzzle_offset").value)
         self.moving_fire_lead = float(self.get_parameter("moving_fire_lead").value)
         self.use_sim_time = bool(self.get_parameter("use_sim_time").value)
+        configured_dwell = float(self.get_parameter("post_shot_dwell_sec").value)
+        self.post_shot_dwell_sec = 0.0 if self.use_sim_time else configured_dwell
         self.rotating_fire_lead = float(self.get_parameter("rotating_fire_lead").value)
         self.rotating_use_y = bool(self.get_parameter("rotating_use_y").value)
         self.rotating_y_low = float(self.get_parameter("rotating_y_low").value)
@@ -118,6 +134,12 @@ class ShootControlNode(Node):
         if (
             self.projectile_speed <= 0.0
             or self.pose_trim_timeout_sec <= 0.0
+            or self.real_trim_pos_tolerance <= 0.0
+            or self.real_trim_yaw_tolerance_deg <= 0.0
+            or configured_dwell < 0.0
+            or not all(math.isfinite(value) for value in (
+                self.field_origin_offset_x, self.field_origin_offset_y, self.field_origin_offset_yaw
+            ))
             or self.moving_fire_lead < 0.0
             or self.rotating_fire_lead < 0.0
         ):
@@ -126,6 +148,7 @@ class ShootControlNode(Node):
                 "fire leads cannot be negative"
             )
         self.mp3_dir = Path(str(self.get_parameter("mp3_dir").value))
+        self.audio_process = None
 
         self.executor = None
         self.current_goal_handle = None
@@ -139,8 +162,14 @@ class ShootControlNode(Node):
         self.target_seen_wall = {}
         self.latest_rotating_codes_wall = None
         self.create_subscription(MarkerArray, "/target/detections", self._target_callback, 10)
-        self.target_history = {target_id: deque(maxlen=4) for target_id in range(1, 9)}
-        self.moving_center_history = deque(maxlen=4)
+        self.rotating_history = deque(maxlen=8)
+        self.rotating_angle_history = deque(maxlen=8)
+        self.rotating_history_source = None
+        self.rotating_angle_raw = None
+        self.rotating_angle_unwrapped = None
+        self.moving_center_history = deque(maxlen=8)
+        self.moving_history_ids = None
+        self.latest_moving_visible_ids = ()
         self.latest_moving_center = None
         self.latest_moving_center_wall = None
         self.latest_odom = None
@@ -181,36 +210,42 @@ class ShootControlNode(Node):
             if marker.id in range(1, 6):
                 self.latest_rotating_codes_wall = received_wall
             self.target_seen_wall[marker.id] = received_wall
-            if marker.id not in self.target_history:
-                continue
-            stamp = marker.header.stamp.sec + marker.header.stamp.nanosec / 1e9
-            sample = (stamp, marker.pose.position.x, marker.pose.position.y, marker.pose.position.z)
-            history = self.target_history[marker.id]
-            if not history or stamp > history[-1][0]:
-                history.append(sample)
 
         moving_markers = [marker for marker in message.markers if marker.id in (6, 7, 8)]
-        if moving_markers:
-            # The model root yaw is -90 degrees, so tag 6 is at world x=-0.085
-            # and tag 8 at +0.085.  The camera optical x axis is opposite world
-            # x here, so convert each detected marker back to the cart center.
-            camera_offsets = {6: 0.085, 7: 0.0, 8: -0.085}
-            stamp = max(
-                marker.header.stamp.sec + marker.header.stamp.nanosec / 1e9
-                for marker in moving_markers
-            )
-            center_x = sum(
-                marker.pose.position.x - camera_offsets[marker.id]
-                for marker in moving_markers
-            ) / len(moving_markers)
-            center_y = sum(marker.pose.position.y for marker in moving_markers) / len(moving_markers)
-            center_z = sum(marker.pose.position.z for marker in moving_markers) / len(moving_markers)
-            sample = (stamp, center_x, center_y, center_z)
-            if not self.moving_center_history or stamp > self.moving_center_history[-1][0]:
-                self.moving_center_history.append(sample)
-                self.latest_moving_center = sample
-                self.latest_moving_center_wall = received_wall
-
+        if not moving_markers:
+            return
+        # Camera x is opposite world x. Undo each tag's fixed slide offset before
+        # combining detections, so changing visible IDs cannot move the estimated center.
+        camera_offsets = {6: 0.085, 7: 0.0, 8: -0.085}
+        visible_ids = tuple(sorted(marker.id for marker in moving_markers))
+        stamp = max(
+            marker.header.stamp.sec + marker.header.stamp.nanosec / 1e9
+            for marker in moving_markers
+        )
+        center_x = median(
+            marker.pose.position.x - camera_offsets[marker.id]
+            for marker in moving_markers
+        )
+        center_y = median(marker.pose.position.y for marker in moving_markers)
+        center_z = median(marker.pose.position.z for marker in moving_markers)
+        sample = (stamp, center_x, center_y, center_z)
+        history = self.moving_center_history
+        if history and visible_ids != self.moving_history_ids:
+            previous = history[-1]
+            elapsed = max(0.0, stamp - previous[0])
+            plausible_step = 0.015 + 0.25 * elapsed
+            if abs(center_x - previous[1]) > plausible_step:
+                history.clear()
+                self.get_logger().info(
+                    "Moving target marker subset changed {}->{} with center discontinuity; "
+                    "resetting velocity history".format(self.moving_history_ids, visible_ids)
+                )
+        self.moving_history_ids = visible_ids
+        self.latest_moving_visible_ids = visible_ids
+        if not history or stamp > history[-1][0]:
+            history.append(sample)
+            self.latest_moving_center = sample
+            self.latest_moving_center_wall = received_wall
     def _odom_callback(self, message):
         self.latest_odom = message.twist.twist
 
@@ -264,6 +299,15 @@ class ShootControlNode(Node):
 
     def _publish_stop(self):
         self.cmd_vel_pub.publish(Twist())
+
+    def _post_shot_dwell(self):
+        if self.post_shot_dwell_sec <= 0.0:
+            return True
+        deadline = time.monotonic() + self.post_shot_dwell_sec
+        while rclpy.ok() and time.monotonic() < deadline:
+            self._publish_stop()
+            self._spin_once(min(0.02, max(0.0, deadline - time.monotonic())))
+        return rclpy.ok()
 
     def _blind_fire_fallback(self, stage):
         self._publish_stop()
@@ -354,9 +398,10 @@ class ShootControlNode(Node):
                         pose = self._lookup_pose()
                         if pose is None:
                             return False
-                        center_error = math.hypot(
-                            -1.10 - pose[0], 0.50 + BASE_LINK_OFFSET_X - pose[1]
+                        expected_x, expected_y, _ = self._field_pose(
+                            -1.10, 0.50 + BASE_LINK_OFFSET_X, -90.0
                         )
+                        center_error = math.hypot(expected_x - pose[0], expected_y - pose[1])
                         self.get_logger().info(
                             "RESULT stage=target_alignment target_id={} status=SUCCEEDED "
                             "lateral_m={:.3f} tolerance_m={:.3f} "
@@ -501,7 +546,7 @@ class ShootControlNode(Node):
             )
             return None
 
-        mean_lateral = sum(samples) / len(samples)
+        mean_lateral = median(samples)
         if abs(mean_lateral) <= self.vision_lateral_tolerance:
             self.get_logger().info(
                 "RESULT stage=moving_visual_alignment status=SUCCEEDED mean_x_m={:.4f} "
@@ -551,19 +596,44 @@ class ShootControlNode(Node):
 
     @staticmethod
     def _regression_velocity(history):
-        if len(history) < 2:
+        values = list(history)
+        slopes_x = []
+        slopes_y = []
+        for index, first in enumerate(values):
+            for second in values[index + 1:]:
+                elapsed = second[0] - first[0]
+                if elapsed <= 1e-6:
+                    continue
+                slopes_x.append((second[1] - first[1]) / elapsed)
+                slopes_y.append((second[2] - first[2]) / elapsed)
+        if not slopes_x:
             return 0.0, 0.0
-        count = float(len(history))
-        mean_t = sum(item[0] for item in history) / count
-        mean_x = sum(item[1] for item in history) / count
-        mean_y = sum(item[2] for item in history) / count
-        denominator = sum((item[0] - mean_t) ** 2 for item in history)
-        if denominator <= 1e-8:
-            return 0.0, 0.0
-        velocity_x = sum((item[0] - mean_t) * (item[1] - mean_x) for item in history) / denominator
-        velocity_y = sum((item[0] - mean_t) * (item[2] - mean_y) for item in history) / denominator
-        return velocity_x, velocity_y
+        return median(slopes_x), median(slopes_y)
 
+    @staticmethod
+    def _recent_robust_velocity(history):
+        values = list(history)[-4:]
+        slopes_x = []
+        slopes_y = []
+        for first, second in zip(values, values[1:]):
+            elapsed = second[0] - first[0]
+            if elapsed > 1e-6:
+                slopes_x.append((second[1] - first[1]) / elapsed)
+                slopes_y.append((second[2] - first[2]) / elapsed)
+        if not slopes_x:
+            return 0.0, 0.0
+        return median(slopes_x), median(slopes_y)
+
+    @staticmethod
+    def _robust_scalar_velocity(history):
+        values = list(history)
+        slopes = []
+        for index, first in enumerate(values):
+            for second in values[index + 1:]:
+                elapsed = second[0] - first[0]
+                if elapsed > 1e-6:
+                    slopes.append((second[1] - first[1]) / elapsed)
+        return median(slopes) if slopes else 0.0
     def _settle_robot(self, label, timeout_sec=2.0):
         self._publish_stop()
         deadline = time.monotonic() + timeout_sec
@@ -591,6 +661,13 @@ class ShootControlNode(Node):
         )
 
     def _trim_pose(self, label, target_x, target_y, target_yaw_deg):
+        target_x, target_y, target_yaw_deg = self._field_pose(
+            target_x, target_y, target_yaw_deg
+        )
+        position_tolerance = 0.008 if self.use_sim_time else self.real_trim_pos_tolerance
+        yaw_tolerance = math.radians(
+            0.5 if self.use_sim_time else self.real_trim_yaw_tolerance_deg
+        )
         started = self.get_clock().now()
         deadline = time.monotonic() + self.pose_trim_timeout_sec
         target_yaw = math.radians(target_yaw_deg)
@@ -604,7 +681,7 @@ class ShootControlNode(Node):
             error_y = target_y - y
             error_yaw = self._wrap_angle(target_yaw - yaw)
             distance = math.hypot(error_x, error_y)
-            if distance <= 0.008 and abs(error_yaw) <= math.radians(0.5):
+            if distance <= position_tolerance and abs(error_yaw) <= yaw_tolerance:
                 stable += 1
                 self._publish_stop()
                 if stable >= 3:
@@ -615,7 +692,7 @@ class ShootControlNode(Node):
                         return False
                     final_error = math.hypot(target_x - final_pose[0], target_y - final_pose[1])
                     final_yaw_error = abs(self._wrap_angle(target_yaw - final_pose[2]))
-                    ok = final_error <= 0.008 and final_yaw_error <= math.radians(0.5)
+                    ok = final_error <= position_tolerance and final_yaw_error <= yaw_tolerance
                     self.get_logger().info(
                         "RESULT stage=pose_trim target={} status={} tf_center=({:.3f},{:.3f}) "
                         "target=({:.3f},{:.3f}) center_error_cm={:.2f} yaw_error_deg={:.2f} sim_sec={:.3f}".format(
@@ -646,6 +723,12 @@ class ShootControlNode(Node):
                     angular_limit = 0.60
                 command.linear.x = self._clamp(linear_gain * local_x, -linear_limit, linear_limit)
                 command.linear.y = self._clamp(linear_gain * local_y, -linear_limit, linear_limit)
+                if not self.use_sim_time and distance > position_tolerance:
+                    minimum_speed = 0.035
+                    if position_tolerance < abs(local_x) and 0.0 < abs(command.linear.x) < minimum_speed:
+                        command.linear.x = math.copysign(minimum_speed, local_x)
+                    if position_tolerance < abs(local_y) and 0.0 < abs(command.linear.y) < minimum_speed:
+                        command.linear.y = math.copysign(minimum_speed, local_y)
                 command.angular.z = self._clamp(
                     angular_gain * error_yaw, -angular_limit, angular_limit
                 )
@@ -655,6 +738,16 @@ class ShootControlNode(Node):
             self._spin_once(0.02)
         self._publish_stop()
         pose = self._lookup_pose(timeout_sec=0.5)
+        if pose is not None and not self.use_sim_time and label != "finish":
+            final_error = math.hypot(target_x - pose[0], target_y - pose[1])
+            final_yaw_error = abs(self._wrap_angle(target_yaw - pose[2]))
+            if final_error <= 0.05 and final_yaw_error <= math.radians(3.0):
+                self.get_logger().warning(
+                    "Pose trim timed out at {:.2f}cm/{:.2f}deg for {}; continuing to visual alignment".format(
+                        final_error * 100.0, math.degrees(final_yaw_error), label
+                    )
+                )
+                return True
         self.get_logger().error(
             "RESULT stage=pose_trim target={} status=TIMEOUT tf_center={} target=({:.3f},{:.3f}) "
             "center_error_cm={} yaw_error_deg={} sim_sec={:.3f}".format(
@@ -676,22 +769,26 @@ class ShootControlNode(Node):
     def _task_pose_trim(self, label, x, y):
         # base_link is 4 cm ahead of base_footprint in the ROS 1 URDF.
         target_y = y + BASE_LINK_OFFSET_X
+        expected_x, expected_y, expected_yaw_deg = self._field_pose(x, target_y, -90.0)
         pose = self._lookup_pose()
         if pose is None:
             return False
-        center_error = math.hypot(x - pose[0], target_y - pose[1])
-        yaw_error = abs(self._wrap_angle(math.radians(-90.0) - pose[2]))
+        center_error = math.hypot(expected_x - pose[0], expected_y - pose[1])
+        yaw_error = abs(self._wrap_angle(math.radians(expected_yaw_deg) - pose[2]))
         if center_error > 0.035 or yaw_error > math.radians(1.5):
             if not self._navigate(label + "_precision_approach", x, target_y, -90.0):
                 return False
         return self._trim_pose(label, x, target_y, -90.0)
 
     def _reset_aim_history(self, target_id=None):
-        if target_id is not None:
-            self.target_history[target_id].clear()
+        self.rotating_history.clear()
+        self.rotating_angle_history.clear()
+        self.rotating_history_source = None
+        self.rotating_angle_raw = None
+        self.rotating_angle_unwrapped = None
         self.moving_center_history.clear()
+        self.moving_history_ids = None
         self.latest_moving_center = None
-
     def _flight_time(self, camera_range):
         muzzle_range = max(0.0, camera_range + self.camera_to_muzzle_offset)
         return muzzle_range / self.projectile_speed
@@ -733,29 +830,16 @@ class ShootControlNode(Node):
                 hub_x = mean_observed_x - cosine * mean_local_x + sine * mean_local_y
                 hub_y = mean_observed_y - sine * mean_local_x - cosine * mean_local_y
                 local_x, local_y = ROTATING_TAG_LAYOUT[target_id]
-                estimated_x = hub_x + cosine * local_x - sine * local_y
-                estimated_y = hub_y + sine * local_x + cosine * local_y
-                estimated_z = sum(item[3].pose.position.z for item in visible) / len(visible)
-                if direct is not None:
-                    marker, stamp_ns = direct
-                    return {
-                        "stamp_ns": stamp_ns,
-                        "x": marker.pose.position.x,
-                        "y": marker.pose.position.y,
-                        "z": marker.pose.position.z,
-                        "hub_x": hub_x,
-                        "angle": angle,
-                        "visible_count": len(visible),
-                        "inferred": False,
-                    }
                 return {
                     "stamp_ns": max(item[4] for item in visible),
-                    "x": estimated_x,
-                    "y": estimated_y,
-                    "z": estimated_z,
+                    "x": hub_x + cosine * local_x - sine * local_y,
+                    "y": hub_y + sine * local_x + cosine * local_y,
+                    "z": median(item[3].pose.position.z for item in visible),
                     "hub_x": hub_x,
+                    "hub_y": hub_y,
                     "angle": angle,
                     "visible_count": len(visible),
+                    "source": "fit",
                     "inferred": True,
                 }
 
@@ -768,11 +852,12 @@ class ShootControlNode(Node):
             "y": marker.pose.position.y,
             "z": marker.pose.position.z,
             "hub_x": None,
+            "hub_y": None,
             "angle": None,
             "visible_count": 1,
+            "source": "direct",
             "inferred": False,
         }
-
     def _center_rotating_hub(self, target_id):
         observation = self._rotating_observation(target_id)
         if observation is None or observation["hub_x"] is None:
@@ -852,74 +937,97 @@ class ShootControlNode(Node):
             if observation is not None:
                 lost_since = None
                 stamp_ns = observation["stamp_ns"]
-                sample = (
-                    stamp_ns / 1e9,
-                    observation["x"],
-                    observation["y"],
-                    observation["z"],
-                )
-                history = self.target_history[target_id]
-                if not history or sample[0] > history[-1][0]:
-                    history.append(sample)
+                source = observation["source"]
+                if source != self.rotating_history_source:
+                    self.rotating_history.clear()
+                    self.rotating_angle_history.clear()
+                    self.rotating_angle_raw = None
+                    self.rotating_angle_unwrapped = None
+                    self.rotating_history_source = source
+                    stable = 0
+                    last_stamp = None
+                sample = (stamp_ns / 1e9, observation["x"], observation["y"], observation["z"])
+                if not self.rotating_history or sample[0] > self.rotating_history[-1][0]:
+                    self.rotating_history.append(sample)
+                    if source == "fit":
+                        raw_angle = observation["angle"]
+                        if self.rotating_angle_raw is None:
+                            self.rotating_angle_unwrapped = raw_angle
+                        else:
+                            self.rotating_angle_unwrapped += self._wrap_angle(
+                                raw_angle - self.rotating_angle_raw
+                            )
+                        self.rotating_angle_raw = raw_angle
+                        self.rotating_angle_history.append(
+                            (sample[0], self.rotating_angle_unwrapped)
+                        )
                 age_ns = self.get_clock().now().nanoseconds - stamp_ns
-                if 0 <= age_ns <= 500_000_000 and len(history) >= 3 and stamp_ns > 0:
-                    vx, vy = self._regression_velocity(history)
+                if 0 <= age_ns <= 500_000_000 and len(self.rotating_history) >= 3 and stamp_ns > 0:
                     flight_time = self._flight_time(observation["z"])
                     lead = age_ns / 1e9 + flight_time + self.rotating_fire_lead
-                    predicted_x = observation["x"] + vx * lead
-                    predicted_y = observation["y"] + vy * lead
-                    x_confirm = (
-                        abs(predicted_x - ROTATING_X_AIM)
-                        <= ROTATING_X_CONFIRM_TOLERANCE
-                    )
-                    x_fire = abs(predicted_x - ROTATING_X_AIM) <= ROTATING_X_TOLERANCE
-                    y_ok = (
-                        not self.rotating_use_y
-                        or self.rotating_y_low < predicted_y < self.rotating_y_high
-                    )
-                    if x_confirm and y_ok:
-                        if stamp_ns != last_stamp:
-                            stable += 1
-                            last_stamp = stamp_ns
-                        if stable >= self.rotating_stable_frames and x_fire:
-                            if not self._robot_is_stopped():
-                                stable = 0
+                    if source == "fit" and len(self.rotating_angle_history) >= 3:
+                        angular_velocity = self._robust_scalar_velocity(self.rotating_angle_history)
+                        predicted_angle = self.rotating_angle_unwrapped + angular_velocity * lead
+                        local_x, local_y = ROTATING_TAG_LAYOUT[target_id]
+                        predicted_x = observation["hub_x"] + math.cos(predicted_angle) * local_x - math.sin(predicted_angle) * local_y
+                        predicted_y = observation["hub_y"] + math.sin(predicted_angle) * local_x + math.cos(predicted_angle) * local_y
+                        velocity_text = "omega={:.4f}".format(angular_velocity)
+                    elif source == "direct":
+                        vx, vy = self._regression_velocity(self.rotating_history)
+                        predicted_x = observation["x"] + vx * lead
+                        predicted_y = observation["y"] + vy * lead
+                        angular_velocity = None
+                        velocity_text = "vx={:.3f} vy={:.3f}".format(vx, vy)
+                    else:
+                        predicted_x = predicted_y = None
+                        angular_velocity = None
+                        velocity_text = "velocity=UNAVAILABLE"
+                    if predicted_x is not None:
+                        x_confirm = abs(predicted_x - ROTATING_X_AIM) <= ROTATING_X_CONFIRM_TOLERANCE
+                        x_fire = abs(predicted_x - ROTATING_X_AIM) <= ROTATING_X_TOLERANCE
+                        y_ok = not self.rotating_use_y or self.rotating_y_low < predicted_y < self.rotating_y_high
+                        if x_confirm and y_ok:
+                            if stamp_ns != last_stamp:
+                                stable += 1
                                 last_stamp = stamp_ns
-                                self._publish_stop()
-                                self._spin_once(0.05)
-                                continue
+                            if stable >= self.rotating_stable_frames and x_fire:
+                                if not self._robot_is_stopped():
+                                    stable = 0
+                                    last_stamp = stamp_ns
+                                    self._publish_stop()
+                                    self._spin_once(0.05)
+                                    continue
+                                self.get_logger().info(
+                                    "RESULT stage=target_aim target=rotating target_id={} status=SUCCEEDED "
+                                    "source={} camera_angle_deg={} angular_velocity_rad_s={} "
+                                    "predicted_x_m={:.4f} predicted_y_m={:.4f} lead_ms={:.1f} "
+                                    "frames={} sim_sec={:.3f}".format(
+                                        target_id, source,
+                                        "UNAVAILABLE" if observation["angle"] is None else "{:.2f}".format(math.degrees(observation["angle"])),
+                                        "UNAVAILABLE" if angular_velocity is None else "{:.5f}".format(angular_velocity),
+                                        predicted_x, predicted_y, lead * 1000.0,
+                                        stable, self._elapsed_sim(started),
+                                    )
+                                )
+                                return True
+                        else:
+                            stable = 0
+                            last_stamp = stamp_ns
+                        if stamp_ns != last_logged_stamp:
+                            angle_text = "UNAVAILABLE" if observation["angle"] is None else "{:.2f}".format(math.degrees(observation["angle"]))
                             self.get_logger().info(
-                                "RESULT stage=target_aim target=rotating target_id={} status=SUCCEEDED "
-                                "predicted_x_m={:.4f} predicted_y_m={:.4f} lead_ms={:.1f} "
-                                "frames={} sim_sec={:.3f}".format(
-                                    target_id, predicted_x, predicted_y, lead * 1000.0,
-                                    stable, self._elapsed_sim(started),
+                                "AIM rotating id={} source={} visible_codes={} camera_angle_deg={} "
+                                "x={:.4f} y={:.4f} {} pred_x={:.4f} pred_y={:.4f} "
+                                "lead_ms={:.1f} stable={}/{}".format(
+                                    target_id, source, observation["visible_count"], angle_text,
+                                    observation["x"], observation["y"], velocity_text,
+                                    predicted_x, predicted_y, lead * 1000.0,
+                                    stable, self.rotating_stable_frames,
                                 )
                             )
-                            return True
+                            last_logged_stamp = stamp_ns
                     else:
                         stable = 0
-                        last_stamp = stamp_ns
-                    if stamp_ns != last_logged_stamp:
-                        angle = observation["angle"]
-                        angle_text = (
-                            "UNAVAILABLE"
-                            if angle is None
-                            else "{:.1f}".format(math.degrees(angle))
-                        )
-                        self.get_logger().info(
-                            "AIM rotating id={} inferred={} visible_codes={} angle_deg={} "
-                            "x={:.4f} y={:.4f} "
-                            "vx={:.3f} vy={:.3f} pred_x={:.4f} pred_y={:.4f} "
-                            "lead_ms={:.1f} stable={}/{}".format(
-                                target_id, observation["inferred"], observation["visible_count"],
-                                angle_text,
-                                observation["x"], observation["y"],
-                                vx, vy, predicted_x, predicted_y, lead * 1000.0,
-                                stable, self.rotating_stable_frames,
-                            )
-                        )
-                        last_logged_stamp = stamp_ns
                 else:
                     stable = 0
                     last_stamp = None
@@ -942,7 +1050,6 @@ class ShootControlNode(Node):
             )
             return None
         return False
-
     def _wait_moving_window(self, target_id):
         started = self.get_clock().now()
         deadline = time.monotonic() + self.vision_timeout_sec
@@ -961,19 +1068,11 @@ class ShootControlNode(Node):
                     lost_since = None
                     history = self.moving_center_history
                     if len(history) >= self.moving_min_samples:
-                        velocity_x, _velocity_y = self._regression_velocity(history)
+                        velocity_x, _velocity_y = self._recent_robust_velocity(history)
                         flight_time = self._flight_time(distance)
-                        sim_lead_correction = (
-                            SIM_MOVING_FIRE_LEAD_CORRECTION if self.use_sim_time else 0.0
-                        )
-                        lead = (
-                            age_ns / 1e9 + flight_time + self.moving_fire_lead
-                            + sim_lead_correction
-                        )
+                        lead = age_ns / 1e9 + flight_time + self.moving_fire_lead
                         predicted = lateral + velocity_x * lead
-                        in_confirm_window = (
-                            abs(predicted - MOVING_AIM) <= MOVING_CONFIRM_TOLERANCE
-                        )
+                        in_confirm_window = abs(predicted - MOVING_AIM) <= MOVING_CONFIRM_TOLERANCE
                         in_fire_window = abs(predicted - MOVING_AIM) <= MOVING_AIM_TOLERANCE
                         if in_confirm_window:
                             if stamp_ns != last_stamp:
@@ -988,9 +1087,10 @@ class ShootControlNode(Node):
                                     continue
                                 self.get_logger().info(
                                     "RESULT stage=target_aim target=moving target_id={} status=SUCCEEDED "
-                                    "predicted_center_x_m={:.4f} velocity_mps={:.3f} lead_ms={:.1f} "
+                                    "center_x_m={:.4f} velocity_mps={:.3f} visible_ids={} lead_ms={:.1f} "
                                     "frames={} sim_sec={:.3f}".format(
-                                        target_id, predicted, velocity_x, lead * 1000.0,
+                                        target_id, predicted, velocity_x,
+                                        self.latest_moving_visible_ids, lead * 1000.0,
                                         stable, self._elapsed_sim(started),
                                     )
                                 )
@@ -1001,8 +1101,9 @@ class ShootControlNode(Node):
                         if stamp_ns != last_logged_stamp:
                             self.get_logger().info(
                                 "AIM moving center_x={:.4f} vx={:.3f} predicted_x={:.4f} "
-                                "lead_ms={:.1f} stable={}/{}".format(
-                                    lateral, velocity_x, predicted, lead * 1000.0,
+                                "visible_ids={} lead_ms={:.1f} stable={}/{}".format(
+                                    lateral, velocity_x, predicted,
+                                    self.latest_moving_visible_ids, lead * 1000.0,
                                     stable, self.moving_stable_frames,
                                 )
                             )
@@ -1033,8 +1134,8 @@ class ShootControlNode(Node):
             )
             return None
         return False
-
     def _play_mp3(self, path):
+        self._stop_audio_process()
         path = Path(path)
         if not path.is_file():
             self.get_logger().warning("Audio file missing; continuing: {}".format(path))
@@ -1061,31 +1162,33 @@ class ShootControlNode(Node):
             ]
 
         try:
-            result = subprocess.run(
+            self.audio_process = subprocess.Popen(
                 command,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                text=True,
-                timeout=8.0,
-                check=False,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
             )
-        except subprocess.TimeoutExpired:
-            self.get_logger().warning("Audio playback timed out; continuing: {}".format(path.name))
-            return False
         except OSError as exc:
             self.get_logger().warning("Audio playback unavailable; continuing: {}".format(exc))
             return False
-
-        if result.returncode != 0:
-            detail = (result.stderr or "").strip().replace("\n", " ")[:200]
-            self.get_logger().warning(
-                "Audio playback failed for {} (rc={}): {}".format(
-                    path.name, result.returncode, detail or "no player details"
-                )
-            )
-            return False
         return True
+
+    def _stop_audio_process(self):
+        process = self.audio_process
+        self.audio_process = None
+        if process is None or process.poll() is not None:
+            return
+        process.terminate()
+        try:
+            process.wait(timeout=0.5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+
+    def destroy_node(self):
+        self._stop_audio_process()
+        return super().destroy_node()
 
     def _announce_target(self, kind, target_id):
         self.get_logger().info("Target identified: {} {}".format(kind, target_id))
@@ -1117,26 +1220,34 @@ class ShootControlNode(Node):
         self.get_logger().error("Nav2 /navigate_to_pose action server is unavailable")
         return False
 
-    @staticmethod
-    def _make_pose(x, y, yaw_deg, stamp):
+    def _field_pose(self, x, y, yaw_deg):
+        cosine = math.cos(self.field_origin_offset_yaw)
+        sine = math.sin(self.field_origin_offset_yaw)
+        return (
+            cosine * float(x) - sine * float(y) + self.field_origin_offset_x,
+            sine * float(x) + cosine * float(y) + self.field_origin_offset_y,
+            float(yaw_deg) + math.degrees(self.field_origin_offset_yaw),
+        )
+
+    def _make_pose(self, x, y, yaw_deg, stamp):
+        x, y, yaw_deg = self._field_pose(x, y, yaw_deg)
         pose = PoseStamped()
         pose.header.frame_id = "map"
         pose.header.stamp = stamp
-        pose.pose.position.x = float(x)
-        pose.pose.position.y = float(y)
-        half_yaw = math.radians(float(yaw_deg)) * 0.5
+        pose.pose.position.x = x
+        pose.pose.position.y = y
+        half_yaw = math.radians(yaw_deg) * 0.5
         pose.pose.orientation.z = math.sin(half_yaw)
         pose.pose.orientation.w = math.cos(half_yaw)
         return pose
 
-    @staticmethod
-    def _make_goal(x, y, yaw_deg, stamp):
+    def _make_goal(self, x, y, yaw_deg, stamp):
         goal = NavigateToPose.Goal()
-        goal.pose = ShootControlNode._make_pose(x, y, yaw_deg, stamp)
+        goal.pose = self._make_pose(x, y, yaw_deg, stamp)
         return goal
 
     def _follow_omni_waypoints(self, name, waypoints):
-        waypoints = [(float(x), float(y), float(yaw)) for x, y, yaw in waypoints]
+        waypoints = [self._field_pose(x, y, yaw) for x, y, yaw in waypoints]
         if not waypoints:
             self.get_logger().error("Cannot follow an empty route ({})".format(name))
             return False
@@ -1289,6 +1400,7 @@ class ShootControlNode(Node):
         kp_yaw = 1.8
         alpha = 0.35
         previous_command = [0.0, 0.0, 0.0]
+        tf_lost_since = None
 
         while rclpy.ok() and time.monotonic() < deadline:
             try:
@@ -1297,12 +1409,18 @@ class ShootControlNode(Node):
                 )
             except TransformException:
                 self._publish_stop()
+                if tf_lost_since is None:
+                    tf_lost_since = time.monotonic()
+                if time.monotonic() - tf_lost_since <= 0.30:
+                    self._spin_once(0.02)
+                    continue
                 self.get_logger().error(
                     "RESULT stage={} status=TF_LOST sim_sec={:.3f}".format(
                         name, self._elapsed_sim(started)
                     )
                 )
                 return False
+            tf_lost_since = None
 
             position = transform.transform.translation
             orientation = transform.transform.rotation
@@ -1580,6 +1698,9 @@ class ShootControlNode(Node):
             self.get_logger().warning("Competition not started")
             return False
 
+        if self.use_sim_time:
+            # input() blocks the executor; refresh the queued /clock before timing the match.
+            self._spin_once(0.1)
         total_started = self.get_clock().now()
         self.get_logger().info("RESULT competition status=STARTED")
         self._play_mp3(self.mp3_dir / "start.mp3")
@@ -1595,7 +1716,8 @@ class ShootControlNode(Node):
         if clue_pose is None:
             self.get_logger().error("Competition aborted: map -> base_footprint TF is unavailable")
             return False
-        clue_error = math.hypot(GOALS[0][1] - clue_pose[0], GOALS[0][2] - clue_pose[1])
+        clue_x, clue_y, _ = self._field_pose(GOALS[0][1], GOALS[0][2], GOALS[0][3])
+        clue_error = math.hypot(clue_x - clue_pose[0], clue_y - clue_pose[1])
         if clue_error > 0.15:
             self.get_logger().error(
                 "Competition aborted: clue pose error {:.3f} m exceeds 0.15 m".format(clue_error)
@@ -1673,17 +1795,24 @@ class ShootControlNode(Node):
                 self.get_logger().error("Competition aborted while centering at {} station".format(name))
                 return False
             if name == "ring":
-                blind_fire = False
-                if self.vision_alignment:
-                    alignment = self._align_to_target(0, allow_motion=True)
-                    if alignment is False:
-                        self.get_logger().error("Competition aborted before centering the ring target")
+                if not self.vision_alignment:
+                    self.get_logger().error("Ring stage requires camera alignment; refusing blind fire")
+                    return False
+                alignment = self._align_to_target(0, allow_motion=True)
+                if alignment is not True:
+                    if not self.allow_ring_blind_fire:
+                        self.get_logger().error("Competition aborted: ring target was not visually aligned")
                         return False
-                    blind_fire = alignment is None
+                    self.get_logger().warning(
+                        "Ring visual alignment unavailable; allow_ring_blind_fire=true permits the shot"
+                    )
                 pose = self._lookup_pose()
                 if pose is None:
                     return False
-                pose_error = math.hypot(x - pose[0], y + BASE_LINK_OFFSET_X - pose[1])
+                expected_x, expected_y, _ = self._field_pose(
+                    x, y + BASE_LINK_OFFSET_X, yaw_deg
+                )
+                pose_error = math.hypot(expected_x - pose[0], expected_y - pose[1])
                 self.get_logger().info(
                     "RESULT stage=ring_pose_check status={} tf=({:.3f},{:.3f}) center_error_cm={:.2f}".format(
                         "SUCCEEDED" if pose_error <= 0.08 else "RETRIM",
@@ -1693,20 +1822,19 @@ class ShootControlNode(Node):
                 if pose_error > 0.08:
                     if not self._task_pose_trim(name, x, y):
                         return False
-                    if self.vision_alignment and not blind_fire:
-                        alignment = self._align_to_target(0, allow_motion=True)
-                        if alignment is False:
-                            return False
-                        blind_fire = alignment is None
+                    alignment = self._align_to_target(0, allow_motion=True)
+                    if alignment is not True:
+                        self.get_logger().error("Ring target lost during re-trim; refusing blind fire")
+                        return False
                     pose = self._lookup_pose()
-                    if pose is None or (
-                        not blind_fire
-                        and math.hypot(x - pose[0], y + BASE_LINK_OFFSET_X - pose[1]) > 0.03
-                    ):
+                    expected_x, expected_y, _ = self._field_pose(
+                        x, y + BASE_LINK_OFFSET_X, yaw_deg
+                    )
+                    if pose is None or math.hypot(
+                        expected_x - pose[0], expected_y - pose[1]
+                    ) > 0.03:
                         self.get_logger().error("Ring shot position exceeded the 3 cm task-center tolerance after re-trim")
                         return False
-                if blind_fire:
-                    self._blind_fire_fallback(name)
             elif name == "rotating":
                 if not self._center_rotating_hub(target_id):
                     self.get_logger().error("Competition aborted while centering rotating target hub")
@@ -1741,6 +1869,8 @@ class ShootControlNode(Node):
                     name, rotating_id, moving_id
                 )
             )
+            if not self._post_shot_dwell():
+                return False
 
         end_arrived = (
             self._follow_omni_waypoints("end_translation", [(1.60, 1.64, -90.0)])
@@ -1780,6 +1910,9 @@ def main(args=None):
         success = node.run_competition()
     except KeyboardInterrupt:
         node.get_logger().warning("Competition interrupted")
+        if rclpy.ok():
+            node._publish_stop()
+            executor.spin_once(timeout_sec=0.1)
         if node.current_goal_handle is not None:
             node.current_goal_handle.cancel_goal_async()
     finally:

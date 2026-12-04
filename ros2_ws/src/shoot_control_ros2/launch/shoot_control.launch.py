@@ -22,6 +22,13 @@ def generate_launch_description():
             DeclareLaunchArgument("use_sim_time", default_value="true"),
             DeclareLaunchArgument("clue_settle", default_value="0.35"),
             DeclareLaunchArgument("navigation_timeout_sec", default_value="180.0"),
+            DeclareLaunchArgument("post_shot_dwell_sec", default_value="0.45"),
+            DeclareLaunchArgument("allow_ring_blind_fire", default_value="false"),
+            DeclareLaunchArgument("real_trim_pos_tolerance", default_value="0.025"),
+            DeclareLaunchArgument("real_trim_yaw_tolerance_deg", default_value="1.5"),
+            DeclareLaunchArgument("field_origin_offset_x", default_value="0.0"),
+            DeclareLaunchArgument("field_origin_offset_y", default_value="0.0"),
+            DeclareLaunchArgument("field_origin_offset_yaw", default_value="0.0"),
             DeclareLaunchArgument("vision_alignment", default_value="true"),
             DeclareLaunchArgument("vision_timeout_sec", default_value="20.0"),
             DeclareLaunchArgument("moving_fire_lead", default_value="0.0"),
@@ -29,6 +36,7 @@ def generate_launch_description():
             DeclareLaunchArgument("omni_cruise_speed", default_value="0.68"),
             DeclareLaunchArgument("omni_corner_speed", default_value="0.34"),
             DeclareLaunchArgument("fast_omni_executor", default_value="true"),
+            DeclareLaunchArgument("rotating_y_high", default_value="-0.28"),
             Node(
                 package="shoot_control_ros2",
                 executable="shoot_control_ros2",
@@ -51,6 +59,27 @@ def generate_launch_description():
                         "navigation_timeout_sec": ParameterValue(
                             LaunchConfiguration("navigation_timeout_sec"), value_type=float
                         ),
+                        "post_shot_dwell_sec": ParameterValue(
+                            LaunchConfiguration("post_shot_dwell_sec"), value_type=float
+                        ),
+                        "allow_ring_blind_fire": ParameterValue(
+                            LaunchConfiguration("allow_ring_blind_fire"), value_type=bool
+                        ),
+                        "real_trim_pos_tolerance": ParameterValue(
+                            LaunchConfiguration("real_trim_pos_tolerance"), value_type=float
+                        ),
+                        "real_trim_yaw_tolerance_deg": ParameterValue(
+                            LaunchConfiguration("real_trim_yaw_tolerance_deg"), value_type=float
+                        ),
+                        "field_origin_offset_x": ParameterValue(
+                            LaunchConfiguration("field_origin_offset_x"), value_type=float
+                        ),
+                        "field_origin_offset_y": ParameterValue(
+                            LaunchConfiguration("field_origin_offset_y"), value_type=float
+                        ),
+                        "field_origin_offset_yaw": ParameterValue(
+                            LaunchConfiguration("field_origin_offset_yaw"), value_type=float
+                        ),
                         "vision_alignment": ParameterValue(
                             LaunchConfiguration("vision_alignment"), value_type=bool
                         ),
@@ -62,6 +91,9 @@ def generate_launch_description():
                         ),
                         "rotating_fire_lead": ParameterValue(
                             LaunchConfiguration("rotating_fire_lead"), value_type=float
+                        ),
+                        "rotating_y_high": ParameterValue(
+                            LaunchConfiguration("rotating_y_high"), value_type=float
                         ),
                         "omni_cruise_speed": ParameterValue(
                             LaunchConfiguration("omni_cruise_speed"), value_type=float

@@ -9,6 +9,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <thread>
 
 #include "geometry_msgs/msg/twist.hpp"
 #include "nav_msgs/msg/odometry.hpp"
@@ -30,6 +31,13 @@ public:
     encoder_resolution_ = declare_parameter<int>("encoder_resolution", 3960);
     imu_type_ = declare_parameter<int>("imu_type", 69);
     const auto cmd_last_time_ms = declare_parameter<int>("cmd_last_time", 250);
+    const auto do_pid_interval = declare_parameter<int>("do_pid_interval", 10);
+    const auto kp = declare_parameter<int>("kp", 280);
+    const auto ki = declare_parameter<int>("ki", 2200);
+    const auto kd = declare_parameter<int>("kd", 5);
+    const auto ko = declare_parameter<int>("ko", 10);
+    const auto startup_delay_ms = declare_parameter<int>("startup_delay_ms", 1500);
+    const auto odom_timeout_ms = declare_parameter<int>("odom_timeout_ms", 500);
     imu_divider_parameter_ = declare_parameter<int>("imu_divider", 1);
     max_speed_x_ = declare_parameter<int>("max_v_liner_x", 250);
     max_speed_y_ = declare_parameter<int>("max_v_liner_y", 250);
@@ -45,10 +53,14 @@ public:
     const auto odom_topic = declare_parameter<std::string>("wheel_odom_topic", "/wheel_odom");
     const auto odom_frame = declare_parameter<std::string>("odom_frame", "odom");
     const auto base_frame = declare_parameter<std::string>("base_frame", "base_footprint");
-    if (rate <= 0.0 || cmd_last_time_ms <= 0 || imu_divider_parameter_ <= 0) {
-      throw std::invalid_argument("control_rate, cmd_last_time, and imu_divider must be positive");
+    if (rate <= 0.0 || cmd_last_time_ms <= 0 || odom_timeout_ms <= 0 ||
+      imu_divider_parameter_ <= 0)
+    {
+      throw std::invalid_argument(
+              "control_rate, cmd_last_time, odom_timeout_ms, and imu_divider must be positive");
     }
     command_timeout_ = std::chrono::milliseconds(cmd_last_time_ms);
+    odom_timeout_ = std::chrono::milliseconds(odom_timeout_ms);
 
     std::string error;
     if (!serial_.open(port, static_cast<unsigned int>(baud), error)) {
@@ -56,11 +68,23 @@ public:
       throw std::runtime_error(error);
     }
     RCLCPP_INFO(get_logger(), "Connected to base serial port %s at %ld baud", port.c_str(), baud);
+    if (startup_delay_ms > 0) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(startup_delay_ms));
+    }
+    if (!serial_.flush()) {
+      RCLCPP_WARN(get_logger(), "Could not flush base serial buffers before startup exchange");
+    }
 
     parameter_.fields.wheel_diameter = static_cast<uint16_t>(wheel_diameter_);
     parameter_.fields.wheel_track = static_cast<uint16_t>(wheel_track_);
     parameter_.fields.encoder_resolution = static_cast<uint16_t>(encoder_resolution_);
     parameter_.fields.imu_type = static_cast<uint8_t>(imu_type_);
+    parameter_.fields.do_pid_interval = static_cast<uint8_t>(do_pid_interval);
+    parameter_.fields.kp = static_cast<uint16_t>(kp);
+    parameter_.fields.ki = static_cast<uint16_t>(ki);
+    parameter_.fields.kd = static_cast<uint16_t>(kd);
+    parameter_.fields.ko = static_cast<uint16_t>(ko);
+    parameter_.fields.cmd_last_time = static_cast<uint16_t>(cmd_last_time_ms);
     parameter_.fields.max_v_liner_x = static_cast<uint16_t>(max_speed_x_);
     parameter_.fields.max_v_liner_y = static_cast<uint16_t>(max_speed_y_);
     parameter_.fields.max_v_angular_z = static_cast<uint16_t>(max_speed_z_);
@@ -73,12 +97,30 @@ public:
       cmd_topic, 50, std::bind(&AbotBaseDriver::command_callback, this, std::placeholders::_1));
     odom_frame_ = odom_frame;
     base_frame_ = base_frame;
-    last_ramp_time_ = now();
-    last_command_time_ = std::chrono::steady_clock::now();
+    last_control_time_ = std::chrono::steady_clock::now();
+    last_valid_odom_time_ = last_control_time_;
+    last_command_time_ = last_control_time_;
     timer_ = create_wall_timer(
       std::chrono::duration<double>(1.0 / rate), std::bind(&AbotBaseDriver::control_cycle, this));
     RCLCPP_INFO(get_logger(), "Base driver subscribed to %s; publishing raw wheel odometry on %s at %.1f Hz",
       cmd_topic.c_str(), odom_topic.c_str(), rate);
+  }
+
+  ~AbotBaseDriver() override
+  {
+    timer_.reset();
+    if (!serial_.is_open()) {
+      return;
+    }
+    const abot_driver_ros2::RobotVelocity zero_velocity{0, 0, 0};
+    abot_driver_ros2::Frame response;
+    if (!serial_.transact(
+        abot_driver_ros2::ID_SET_VELOCITY,
+        reinterpret_cast<const uint8_t *>(&zero_velocity),
+        sizeof(zero_velocity), response, 100))
+    {
+      RCLCPP_ERROR(get_logger(), "Failed to send zero velocity during base driver shutdown");
+    }
   }
 
 private:
@@ -86,7 +128,7 @@ private:
   {
     abot_driver_ros2::Frame response;
     if (serial_.transact(abot_driver_ros2::ID_GET_VERSION, response, 150) &&
-      response.payload.size() >= sizeof(abot_driver_ros2::RobotFirmware))
+      response.payload_size >= sizeof(abot_driver_ros2::RobotFirmware))
     {
       abot_driver_ros2::RobotFirmware firmware{};
       std::memcpy(&firmware, response.payload.data(), sizeof(firmware));
@@ -127,44 +169,56 @@ private:
   void control_cycle()
   {
     const auto steady_now = std::chrono::steady_clock::now();
+    double dt = std::chrono::duration<double>(steady_now - last_control_time_).count();
+    dt = std::clamp(dt, 0.001, 0.10);
+    last_control_time_ = steady_now;
     if (steady_now - last_command_time_ > command_timeout_) {
       target_x_ = 0.0;
       target_y_ = 0.0;
       target_z_ = 0.0;
     }
-    const auto stamp = now();
-    double dt = (stamp - last_ramp_time_).seconds();
-    if (dt < 0.02) {
-      return;
+    const bool odometry_stale = steady_now - last_valid_odom_time_ >= odom_timeout_;
+    if (odometry_stale) {
+      target_x_ = 0.0;
+      target_y_ = 0.0;
+      target_z_ = 0.0;
+      current_x_ = 0.0;
+      current_y_ = 0.0;
+      current_z_ = 0.0;
+      RCLCPP_WARN_THROTTLE(
+        get_logger(), *get_clock(), 3000,
+        "No valid wheel odometry for %ld ms; forcing zero velocity",
+        static_cast<long>(odom_timeout_.count()));
+    } else {
+      current_x_ = ramp_axis(target_x_, current_x_, max_accel_x_, max_decel_x_, dt);
+      current_y_ = ramp_axis(target_y_, current_y_, max_accel_y_, max_decel_y_, dt);
+      current_z_ = ramp_axis(target_z_, current_z_, max_accel_z_, max_decel_z_, dt);
     }
-    dt = std::min(dt, 0.10);
-    last_ramp_time_ = stamp;
-    current_x_ = ramp_axis(target_x_, current_x_, max_accel_x_, max_decel_x_, dt);
-    current_y_ = ramp_axis(target_y_, current_y_, max_accel_y_, max_decel_y_, dt);
-    current_z_ = ramp_axis(target_z_, current_z_, max_accel_z_, max_decel_z_, dt);
 
     const abot_driver_ros2::RobotVelocity velocity{
       static_cast<int16_t>(current_x_), static_cast<int16_t>(current_y_), static_cast<int16_t>(current_z_)};
-    if (velocity.linear_x != last_sent_velocity_.linear_x ||
+    if (odometry_stale || velocity.linear_x != last_sent_velocity_.linear_x ||
       velocity.linear_y != last_sent_velocity_.linear_y ||
       velocity.angular_z != last_sent_velocity_.angular_z ||
       velocity.linear_x != 0 || velocity.linear_y != 0 || velocity.angular_z != 0)
     {
       abot_driver_ros2::Frame response;
-      if (!serial_.transact(
+      if (serial_.transact(
           abot_driver_ros2::ID_SET_VELOCITY,
           reinterpret_cast<const uint8_t *>(&velocity), sizeof(velocity), response, 60))
       {
-        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 3000, "Base velocity command response timed out");
+        last_sent_velocity_ = velocity;
+      } else {
+        RCLCPP_WARN_THROTTLE(
+          get_logger(), *get_clock(), 3000, "Base velocity command response timed out");
       }
-      last_sent_velocity_ = velocity;
     }
 
     abot_driver_ros2::Frame odom_response;
     if (serial_.transact(abot_driver_ros2::ID_GET_ODOM, odom_response, 60) &&
-      odom_response.id == abot_driver_ros2::ID_GET_ODOM &&
-      odom_response.payload.size() >= sizeof(abot_driver_ros2::RobotOdometry))
+      odom_response.payload_size >= sizeof(abot_driver_ros2::RobotOdometry))
     {
+      last_valid_odom_time_ = std::chrono::steady_clock::now();
       const auto odometry_stamp = now();
       std::memcpy(&odometry_, odom_response.payload.data(), sizeof(odometry_));
       publish_odometry(odometry_stamp);
@@ -241,9 +295,11 @@ private:
   rclcpp::Publisher<sensor_msgs::msg::MagneticField>::SharedPtr mag_pub_;
   rclcpp::Subscription<geometry_msgs::msg::Twist>::SharedPtr cmd_sub_;
   rclcpp::TimerBase::SharedPtr timer_;
-  rclcpp::Time last_ramp_time_{0, 0, RCL_ROS_TIME};
+  std::chrono::steady_clock::time_point last_control_time_{};
+  std::chrono::steady_clock::time_point last_valid_odom_time_{};
   std::chrono::steady_clock::time_point last_command_time_{};
   std::chrono::milliseconds command_timeout_{250};
+  std::chrono::milliseconds odom_timeout_{500};
   std::string odom_frame_{"odom"};
   std::string base_frame_{"base_footprint"};
   int wheel_diameter_{97}, wheel_track_{225}, encoder_resolution_{3960}, imu_type_{69};

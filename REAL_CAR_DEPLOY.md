@@ -6,7 +6,7 @@
 |---|---|---|
 | 底盘、IMU、里程计 | Gazebo、`truth_odom.py`、仿真 EKF | `abot_driver_ros2` 的真实串口底盘、IMU 与 `hardware_ekf.yaml` |
 | 激光与地图定位 | `map_scan.py`、仿真静态 `map -> odom`、仿真 AMCL | 实车 `/scan`、真实建图地图与 AMCL（`tf_broadcast: true`） |
-| 相机与视觉 | Gazebo 相机、仿真 CameraInfo、`simulation_mode:=true` | 实机相机 CameraInfo、`simulation_mode:=false`、线索服务与目标检测 50Hz |
+| 相机与视觉 | Gazebo 相机、仿真 CameraInfo、`simulation_mode:=true` | 实机相机 CameraInfo、`simulation_mode:=false`、线索服务与目标检测默认 15Hz |
 | 靶标与场地 | `shoot_sim.py`、`target_motion.py`、Gazebo 世界 | 实际靶标与比赛场地 |
 
 `real_car.launch.py` 只启动硬件驱动、Nav2 和视觉，不包含 Gazebo、仿真里程计/雷达、靶标仿真或静态 `map -> odom`。
@@ -18,6 +18,30 @@
 3. 在 **1.5m、1.9m** 两个距离做实弹两点外参/落点标定，记录相机到枪口偏移及 `rotating_fire_lead`、`moving_fire_lead`。
 4. 首跑限制全向巡航速度为 **0.40m/s**、拐角速度为 **0.20m/s**；确认里程计、急停和速度方向后再逐步提高。
 5. 用真实场地地图启动 AMCL；完成建图后将定位参数切换至工程中的 `slam_toolbox_localization.yaml`，并核对 `map -> odom -> base_footprint` 连通。
+
+
+
+## 热点、SSH/VNC 与无显示器部署
+
+- 远程操作统一使用有线网或同一稳定热点入口；SSH 和 VNC 使用同一台机器人地址，先确认 SSH 链路，再启动长时间建图或遥测。
+- 无显示器部署不需要启动 RViz；保持 VNC 虚拟桌面分辨率固定，网络切换后先确认 SSH 仍连通，再刷新 VNC。遥测桥仅在活跃图像源上编码 JPEG，地图通过 map_version 协商减少重复传输。
+- fastdds_local_shm.xml 的 UDP 白名单限制为 loopback，ROS 2 节点间数据应走本机共享内存；不要把此配置用于跨主机 ROS 2 通信。
+- 默认摄像头处理频率为 15 Hz。若相机输出格式或设备路径不同，可在宿主环境设置 VIDEO_DEVICE、TARGET_RATE、TAG_SIZE 后由 docker/run_real_car.sh 透传。
+- 可选 CAMERA_APPLY_V4L2=1 会用 v4l2-ctl 设置 640×480 MJPEG。曝光自动模式与绝对曝光值需按摄像头实际支持的 controls 显式设置 CAMERA_EXPOSURE_AUTO / CAMERA_EXPOSURE_ABSOLUTE；未设置时保留摄像头当前曝光。
+
+## ArUco 尺度与地图原点参数
+
+- 实车 TAG_SIZE 应按 ArUco 黑色标记外缘实测边长填写，不要把白色画布边缘算入尺寸；默认值为 0.07 m。
+- field_origin_offset_x、field_origin_offset_y 单位为米，field_origin_offset_yaw 单位为弧度。默认均为 0.0，直接使用原场地点位；只有实测出地图原点偏移后才设置。
+- post_shot_dwell_sec 实车默认 0.45 s；仿真 use_sim_time=true 时控制节点将其置为 0.0。实车精定位默认 2.5 cm / 1.5°，仿真沿用 0.8 cm / 0.5°。
+
+## 首跑核对
+
+1. ros2 launch shoot_bringup real_car.launch.py --show-args 核对相机设备、target_processing_rate、target_tag_size 和 use_slam 参数。
+2. 建图使用 use_slam=true：仅启动 slam_toolbox/online_async_launch.py，不启动 Nav2 规划/控制器；导航使用 use_slam=false 并提供地图。
+3. 比赛前确认 /camera/image_raw、/target/detections、/scan、/odom 时间戳持续更新；底盘里程计超时 500 ms 会要求零速，控制串口参数仍按原 64 字节协议发送。
+4. 运行 docker/run_real_car.sh start 或 slam 结束后检查 real_logs/ 与 real_maps/ 属主可由当前用户读写。SIGTERM 会给建图容器 15 秒保存地图，其他模式 5 秒。
+5. 需要固定串口设备名时，先用 udevadm info --query=property --name=/dev/ttyUSB0 读取对应设备的 ID_SERIAL_SHORT，填入 docker/99-shoot-car.rules 模板；加载规则需要管理员权限。
 
 ## 两终端启动
 

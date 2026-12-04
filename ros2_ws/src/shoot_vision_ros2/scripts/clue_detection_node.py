@@ -16,6 +16,7 @@ import rclpy
 from ament_index_python.packages import get_package_share_directory
 from cv_bridge import CvBridge
 from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import Image
 from std_srvs.srv import Trigger
 
@@ -44,7 +45,7 @@ class ClueDetectionNode(Node):
         self.declare_parameter("image_topic", "/camera/image_raw")
         self.declare_parameter("fruit_model_path", str(share / "models" / "fruit_cls.onnx"))
         self.declare_parameter("confidence_threshold", 0.90)
-        self.declare_parameter("api_timeout", 10.0)
+        self.declare_parameter("api_timeout", 3.0)
         self.declare_parameter("api_retry", 2)
         self.declare_parameter("illumination_preprocess", True)
         self.declare_parameter("illumination_clip_limit", 2.0)
@@ -72,7 +73,10 @@ class ClueDetectionNode(Node):
             clipLimit=clip_limit, tileGridSize=(grid_size, grid_size)
         )
         self.create_subscription(
-            Image, str(self.get_parameter("image_topic").value), self.image_callback, 10
+            Image,
+            str(self.get_parameter("image_topic").value),
+            self.image_callback,
+            qos_profile_sensor_data,
         )
         self.service = self.create_service(Trigger, "/clue_detection", self.detect_clue)
         self._warmup()
@@ -151,6 +155,7 @@ class ClueDetectionNode(Node):
                 api_key=self._api_key(),
                 base_url=os.environ.get("DOUBAO_BASE_URL", ARK_BASE),
                 timeout=self.api_timeout,
+                max_retries=0,
             )
         return self.client
 
@@ -401,9 +406,12 @@ def main(args=None):
     node = ClueDetectionNode()
     try:
         rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
     finally:
         node.destroy_node()
-        rclpy.shutdown()
+        if rclpy.ok():
+            rclpy.shutdown()
 
 
 if __name__ == "__main__":

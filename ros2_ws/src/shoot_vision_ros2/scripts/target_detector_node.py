@@ -112,7 +112,12 @@ class TargetDetector(Node):
         if self.processing_period_ns <= 0:
             raise ValueError("processing_rate must be positive")
         self.last_image_stamp_ns = 0
+        self.last_ring_diagnostic_wall = 0.0
+        self.last_real_ring_wall = 0.0
+        self.ring_luma_stats = (0.0, 0.0, 0.0)
         self.camera_frame = str(self.get_parameter("camera_frame").value)
+        self.camera_info_topic = str(self.get_parameter("camera_info_topic").value)
+        self.camera_info_received = False
         self.simulation_mode = bool(self.get_parameter("simulation_mode").value)
         self.active_target_id = 255 if self.simulation_mode else None
         self.dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
@@ -125,22 +130,24 @@ class TargetDetector(Node):
         if simulated is None:
             raise FileNotFoundError("Simulated ring texture is missing: {}".format(texture_path))
         self.ring_templates = (
-            [simulated]
+            [("sim_texture", simulated)]
             if self.simulation_mode
-            else [self.ring_template, simulated]
+            else [("real_52", self.ring_template), ("sim_texture", simulated)]
         )
         self.detections_pub = self.create_publisher(MarkerArray, "/target/detections", 10)
         self.image_pub = self.create_publisher(Image, "/target/detection_image", 10)
-        self.create_subscription(CameraInfo, str(self.get_parameter("camera_info_topic").value), self.camera_info, 10)
+        self.create_subscription(CameraInfo, self.camera_info_topic, self.camera_info, 10)
         self.create_subscription(
             Image,
             str(self.get_parameter("image_topic").value),
             self.image_callback,
             qos_profile_sensor_data,
         )
-        if self.simulation_mode:
-            self.create_subscription(UInt8, "/shoot_sim/target_id", self.target_callback, 10)
-        self.get_logger().info("Target detector ready: ArUco 4x4 IDs 1..8 and 52.png ring template")
+        self.create_subscription(UInt8, "/shoot_sim/target_id", self.target_callback, 10)
+        self.get_logger().info(
+            "Target detector ready: ArUco 4x4 IDs 1..8, tag_size={:.8f}m, "
+            "and 52.png ring template".format(self.tag_size)
+        )
 
     def target_callback(self, message):
         self.active_target_id = int(message.data)
@@ -155,6 +162,16 @@ class TargetDetector(Node):
             if len(message.d) >= 4:
                 self.distortion = np.asarray(message.d, dtype=np.float64)
             self.camera_matrix = self._make_camera_matrix()
+            if not self.camera_info_received:
+                self.get_logger().info(
+                    "CameraInfo active topic={} frame={} size={}x{} fx={:.3f} fy={:.3f} "
+                    "cx={:.3f} cy={:.3f} distortion_model={}".format(
+                        self.camera_info_topic, message.header.frame_id,
+                        message.width, message.height, self.fx, self.fy,
+                        self.cx, self.cy, message.distortion_model,
+                    )
+                )
+                self.camera_info_received = True
 
     def _marker(self, marker_id, stamp, x, y, z, size, color):
         marker = Marker()
@@ -183,9 +200,10 @@ class TargetDetector(Node):
             (max(1, int(gray.shape[1] * match_scale)), max(1, int(gray.shape[0] * match_scale))),
             interpolation=cv2.INTER_AREA,
         )
-        best_score = -1.0
-        best = None
-        for source in self.ring_templates:
+        best_any = None
+        best_valid = None
+        out_of_range = 0
+        for source_name, source in self.ring_templates:
             for size in (24, 32, 42, 54, 70, 90, 115, 145, 180, 220, 270, 320):
                 width = int(size * match_scale)
                 height = max(8, int(width * source.shape[0] / source.shape[1]))
@@ -194,40 +212,96 @@ class TargetDetector(Node):
                 template = cv2.resize(source, (width, height), interpolation=cv2.INTER_AREA)
                 scores = cv2.matchTemplate(search_image, template, cv2.TM_CCOEFF_NORMED)
                 _, score, _, location = cv2.minMaxLoc(scores)
-                if score > best_score:
-                    best_score = score
-                    best = ((location[0] + width / 2.0) / match_scale,
-                            (location[1] + height / 2.0) / match_scale,
-                            width / match_scale, height / match_scale)
-        if (best is None or best_score < self.ring_min_score or
-                self.fx * self.ring_diameter / max(best[2], best[3]) > self.ring_max_distance):
-            # The outer rim can be cut off by the camera edge.  Require both
-            # an actual circular edge and the yellow centre of the scoring face.
+                full_width = width / match_scale
+                full_height = height / match_scale
+                distance = self.fx * self.ring_diameter / max(full_width, full_height)
+                candidate = (
+                    float(score), source_name,
+                    (location[0] + width / 2.0) / match_scale,
+                    (location[1] + height / 2.0) / match_scale,
+                    full_width, full_height, distance,
+                )
+                if best_any is None or candidate[0] > best_any[0]:
+                    best_any = candidate
+                if distance > self.ring_max_distance:
+                    out_of_range += 1
+                    continue
+                if best_valid is None or candidate[0] > best_valid[0]:
+                    best_valid = candidate
+
+        use_template = best_valid is not None and best_valid[0] >= self.ring_min_score
+        hough_count = 0
+        hough_details = []
+        hough_valid = []
+        circles = None
+        if not use_template:
             hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
             small = cv2.resize(gray, None, fx=.5, fy=.5, interpolation=cv2.INTER_AREA)
-            circles = cv2.HoughCircles(cv2.GaussianBlur(small, (5, 5), .7), cv2.HOUGH_GRADIENT,
-                                       1, 10, param1=80, param2=30, minRadius=6, maxRadius=63)
-            if circles is None:
-                return None
+            circles = cv2.HoughCircles(
+                cv2.GaussianBlur(small, (5, 5), .7), cv2.HOUGH_GRADIENT,
+                1, 10, param1=80, param2=30, minRadius=6, maxRadius=63,
+            )
+        if circles is not None:
+            hough_count = len(circles[0])
             for px, py, radius in circles[0] * 2:
                 x, y, r = int(px), int(py), max(3, int(radius * .35))
                 region = hsv[max(0, y-r):y+r+1, max(0, x-r):x+r+1]
                 yellow = cv2.inRange(region, (15, 100, 35), (38, 255, 255))
-                if cv2.countNonZero(yellow) < 8:
-                    continue
+                yellow_count = cv2.countNonZero(yellow)
                 distance = self.fx * .28 / (2 * radius)
-                if distance <= self.ring_max_distance:
-                    return (px, py, (px-self.cx)*distance/self.fx,
-                            (py-self.cy)*distance/self.fy, distance, 0.0)
-            return None
-        px, py, width, height = best
-        diameter_pixels = max(width, height)
-        distance = self.fx * self.ring_diameter / diameter_pixels
-        if distance > self.ring_max_distance:
-            return None
-        lateral = (px - self.cx) * distance / self.fx
-        vertical = (py - self.cy) * distance / self.fy
-        return (px, py, lateral, vertical, distance, best_score)
+                if yellow_count < 8:
+                    reason = "yellow<8"
+                elif distance > self.ring_max_distance:
+                    reason = "distance>max"
+                else:
+                    reason = "accepted"
+                    hough_valid.append((yellow_count, -abs(px-self.cx), px, py, radius, distance))
+                hough_details.append(
+                    "r={:.1f}:yellow={}:d={:.2f}:{}".format(radius, yellow_count, distance, reason)
+                )
+
+        result = None
+        method = "none"
+        if use_template:
+            score, _source, px, py, width, height, distance = best_valid
+            lateral = (px - self.cx) * distance / self.fx
+            vertical = (py - self.cy) * distance / self.fy
+            result = (px, py, lateral, vertical, distance, score)
+            method = "template:{}".format(_source)
+        elif hough_valid:
+            yellow_count, _center_score, px, py, radius, distance = max(hough_valid)
+            result = (
+                px, py,
+                (px-self.cx)*distance/self.fx,
+                (py-self.cy)*distance/self.fy,
+                distance, 0.0,
+            )
+            method = "hough:yellow={}".format(yellow_count)
+
+        now_wall = time.monotonic()
+        if self.simulation_mode and self.active_target_id == 0 and now_wall - self.last_ring_diagnostic_wall >= 1.0:
+            self.last_ring_diagnostic_wall = now_wall
+            any_text = "none" if best_any is None else (
+                "score={:.3f},template={},size={:.0f}x{:.0f},distance={:.2f}m".format(
+                    best_any[0], best_any[1], best_any[4], best_any[5], best_any[6]
+                )
+            )
+            valid_text = "none" if best_valid is None else (
+                "score={:.3f},template={},size={:.0f}x{:.0f},distance={:.2f}m".format(
+                    best_valid[0], best_valid[1], best_valid[4], best_valid[5], best_valid[6]
+                )
+            )
+            raw_std, processed_std, processed_mean = self.ring_luma_stats
+            self.get_logger().info(
+                "RING_DIAG result={} best_any=[{}] best_in_range=[{}] "
+                "score_min={:.2f} distance_max={:.2f}m out_of_range_scales={} "
+                "hough_count={} hough_candidates=[{}] clahe_gray_std={:.1f}->{:.1f} mean={:.1f}".format(
+                    method, any_text, valid_text, self.ring_min_score, self.ring_max_distance,
+                    out_of_range, hough_count, ";".join(hough_details) or "none",
+                    raw_std, processed_std, processed_mean,
+                )
+            )
+        return result
 
     def image_callback(self, message):
         if self.simulation_mode and self.active_target_id == 255:
@@ -243,6 +317,8 @@ class TargetDetector(Node):
         except Exception as error:
             self.get_logger().error("cv_bridge image conversion failed: {}".format(error))
             return
+        ring_active = not self.simulation_mode or self.active_target_id in (None, 0)
+        raw_gray_std = float(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY).std()) if ring_active else 0.0
         preprocess_started = time.perf_counter()
         image = preprocess_illumination(
             image,
@@ -252,6 +328,8 @@ class TargetDetector(Node):
         )
         preprocess_ms = (time.perf_counter() - preprocess_started) * 1000.0
         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+        if ring_active:
+            self.ring_luma_stats = (raw_gray_std, float(gray.std()), float(gray.mean()))
         annotated = None if self.simulation_mode else image.copy()
         output = MarkerArray()
         corners, ids, _rejected = detect_aruco(
@@ -273,8 +351,15 @@ class TargetDetector(Node):
                     cv2.drawFrameAxes(annotated, self.camera_matrix, self.distortion, rvecs[index], tvecs[index], self.tag_size * 0.45)
 
         ring = None
-        if not self.simulation_mode or self.active_target_id in (None, 0):
+        now_wall = time.monotonic()
+        ring_stage_allowed = self.active_target_id in (None, 0)
+        ring_rate_allowed = (
+            self.simulation_mode or now_wall - self.last_real_ring_wall >= 0.2
+        )
+        if ring_stage_allowed and ring_rate_allowed:
             ring = self._ring_detection(gray, image)
+            if not self.simulation_mode:
+                self.last_real_ring_wall = now_wall
         if ring is not None:
             px, py, lateral, vertical, distance, score = ring
             output.markers.append(self._marker(0, message.header.stamp, lateral, vertical, distance, 0.45, (0.95, 0.35, 0.15)))
@@ -300,9 +385,12 @@ def main(args=None):
     node = TargetDetector()
     try:
         rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
     finally:
         node.destroy_node()
-        rclpy.shutdown()
+        if rclpy.ok():
+            rclpy.shutdown()
 
 
 if __name__ == "__main__":

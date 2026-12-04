@@ -79,6 +79,27 @@ private:
     for (size_t axis = 0; axis < 3; ++axis) {
       gyroscope_bias_[axis] = std::stod(match[axis + 1].str());
     }
+    const std::regex acceleration_stdev_pattern(R"(linear_acc_stdev:\s*([^\s#]+))");
+    const std::regex gyroscope_stdev_pattern(R"(angular_vel_stdev:\s*([^\s#]+))");
+    auto load_stdev = [this, &text](const std::regex & pattern, double & destination,
+        const char * name) {
+        std::smatch stdev_match;
+        if (!std::regex_search(text, stdev_match, pattern)) {
+          return;
+        }
+        try {
+          const double value = std::stod(stdev_match[1].str());
+          if (std::isfinite(value) && value > 0.0) {
+            destination = value;
+          } else {
+            RCLCPP_WARN(get_logger(), "Ignoring invalid %s in IMU calibration", name);
+          }
+        } catch (const std::exception &) {
+          RCLCPP_WARN(get_logger(), "Ignoring invalid %s in IMU calibration", name);
+        }
+      };
+    load_stdev(acceleration_stdev_pattern, acceleration_stdev_, "linear_acc_stdev");
+    load_stdev(gyroscope_stdev_pattern, gyroscope_stdev_, "angular_vel_stdev");
     return true;
   }
 
@@ -222,11 +243,11 @@ private:
     const rclcpp::Time stamp(message->header.stamp);
     double dt = filter_initialized_ ? (stamp - last_filter_stamp_).seconds() : 0.0;
     dt = std::clamp(dt, 0.001, 0.1);
-    if (!filter_initialized_) {
+    if (!filter_initialized_ || cutoff_hz_ <= 0.0) {
       filtered_acceleration_ = acceleration;
       filtered_angular_ = angular;
       filter_initialized_ = true;
-    } else if (cutoff_hz_ > 0.0) {
+    } else {
       const double omega = 2.0 * M_PI * cutoff_hz_;
       const double alpha = (omega * dt) / (1.0 + omega * dt);
       for (size_t axis = 0; axis < 3; ++axis) {

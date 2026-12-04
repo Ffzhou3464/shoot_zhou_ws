@@ -4,6 +4,7 @@ import math
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
 
 import cv2
 import rclpy
@@ -23,6 +24,7 @@ class WebTelemetryBridge(Node):
         self.lock = threading.Lock()
         self.bridge = CvBridge()
         self.map_data = None
+        self.map_version = 0
         self.scan_points = []
         self.path_points = []
         self.pose = None
@@ -33,6 +35,7 @@ class WebTelemetryBridge(Node):
         self.detection_stamp = 0.0
         self.camera_jpeg = None
         self.camera_stamp = 0.0
+        self.last_jpeg_encode_wall = 0.0
         map_qos = QoSProfile(
             depth=1,
             reliability=ReliabilityPolicy.RELIABLE,
@@ -61,6 +64,7 @@ class WebTelemetryBridge(Node):
                 "origin": {"x": info.origin.position.x, "y": info.origin.position.y},
                 "data": list(msg.data),
             }
+            self.map_version += 1
 
     def on_scan(self, msg):
         points = []
@@ -79,11 +83,20 @@ class WebTelemetryBridge(Node):
             self.path_points = [[pose.pose.position.x, pose.pose.position.y] for pose in msg.poses]
 
     def _on_image(self, msg, detection):
+        stamp = time.monotonic()
+        with self.lock:
+            detection_is_fresh = (
+                self.detection_jpeg is not None and stamp - self.detection_stamp <= 2.0
+            )
+            if not detection and detection_is_fresh:
+                return
+            if stamp - self.last_jpeg_encode_wall < 0.125:
+                return
+            self.last_jpeg_encode_wall = stamp
         image = self.bridge.imgmsg_to_cv2(msg, desired_encoding="bgr8")
-        ok, encoded = cv2.imencode(".jpg", image, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
+        ok, encoded = cv2.imencode(".jpg", image, [int(cv2.IMWRITE_JPEG_QUALITY), 72])
         if not ok:
             return
-        stamp = time.monotonic()
         jpeg = encoded.tobytes()
         with self.lock:
             if detection:
@@ -123,11 +136,13 @@ class WebTelemetryBridge(Node):
             except Exception:
                 continue
 
-    def snapshot(self):
+    def snapshot(self, known_map_version=None):
         with self.lock:
             self._select_image_locked(time.monotonic())
+            map_data = None if known_map_version == self.map_version else self.map_data
             return {
-                "map": self.map_data,
+                "map_version": self.map_version,
+                "map": map_data,
                 "pose": self.pose,
                 "scan": self.scan_points,
                 "path": self.path_points,
@@ -151,8 +166,20 @@ bridge_node = None
 
 class TelemetryHandler(BaseHTTPRequestHandler):
     def do_GET(self):
-        if self.path == "/api/telemetry":
-            body = json.dumps(bridge_node.snapshot(), separators=(",", ":")).encode()
+        parsed = urlsplit(self.path)
+        if parsed.path in ("/api/telemetry", "/api/map"):
+            values = parse_qs(parsed.query).get("map_version", [])
+            try:
+                known_map_version = int(values[0]) if values else None
+            except ValueError:
+                known_map_version = None
+            snapshot = bridge_node.snapshot(known_map_version)
+            if parsed.path == "/api/map":
+                snapshot = {
+                    "map_version": snapshot["map_version"],
+                    "map": snapshot["map"],
+                }
+            body = json.dumps(snapshot, separators=(",", ":")).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Access-Control-Allow-Origin", "*")
@@ -204,7 +231,8 @@ def main():
         server.shutdown()
         executor.shutdown()
         bridge_node.destroy_node()
-        rclpy.shutdown()
+        if rclpy.ok():
+            rclpy.shutdown()
 
 
 if __name__ == "__main__":

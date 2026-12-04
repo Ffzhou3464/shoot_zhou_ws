@@ -81,6 +81,8 @@ def launch_setup(context, *args, **kwargs):
         "/imu/data@sensor_msgs/msg/Imu[gz.msgs.IMU",
         "/camera/image_raw@sensor_msgs/msg/Image[gz.msgs.Image",
         "/camera/camera_info@sensor_msgs/msg/CameraInfo[gz.msgs.CameraInfo",
+        "/world/shoot_world/model/shoot_rotating_target/joint_state@sensor_msgs/msg/JointState[gz.msgs.Model",
+        "/world/shoot_world/model/shoot_moving_target/joint_state@sensor_msgs/msg/JointState[gz.msgs.Model",
         "/model/shoot_rotating_target/joint/rotor_joint/cmd_vel@std_msgs/msg/Float64]gz.msgs.Double",
         "/model/shoot_moving_target/joint/moving_slide/cmd_vel@std_msgs/msg/Float64]gz.msgs.Double",
     ]
@@ -90,6 +92,8 @@ def launch_setup(context, *args, **kwargs):
     bridge_remappings = [
         ("/world/shoot_world/clock", "/clock"),
         ("/camera/camera_info", "/camera/gz_camera_info"),
+        ("/world/shoot_world/model/shoot_rotating_target/joint_state", "/shoot_sim/rotating_joint_state"),
+        ("/world/shoot_world/model/shoot_moving_target/joint_state", "/shoot_sim/moving_joint_state"),
     ]
     if realistic_sim:
         bridge_remappings.extend([

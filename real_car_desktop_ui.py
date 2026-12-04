@@ -1846,6 +1846,10 @@ class MainWindow(QMainWindow):
         env = QProcessEnvironment.systemEnvironment()
         values = self.apply_vision_environment(env, self._vision_settings_for_start())
         values["SHOOT_ZHOU_CONTAINER_NAME"] = self.container_name
+        for passthrough_key in ("SHOOT_PULSE_MS", "SHOOT_CONTROL_ARGS"):
+            passthrough_value = os.environ.get(passthrough_key, "").strip()
+            if passthrough_value:
+                values[passthrough_key] = passthrough_value
         assignments = " ".join(
             shlex.quote(f"{key}={value}") for key, value in values.items()
         )

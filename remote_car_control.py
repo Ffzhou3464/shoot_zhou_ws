@@ -346,13 +346,15 @@ class RemoteTunnelWorker(QThread):
             with self._lock:
                 self._process = process
             self.connection_state.emit("SSH 隧道连接中")
+            ready_emitted = False
             while not self.isInterruptionRequested() and not self._stop_event.wait(0.25) and process.poll() is None:
-                try:
-                    with socket.create_connection(("127.0.0.1", self.local_port), timeout=0.25):
-                        self.connection_state.emit("已就绪")
-                        break
-                except OSError:
-                    continue
+                if not ready_emitted:
+                    try:
+                        with socket.create_connection(("127.0.0.1", self.local_port), timeout=0.25):
+                            self.connection_state.emit("已就绪")
+                            ready_emitted = True
+                    except OSError:
+                        pass
             if process.poll() is None:
                 process.terminate()
                 try:

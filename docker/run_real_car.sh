@@ -179,7 +179,7 @@ launch_logged vision ros2 launch shoot_bringup real_car.launch.py \
     use_camera:=true use_vision:=true use_slam:=false \
     "video_device:=${VIDEO_DEVICE:-/dev/video0}" \
     "target_tag_size:=${TAG_SIZE:-0.07}" \
-    "target_processing_rate:=${TARGET_RATE:-15.0}")
+    "target_processing_rate:=${TARGET_RATE:-15.0}"
 launch_logged bridge ros2 run shoot_bringup web_telemetry_bridge.py
 if [[ "$mode" == slam ]]; then
     wait_for_active /slam_toolbox

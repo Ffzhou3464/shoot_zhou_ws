@@ -7,6 +7,7 @@ from ament_index_python.packages import get_package_share_directory, get_package
 from launch import LaunchDescription
 from launch.actions import (
     DeclareLaunchArgument,
+    GroupAction,
     IncludeLaunchDescription,
     OpaqueFunction,
     SetEnvironmentVariable,
@@ -14,7 +15,7 @@ from launch.actions import (
 from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
-from launch_ros.actions import Node
+from launch_ros.actions import Node, SetRemap
 from launch_ros.parameter_descriptions import ParameterValue
 
 
@@ -155,6 +156,35 @@ def generate_launch_description():
     def build_camera(context, *args, **kwargs):
         if LaunchConfiguration("use_camera").perform(context).lower() != "true":
             return []
+        backend = LaunchConfiguration("camera_backend").perform(context).strip().lower()
+        fps_text = LaunchConfiguration("camera_fps").perform(context).strip()
+        fps = int(fps_text) if fps_text else 30
+        if backend == "orbbec":
+            orbbec_share = Path(get_package_share_directory("orbbec_camera"))
+            launch_name = LaunchConfiguration("orbbec_launch_file").perform(context).strip() or "gemini2.launch.py"
+            orbbec_launch = orbbec_share / "launch" / launch_name
+            if not orbbec_launch.is_file():
+                raise RuntimeError(f"orbbec_camera launch file not found: {orbbec_launch}")
+            return [GroupAction([
+                SetRemap(src="/camera/color/image_raw", dst="/camera/image_raw"),
+                SetRemap(src="/camera/color/camera_info", dst="/camera/camera_info"),
+                IncludeLaunchDescription(
+                    PythonLaunchDescriptionSource(str(orbbec_launch)),
+                    launch_arguments={
+                        "camera_name": "camera",
+                        "enable_color": "true",
+                        "enable_depth": "false",
+                        "enable_ir": "false",
+                        "enable_point_cloud": "false",
+                        "enable_colored_point_cloud": "false",
+                        "depth_registration": "false",
+                        "publish_tf": "false",
+                        "color_width": "640",
+                        "color_height": "480",
+                        "color_fps": str(max(5, fps)),
+                    }.items(),
+                ),
+            ])]
         params = {
             "video_device": LaunchConfiguration("video_device").perform(context),
             "image_size": [640, 480],
@@ -164,11 +194,9 @@ def generate_launch_description():
         pixel_format = LaunchConfiguration("camera_pixel_format").perform(context).strip()
         if pixel_format:
             params["pixel_format"] = pixel_format
-        fps_text = LaunchConfiguration("camera_fps").perform(context).strip()
-        if fps_text:
-            fps = int(fps_text)
-            if fps > 0:
-                params["time_per_frame"] = [1, fps]
+        if fps > 0:
+            effective_fps = min(fps, 30) if pixel_format.upper() == "YUYV" else fps
+            params["time_per_frame"] = [1, effective_fps]
         return [Node(
             package="v4l2_camera",
             executable="v4l2_camera_node",
@@ -208,7 +236,9 @@ def generate_launch_description():
         DeclareLaunchArgument("lidar_frame", default_value="laser_link"),
         DeclareLaunchArgument("use_camera", default_value="true"),
         DeclareLaunchArgument("video_device", default_value="/dev/video0"),
-        DeclareLaunchArgument("camera_pixel_format", default_value="MJPG"),
+        DeclareLaunchArgument("camera_backend", default_value="orbbec"),
+        DeclareLaunchArgument("orbbec_launch_file", default_value="gemini2.launch.py"),
+        DeclareLaunchArgument("camera_pixel_format", default_value="YUYV"),
         DeclareLaunchArgument("camera_fps", default_value="60"),
         DeclareLaunchArgument("use_slam", default_value="false"),
         DeclareLaunchArgument("target_processing_rate", default_value="50.0"),

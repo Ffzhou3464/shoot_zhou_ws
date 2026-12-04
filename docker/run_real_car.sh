@@ -176,7 +176,9 @@ nav_args=(ros2 launch shoot_bringup real_car.launch.py \
     use_hardware:=false use_navigation:=true use_vision:=false \
     use_lidar:=true use_camera:=false "use_slam:=$slam_enabled" \
     "video_device:=${VIDEO_DEVICE:-/dev/video0}" \
-    "camera_pixel_format:=${CAMERA_PIXEL_FORMAT:-MJPG}" \
+    "camera_backend:=${CAMERA_BACKEND:-orbbec}" \
+    "orbbec_launch_file:=${ORBBEC_LAUNCH_FILE:-gemini2.launch.py}" \
+    "camera_pixel_format:=${CAMERA_PIXEL_FORMAT:-YUYV}" \
     "camera_fps:=${CAMERA_FPS:-60}" \
     "target_tag_size:=${TAG_SIZE:-0.07}" \
     "target_processing_rate:=${TARGET_RATE:-50.0}")
@@ -189,7 +191,9 @@ launch_logged vision ros2 launch shoot_bringup real_car.launch.py \
     use_hardware:=false use_navigation:=false use_lidar:=false \
     use_camera:=true use_vision:=true use_slam:=false \
     "video_device:=${VIDEO_DEVICE:-/dev/video0}" \
-    "camera_pixel_format:=${CAMERA_PIXEL_FORMAT:-MJPG}" \
+    "camera_backend:=${CAMERA_BACKEND:-orbbec}" \
+    "orbbec_launch_file:=${ORBBEC_LAUNCH_FILE:-gemini2.launch.py}" \
+    "camera_pixel_format:=${CAMERA_PIXEL_FORMAT:-YUYV}" \
     "camera_fps:=${CAMERA_FPS:-60}" \
     "target_tag_size:=${TAG_SIZE:-0.07}" \
     "target_processing_rate:=${TARGET_RATE:-50.0}"
@@ -368,9 +372,9 @@ configure_camera() {
         fi
     fi
 }
-if [[ -e "${VIDEO_DEVICE:-/dev/video0}" ]]; then
-  configure_camera
-  setsid ros2 launch shoot_bringup real_car.launch.py use_hardware:=false use_navigation:=false use_lidar:=false use_camera:=true use_vision:=true use_slam:=false video_device:="${VIDEO_DEVICE:-/dev/video0}" camera_pixel_format:="${CAMERA_PIXEL_FORMAT:-MJPG}" camera_fps:="${CAMERA_FPS:-60}" target_tag_size:="${TAG_SIZE:-0.07}" target_processing_rate:="${TARGET_RATE:-50.0}" >>/ws/real_logs/vision.log 2>&1 &
+if [[ "${CAMERA_BACKEND:-orbbec}" == "orbbec" || -e "${VIDEO_DEVICE:-/dev/video0}" ]]; then
+  if [[ "${CAMERA_BACKEND:-orbbec}" != "orbbec" ]]; then configure_camera; fi
+  setsid ros2 launch shoot_bringup real_car.launch.py use_hardware:=false use_navigation:=false use_lidar:=false use_camera:=true use_vision:=true use_slam:=false video_device:="${VIDEO_DEVICE:-/dev/video0}" camera_backend:="${CAMERA_BACKEND:-orbbec}" orbbec_launch_file:="${ORBBEC_LAUNCH_FILE:-gemini2.launch.py}" camera_pixel_format:="${CAMERA_PIXEL_FORMAT:-YUYV}" camera_fps:="${CAMERA_FPS:-60}" target_tag_size:="${TAG_SIZE:-0.07}" target_processing_rate:="${TARGET_RATE:-50.0}" >>/ws/real_logs/vision.log 2>&1 &
   pids+=("$!")
   setsid ros2 run shoot_bringup web_telemetry_bridge.py >>/ws/real_logs/bridge.log 2>&1 &
   pids+=("$!")
@@ -438,7 +442,9 @@ docker_args=(
     -e "VIDEO_DEVICE=${VIDEO_DEVICE:-/dev/video0}"
     -e "TAG_SIZE=${TAG_SIZE:-0.07}"
     -e "TARGET_RATE=${TARGET_RATE:-50.0}"
-    -e "CAMERA_PIXEL_FORMAT=${CAMERA_PIXEL_FORMAT:-MJPG}"
+    -e "CAMERA_BACKEND=${CAMERA_BACKEND:-orbbec}"
+    -e "ORBBEC_LAUNCH_FILE=${ORBBEC_LAUNCH_FILE:-gemini2.launch.py}"
+    -e "CAMERA_PIXEL_FORMAT=${CAMERA_PIXEL_FORMAT:-YUYV}"
     -e "CAMERA_FPS=${CAMERA_FPS:-60}"
     -e "SHOOT_CONTROL_ARGS=${SHOOT_CONTROL_ARGS:-}"
     -e "SHOOT_PULSE_MS=${SHOOT_PULSE_MS:-180}"

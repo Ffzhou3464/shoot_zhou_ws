@@ -17,6 +17,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ros-jazzy-joint-state-publisher \
     ros-jazzy-xacro \
     ros-jazzy-v4l2-camera \
+    ros-jazzy-orbbec-camera \
     build-essential \
     git \
     python3-colcon-common-extensions \

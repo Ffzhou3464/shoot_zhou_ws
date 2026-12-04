@@ -1538,7 +1538,7 @@ class MainWindow(QMainWindow):
                 ("底盘", self._remote_device_exists("dev_abot"), process_active and "abot_base_driver" in hardware, hardware),
                 ("IMU 已校准", self._remote_map_exists("imu_calibration"), process_active and "abot_imu_filter" in hardware, hardware),
                 ("A1 雷达", self._remote_device_exists("dev_rplidar"), process_active and ("rplidar_node" in nav or "sllidar_node" in nav), nav),
-                ("相机", video_selected, process_active and "v4l2_camera" in vision, vision),
+                ("相机", video_selected, process_active and ("v4l2_camera" in vision or "orbbec_camera" in vision), vision),
                 ("Nav2", process_active, process_active and ("bt_navigator is active" in nav or "bt_navigator is active" in self.readiness_text), nav + self.readiness_text),
                 ("视觉", process_active, process_active and ("shoot_target_detector" in vision or "shoot_clue_detection" in vision), vision),
                 ("主控", process_active, process_active and "shoot_control" in control, control),
@@ -1554,7 +1554,7 @@ class MainWindow(QMainWindow):
         elif self.ui_mode == "shoot":
             modules = [
                 ("射击串口", self._remote_device_exists("dev_shoot"), process_active and ("abot_shoot_driver" in control or "Shooter ready" in self.readiness_text), control + self.readiness_text),
-                ("相机", video_selected, process_active and "v4l2_camera" in vision, vision),
+                ("相机", video_selected, process_active and ("v4l2_camera" in vision or "orbbec_camera" in vision), vision),
             ]
         else:
             modules = [
@@ -1638,7 +1638,7 @@ class MainWindow(QMainWindow):
                 ("A1 雷达", process_active and Path("/dev/rplidar").exists(),
                  process_active and ("rplidar_node" in nav or "sllidar_node" in nav), nav),
                 ("相机", process_active and Path(self.current_video_device()).exists(),
-                 process_active and "v4l2_camera" in vision, vision),
+                 process_active and ("v4l2_camera" in vision or "orbbec_camera" in vision), vision),
                 ("Nav2", process_active, process_active and "bt_navigator is active" in self.readiness_text,
                  nav + self.readiness_text),
                 ("视觉", process_active,
@@ -1667,7 +1667,7 @@ class MainWindow(QMainWindow):
                  process_active and ("abot_shoot_driver" in shooter or "Shooter ready" in self.readiness_text),
                  shooter + self.readiness_text),
                 ("相机", process_active and Path(self.current_video_device()).exists(),
-                 process_active and "v4l2_camera" in vision, vision),
+                 process_active and ("v4l2_camera" in vision or "orbbec_camera" in vision), vision),
             ]
         else:
             hardware = self.log_text("hardware.log")
@@ -1942,7 +1942,7 @@ class MainWindow(QMainWindow):
         env = QProcessEnvironment.systemEnvironment()
         values = self.apply_vision_environment(env, self._vision_settings_for_start())
         values["SHOOT_ZHOU_CONTAINER_NAME"] = self.container_name
-        for passthrough_key in ("SHOOT_PULSE_MS", "SHOOT_CONTROL_ARGS", "CAMERA_PIXEL_FORMAT", "CAMERA_FPS"):
+        for passthrough_key in ("SHOOT_PULSE_MS", "SHOOT_CONTROL_ARGS", "CAMERA_BACKEND", "ORBBEC_LAUNCH_FILE", "CAMERA_PIXEL_FORMAT", "CAMERA_FPS"):
             passthrough_value = os.environ.get(passthrough_key, "").strip()
             if passthrough_value:
                 values[passthrough_key] = passthrough_value

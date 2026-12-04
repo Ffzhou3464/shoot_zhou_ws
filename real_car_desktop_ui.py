@@ -474,8 +474,8 @@ class ImuWaveformWidget(QWidget):
         for col in range(5):
             x = area.left() + area.width() * col / 4.0
             painter.drawLine(int(x), area.top(), int(x), area.bottom())
-        now = time.monotonic()
-        visible = [sample for sample in self.samples if now - sample[0] <= self.window_seconds]
+        end = self.samples[-1][0] if self.samples else 0.0
+        visible = [sample for sample in self.samples if end - sample[0] <= self.window_seconds]
         if not visible:
             painter.setPen(QColor("#8795a4"))
             painter.drawText(area, Qt.AlignCenter, "等待 IMU 数据…")
@@ -494,11 +494,10 @@ class ImuWaveformWidget(QWidget):
         painter.drawText(4, int(area.bottom()), f"-{limit:.0f}")
         painter.drawText(area.left(), self.height() - 6, f"-{self.window_seconds}s")
         painter.drawText(area.right() - 24, self.height() - 6, "现在")
-        end = visible[-1][0]
         for axis, values in enumerate(series):
             if not self.axes[axis]:
                 continue
-            points = [QPointF(area.left() + area.width() * (sample[0] - (now - self.window_seconds)) / self.window_seconds,
+            points = [QPointF(area.left() + area.width() * (sample[0] - (end - self.window_seconds)) / self.window_seconds,
                               area.center().y() - value / limit * area.height() * 0.46)
                       for sample, value in zip(visible, values)]
             if len(points) < 2:
@@ -855,6 +854,7 @@ class MainWindow(QMainWindow):
         self.auto_start_pending = False
         self.calibration_started_at = None
         self._process_stdout_buffer = ""
+        self.process_stop_requested = False
         self.imu_calibration_status = "未校准"
         self.docker_ok, self.docker_error = self.check_docker()
         root = QWidget()
@@ -1103,7 +1103,8 @@ class MainWindow(QMainWindow):
             self.countdown_label.setText("60s 校准完成并已保存 · 实时监控中")
         if self.ui_mode == "race" and self.auto_start_pending and "Enter 1 in the foreground" in self.readiness_text:
             self.auto_start_pending = False
-            QTimer.singleShot(1200, self._send_start_signal)
+            target_process = self.process
+            QTimer.singleShot(1200, lambda process=target_process: self._send_start_signal(process))
 
     def add_action_buttons(self, parent):
         row = QHBoxLayout()
@@ -1857,6 +1858,8 @@ class MainWindow(QMainWindow):
         command = f"cd {root} && env {assignments} ./docker/run_real_car.sh {shlex.quote(run_action)}"
         args = build_ssh_args(self.remote_config, command)
         self.process = QProcess(self)
+        self._process_stdout_buffer = ""
+        self.process_stop_requested = False
         self.process.setProcessEnvironment(env)
         self.process.setWorkingDirectory(str(ROOT))
         self.process.setProgram(args[0])
@@ -1906,6 +1909,8 @@ class MainWindow(QMainWindow):
         }[self.ui_mode]
         command = f"./docker/run_real_car.sh {run_action}"
         self.process = QProcess(self)
+        self._process_stdout_buffer = ""
+        self.process_stop_requested = False
         self.process.setWorkingDirectory(str(ROOT))
         env = self.process.processEnvironment()
         env.insert("TERM", "xterm-256color")
@@ -1953,6 +1958,7 @@ class MainWindow(QMainWindow):
                 self._handle_process_output_line(line)
 
     def _handle_process_output_line(self, line):
+        line = line.rstrip("\r")
         if line.startswith("IMU_DATA ") and self.ui_mode == "imu":
             parts = line.split()
             if len(parts) == 8:
@@ -1977,10 +1983,13 @@ class MainWindow(QMainWindow):
                     self.countdown_label.setText("60s 校准完成并已保存 · 实时监控中")
                 if self.ui_mode == "race" and self.auto_start_pending and "Enter 1 in the foreground" in self.readiness_text:
                     self.auto_start_pending = False
-                    QTimer.singleShot(1200, self._send_start_signal)
+                    target_process = self.process
+                    QTimer.singleShot(1200, lambda process=target_process: self._send_start_signal(process))
 
     def _process_finished(self, code, status):
         completed_action = self.action_mode
+        stop_requested = self.process_stop_requested
+        self.process_stop_requested = False
         self.auto_start_pending = False
         self.readiness_text = ""
         if self.ui_mode == "imu":
@@ -1996,7 +2005,8 @@ class MainWindow(QMainWindow):
             self.imu_calibration_status = "未校准"
             self.imu_panel.set_calibration_status(self.imu_calibration_status)
             self.countdown_label.setText("校准已中止")
-        elif self.ui_mode == "imu" and completed_action == "imu-monitor" and code != 0:
+        elif (self.ui_mode == "imu" and completed_action == "imu-monitor" and code != 0
+              and not stop_requested):
             self.imu_calibration_status = "未校准"
             self.imu_panel.set_calibration_status(self.imu_calibration_status)
             self.countdown_label.setText("监控启动失败 · 校准文件未加载")
@@ -2010,8 +2020,9 @@ class MainWindow(QMainWindow):
         else:
             self.append_log("当前没有运行中的任务。")
 
-    def _send_start_signal(self):
-        if self.process and self.process.state() != QProcess.NotRunning:
+    def _send_start_signal(self, target_process):
+        if (target_process is not None and self.process is target_process
+                and target_process.state() != QProcess.NotRunning and not self.process_stop_requested):
             self.send_input(b"1\n")
             self.append_log("已自动发送起跑信号 1。")
 
@@ -2081,6 +2092,7 @@ class MainWindow(QMainWindow):
             self.append_log("已发送单发射击输入。")
         elif key in ("save-stop", "stop"):
             target_proc = self.process
+            self.process_stop_requested = True
             self.auto_start_pending = False
             self.readiness_text = ""
             if self.ui_mode == "imu":

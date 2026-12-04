@@ -34,6 +34,18 @@ source ros2_ws/install/setup.bash
 
 仿真参数和节点说明见 [仿真文档](docs/SIMULATION_JAZZY.md)。
 
+## Windows 远程直控
+
+Windows 桌面控制台可通过 OpenSSH 直接管理 Ubuntu 实车主机，适用于 Ubuntu 18.04 Melodic 等旧系统。ROS 2 Jazzy 在 Docker 镜像内运行；实车主机需要可用的 `sshd`、Docker、仓库脚本和设备权限，不需要 Python 3、PyQt5 或 `v4l-utils`。Windows 本机安装 Python 3.9+ 后运行安装脚本，由本机虚拟环境提供 PyQt5 与 NumPy：
+
+```powershell
+.\install_windows_shortcuts.ps1 -Remote abot@192.168.137.50
+```
+
+默认远端仓库目录为 `~/shoot_zhou_ws_ros2`。若仓库放在其他位置，可传 `-RemoteDir '/实际/仓库/路径'`；SSH 端口和私钥可分别通过 `-SshPort`、`-SshKey` 指定。先将 Windows 公钥加入实车用户的 `~/.ssh/authorized_keys`，并确认 `ssh -o BatchMode=yes abot@192.168.137.50 hostname` 可免交互连接。安装脚本会写入本地忽略文件 `remote_car.json` 并在 Windows 桌面创建全程、建图、射击和 IMU 校准四个快捷方式。
+
+遥测和相机视频通过 SSH 隧道转发到 Windows 本机回环地址；热点 IP 变更时编辑仓库内的 `remote_car.json` 即可。远程视觉设置保存到实车仓库的 `real_maps/vision_settings.json`。详细说明见 [实车部署清单](REAL_CAR_DEPLOY.md)。
+
 ## 实车离线部署快速上手
 
 1. 将仓库和单独交付的 `shoot_zhou_real_jazzy.tar.gz` 复制到机器人；在仓库根目录导入镜像并确认标签：

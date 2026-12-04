@@ -5,6 +5,8 @@ import math
 import os
 import queue
 import re
+import shlex
+import shutil
 import threading
 import subprocess
 import sys
@@ -12,9 +14,15 @@ import time
 import urllib.request
 from pathlib import Path
 
+from remote_car_control import (
+    RemoteSaveVisionWorker, RemoteSettingsWorker, RemoteStartPreflightWorker, RemoteStatusWorker, RemoteTunnelWorker,
+    build_ssh_args, remote_bash_command, remote_root_expression, resolve_remote_configuration,
+    run_process, run_remote,
+)
+
 import numpy as np
 
-from PyQt5.QtCore import QProcess, QThread, QTimer, Qt, pyqtSignal
+from PyQt5.QtCore import QProcess, QProcessEnvironment, QThread, QTimer, Qt, pyqtSignal
 from PyQt5.QtGui import QColor, QImage, QPainter, QPen, QPixmap, QPolygonF
 from PyQt5.QtCore import QPointF, QRectF
 from PyQt5.QtWidgets import (
@@ -85,6 +93,41 @@ def normalize_vision_settings(values):
         "crosshair_offset_x": _bounded_int(values.get("crosshair_offset_x"), 0, -200, 200),
         "crosshair_offset_y": _bounded_int(values.get("crosshair_offset_y"), 0, -200, 200),
     }
+
+
+def apply_vision_environment_overrides(values, environ=None):
+    environ = os.environ if environ is None else environ
+    merged = dict(values) if isinstance(values, dict) else {}
+    fields = {
+        "VIDEO_DEVICE": "video_device", "TAG_SIZE": "tag_size", "TARGET_RATE": "target_rate",
+        "CAMERA_APPLY_V4L2": "apply_v4l2", "CAMERA_EXPOSURE_AUTO": "exposure_mode",
+        "CAMERA_EXPOSURE_ABSOLUTE": "exposure_absolute",
+    }
+    for env_name, key in fields.items():
+        if env_name not in environ:
+            continue
+        value = environ[env_name]
+        if key == "apply_v4l2":
+            parsed = _parse_bool(value)
+            if parsed is not None:
+                merged[key] = parsed
+        elif key == "video_device":
+            if str(value).strip():
+                merged[key] = value
+        elif key == "exposure_mode":
+            if value in ("", "1", "3"):
+                merged[key] = value
+        elif key == "exposure_absolute":
+            try:
+                merged[key] = int(value)
+            except (TypeError, ValueError):
+                pass
+        else:
+            try:
+                merged[key] = float(value)
+            except (TypeError, ValueError):
+                pass
+    return normalize_vision_settings(merged)
 
 
 def load_vision_settings(path=None, include_environment=True):
@@ -166,12 +209,16 @@ def map_v4l2_control_names(listing):
 class TelemetryWorker(QThread):
     received = pyqtSignal(dict)
 
+    def __init__(self, bridge_url=BRIDGE, parent=None):
+        super().__init__(parent)
+        self.bridge_url = bridge_url.rstrip("/")
+
     def run(self):
         map_version = None
         cached_map = None
         while not self.isInterruptionRequested():
             try:
-                url = BRIDGE + "/api/telemetry"
+                url = self.bridge_url + "/api/telemetry"
                 if map_version is not None:
                     url += "?map_version={}".format(map_version)
                 with urllib.request.urlopen(url, timeout=1.2) as response:
@@ -194,11 +241,15 @@ class CameraWorker(QThread):
     frame = pyqtSignal(bytes)
     state = pyqtSignal(str)
 
+    def __init__(self, bridge_url=BRIDGE, parent=None):
+        super().__init__(parent)
+        self.bridge_url = bridge_url.rstrip("/")
+
     def run(self):
         while not self.isInterruptionRequested():
             try:
                 self.state.emit("正在连接遥测桥相机流…")
-                with urllib.request.urlopen(BRIDGE + "/stream/camera.mjpg", timeout=5) as response:
+                with urllib.request.urlopen(self.bridge_url + "/stream/camera.mjpg", timeout=5) as response:
                     buf = bytearray()
                     while not self.isInterruptionRequested():
                         chunk = response.read(4096)
@@ -219,7 +270,7 @@ class CameraWorker(QThread):
                             self.frame.emit(bytes(buf[start:end + 2]))
                             del buf[:end + 2]
             except Exception:
-                self.state.emit("等待相机/遥测桥（127.0.0.1:8766）")
+                self.state.emit(f"等待相机/遥测桥（{self.bridge_url}）")
                 self.msleep(1500)
 
 
@@ -354,21 +405,66 @@ class CrosshairCamera(QLabel):
         painter.drawLine(cx, cy - 18, cx, cy + 18)
 
 
+def _build_remote_v4l2_script(container_name, image, arguments):
+    container = shlex.quote(str(container_name))
+    image = shlex.quote(str(image))
+    args = " ".join(shlex.quote(str(value)) for value in arguments)
+    return (
+        f"container_name={container}; image={image}; "
+        "run_v4l2() { "
+        'if [[ "$(docker inspect --format {{.State.Running}} "$container_name" 2>/dev/null)" == true ]]; then '
+        'docker exec "$container_name" v4l2-ctl "$@"; '
+        'elif command -v v4l2-ctl >/dev/null 2>&1; then v4l2-ctl "$@"; '
+        'else docker run --rm --privileged --network=none -v /dev:/dev '
+        '--entrypoint v4l2-ctl "$image" "$@"; fi; }; '
+        f"run_v4l2 {args}"
+    )
+
+
+def run_v4l2_command(device, arguments, remote_config=None, container_name=None, image=None, timeout=5):
+    container_name = container_name or os.environ.get("SHOOT_ZHOU_CONTAINER_NAME", "shoot_zhou_real_active")
+    image = image or os.environ.get("SHOOT_ZHOU_IMAGE", "shoot_zhou_real:jazzy")
+    if remote_config:
+        script = _build_remote_v4l2_script(container_name, image, ["-d", device, *arguments])
+        return run_remote(remote_config, remote_bash_command(script), timeout=timeout)
+
+    try:
+        state = run_process(
+            ["docker", "inspect", "--format", "{{.State.Running}}", container_name],
+            capture_output=True, text=True, timeout=3, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        state = None
+    if state is not None and state.returncode == 0 and state.stdout.strip().lower() == "true":
+        command = ["docker", "exec", container_name, "v4l2-ctl", "-d", device, *arguments]
+    elif shutil.which("v4l2-ctl"):
+        command = ["v4l2-ctl", "-d", device, *arguments]
+    else:
+        command = ["docker", "run", "--rm", "--privileged", "--network=none", "-v", "/dev:/dev",
+                   "--entrypoint", "v4l2-ctl", image, "-d", device, *arguments]
+    return run_process(command, capture_output=True, text=True, timeout=timeout, check=False)
+
+
 class V4L2ExposureWorker(QThread):
     completed = pyqtSignal(str, bool, str)
 
-    def __init__(self, device, mode, absolute_value, parent=None):
+    def __init__(self, device, mode, absolute_value, remote_config=None, parent=None):
         super().__init__(parent)
         self.device = device
         self.mode = mode
         self.absolute_value = absolute_value
+        self.remote_config = dict(remote_config) if remote_config else None
+        self.container_name = os.environ.get("SHOOT_ZHOU_CONTAINER_NAME", "shoot_zhou_real_active")
+        self.image = os.environ.get("SHOOT_ZHOU_IMAGE", "shoot_zhou_real:jazzy")
+
+    def _run_v4l2(self, arguments):
+        return run_v4l2_command(
+            self.device, arguments, self.remote_config, self.container_name, self.image, timeout=5
+        )
 
     def run(self):
         try:
-            listed = subprocess.run(
-                ["v4l2-ctl", "-d", self.device, "--list-ctrls"],
-                capture_output=True, text=True, timeout=5, check=False,
-            )
+            listed = self._run_v4l2(["--list-ctrls"])
         except (OSError, subprocess.TimeoutExpired) as exc:
             self.completed.emit("exposure", False, f"读取 {self.device} 控件失败：{exc}")
             return
@@ -376,7 +472,6 @@ class V4L2ExposureWorker(QThread):
             detail = (listed.stderr or listed.stdout).strip()
             self.completed.emit("exposure", False, f"读取 {self.device} 控件失败：{detail}")
             return
-
         auto_name, absolute_name = map_v4l2_control_names(listed.stdout + "\n" + listed.stderr)
         controls = []
         warnings = []
@@ -391,14 +486,10 @@ class V4L2ExposureWorker(QThread):
             else:
                 warnings.append("摄像头未提供 exposure_time_absolute/exposure_absolute")
         if not controls:
-            message = "；".join(warnings) or "曝光模式为保持默认，未修改控件"
-            self.completed.emit("exposure", not warnings, message)
+            self.completed.emit("exposure", not warnings, "；".join(warnings) or "曝光模式为保持默认，未修改控件")
             return
         try:
-            applied = subprocess.run(
-                ["v4l2-ctl", "-d", self.device, f"--set-ctrl={','.join(controls)}"],
-                capture_output=True, text=True, timeout=5, check=False,
-            )
+            applied = self._run_v4l2([f"--set-ctrl={','.join(controls)}"])
         except (OSError, subprocess.TimeoutExpired) as exc:
             self.completed.emit("exposure", False, f"实时应用曝光失败：{exc}")
             return
@@ -416,13 +507,34 @@ class V4L2ExposureWorker(QThread):
 class ClueDetectionWorker(QThread):
     completed = pyqtSignal(str, bool, str)
 
-    def __init__(self, container_name, parent=None):
+    def __init__(self, container_name, remote_config=None, parent=None):
         super().__init__(parent)
         self.container_name = container_name
+        self.remote_config = dict(remote_config) if remote_config else None
 
     def run(self):
+        if self.remote_config:
+            name = shlex.quote(str(self.container_name))
+            clue = "source /opt/ros/jazzy/setup.bash && source /ws/ros2_ws/install/setup.bash && ros2 service call /clue_detection std_srvs/srv/Trigger '{}'"
+            script = (
+                f'name={name}; state=$(docker inspect --format {{{{.State.Running}}}} "$name" 2>/dev/null || true); '
+                'if [[ "$state" != true ]]; then echo unavailable >&2; exit 4; fi; '
+                f'docker exec "$name" bash -lc {shlex.quote(clue)}'
+            )
+            try:
+                result = run_remote(self.remote_config, remote_bash_command(script), timeout=10)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                self.completed.emit("clue", False, f"线索识别服务调用失败：{exc}")
+                return
+            output = "\n".join(part.strip() for part in (result.stdout, result.stderr) if part.strip())
+            if result.returncode == 4:
+                self.completed.emit("clue", False, "容器未运行，请先点“连接驱动”。")
+            else:
+                self.completed.emit("clue", result.returncode == 0, output or f"服务调用退出码 {result.returncode}")
+            return
+
         try:
-            state = subprocess.run(
+            state = run_process(
                 ["docker", "inspect", "--format", "{{.State.Running}}", self.container_name],
                 capture_output=True, text=True, timeout=3, check=False,
             )
@@ -439,13 +551,9 @@ class ClueDetectionWorker(QThread):
         if state.stdout.strip().lower() != "true":
             self.completed.emit("clue", False, "容器未运行，请先点“连接驱动”。")
             return
-        command = (
-            "source /opt/ros/jazzy/setup.bash && "
-            "source /ws/ros2_ws/install/setup.bash && "
-            "ros2 service call /clue_detection std_srvs/srv/Trigger '{}'"
-        )
+        command = "source /opt/ros/jazzy/setup.bash && source /ws/ros2_ws/install/setup.bash && ros2 service call /clue_detection std_srvs/srv/Trigger '{}'"
         try:
-            result = subprocess.run(
+            result = run_process(
                 ["docker", "exec", self.container_name, "bash", "-lc", command],
                 capture_output=True, text=True, timeout=10, check=False,
             )
@@ -472,12 +580,31 @@ class MainWindow(QMainWindow):
         "射击串口": ("abot_shoot_driver", "/dev/shoot", "shooter"),
     }
 
-    def __init__(self, mode):
+    def __init__(self, mode, remote_config=None, remote_config_error=""):
         super().__init__()
         self.ui_mode = mode
+        self.remote_config = dict(remote_config) if remote_config and remote_config.get("remote") else None
+        self.is_remote = self.remote_config is not None
+        self.remote_config_error = remote_config_error
+        self.bridge_port = self.remote_config["bridge_port"] if self.is_remote else 8766
+        self.bridge_url = f"http://127.0.0.1:{self.bridge_port}"
+        self.container_name = os.environ.get("SHOOT_ZHOU_CONTAINER_NAME", "shoot_zhou_real_active")
+        self.remote_status = {}
+        self.remote_logs = {}
+        self.remote_video_devices = []
+        self.remote_connection_state = "等待 SSH"
+        self.tunnel_state = "未启用"
+        self.remote_workers = []
+        self.remote_status_worker = None
+        self.remote_tunnel_worker = None
+        self.remote_settings_ready = False
+        self.remote_start_worker = None
+        self.remote_start_pending = False
+        self.remote_start_cancelled = False
         self.vision_settings = load_vision_settings()
         self._vision_workers = []
-        self.setWindowTitle(f"ShootCar · {self.MODE_NAMES[mode]}")
+        suffix = f" [远程: {self.remote_config['remote']}]" if self.is_remote else ""
+        self.setWindowTitle(f"ShootCar · {self.MODE_NAMES[mode]}{suffix}")
         self.resize(1420, 960)
         self.process = None
         self.action_mode = None
@@ -521,7 +648,7 @@ class MainWindow(QMainWindow):
             split.setStretchFactor(0, 3)
             split.setStretchFactor(1, 2)
             layout.addWidget(split, 3)
-            self.telemetry = TelemetryWorker()
+            self.telemetry = TelemetryWorker(self.bridge_url)
             self.telemetry.received.connect(self.update_telemetry)
             self.telemetry.start()
         elif mode == "shoot":
@@ -533,7 +660,7 @@ class MainWindow(QMainWindow):
             split.setStretchFactor(0, 3)
             split.setStretchFactor(1, 2)
             layout.addWidget(split, 3)
-            self.telemetry = TelemetryWorker()
+            self.telemetry = TelemetryWorker(self.bridge_url)
             self.telemetry.received.connect(self.update_telemetry)
             self.telemetry.start()
         else:
@@ -546,7 +673,7 @@ class MainWindow(QMainWindow):
             layout.addWidget(self.progress)
 
         if mode != "imu":
-            self.camera_worker = CameraWorker()
+            self.camera_worker = CameraWorker(self.bridge_url)
             self.camera_worker.frame.connect(self.show_frame)
             self.camera_worker.state.connect(self.set_camera_waiting)
             self.camera_worker.start()
@@ -593,15 +720,140 @@ class MainWindow(QMainWindow):
         self.timer.start(600)
         self.refresh_status_and_logs()
         self.append_log(f"控制台就绪：{mode}。任务通过 ./docker/run_real_car.sh 启动；窗口自检不会启动硬件。")
+        if self.is_remote:
+            self._start_remote_connections()
+            if self.remote_config_error:
+                self.append_log(self.remote_config_error)
 
-    @staticmethod
-    def check_docker():
+    def check_docker(self):
+        if self.is_remote:
+            return False, "等待 SSH 状态流确认远端 Docker。"
         try:
-            result = subprocess.run(["docker", "info"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                                    text=True, timeout=4, check=False)
+            result = run_process(["docker", "info"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                 text=True, timeout=4, check=False)
         except (OSError, subprocess.TimeoutExpired) as exc:
             return False, str(exc)
         return result.returncode == 0, result.stderr.strip()
+
+    def _start_remote_connections(self):
+        self.remote_tunnel_worker = RemoteTunnelWorker(self.remote_config, self.bridge_port, self)
+        self.remote_tunnel_worker.connection_state.connect(self._on_tunnel_state)
+        self.remote_tunnel_worker.start()
+
+        self.remote_status_worker = RemoteStatusWorker(
+            self.remote_config, self.current_video_device(), self.container_name, self
+        )
+        self.remote_status_worker.frame_received.connect(self._on_remote_status_frame)
+        self.remote_status_worker.log_received.connect(self._on_remote_log)
+        self.remote_status_worker.connection_state.connect(self._on_remote_connection_state)
+        self.remote_status_worker.start()
+        self._start_remote_settings_worker(fetch_settings=True)
+
+    def _start_remote_settings_worker(self, fetch_settings=True):
+        worker = RemoteSettingsWorker(self.remote_config, fetch_settings=fetch_settings, parent=self)
+        worker.completed.connect(
+            lambda settings, devices, error, fetch=fetch_settings:
+                self._on_remote_settings_completed(settings, devices, error, fetch)
+        )
+        worker.finished.connect(self._prune_remote_workers)
+        self.remote_workers.append(worker)
+        if self.ui_mode == "shoot" and hasattr(self, "scan_video_button"):
+            self.scan_video_button.setEnabled(False)
+        worker.start()
+
+    def _prune_remote_workers(self):
+        self.remote_workers = [worker for worker in self.remote_workers if not worker.isFinished()]
+
+    def _on_remote_settings_completed(self, settings, devices, error, fetch_settings):
+        self.remote_video_devices = list(devices)
+        if self.ui_mode == "shoot" and hasattr(self, "video_device_combo"):
+            selected = self.video_device_combo.currentText().strip()
+            self.video_device_combo.blockSignals(True)
+            self.video_device_combo.clear()
+            self.video_device_combo.addItems(self.remote_video_devices)
+            if selected and selected not in self.remote_video_devices:
+                self.video_device_combo.addItem(selected)
+            self.video_device_combo.setCurrentText(selected or self.vision_settings["video_device"])
+            self.video_device_combo.blockSignals(False)
+            if hasattr(self, "scan_video_button"):
+                self.scan_video_button.setEnabled(True)
+        if fetch_settings:
+            merged = dict(DEFAULT_VISION_SETTINGS)
+            if isinstance(settings, dict):
+                merged.update(settings)
+            self.vision_settings = apply_vision_environment_overrides(merged)
+            self.remote_settings_ready = not bool(error)
+            if self.ui_mode == "shoot" and hasattr(self, "video_device_combo"):
+                self._populate_vision_controls(self.vision_settings)
+            if self.remote_status_worker:
+                self.remote_status_worker.set_video_device(self.current_video_device())
+        if error:
+            self.append_log(error)
+        elif fetch_settings:
+            self.append_log("已读取远端视觉设置与相机设备列表。")
+        elif devices:
+            self.append_log("远端相机设备扫描：" + ", ".join(devices))
+        else:
+            self.append_log("远端相机设备扫描：未发现 /dev/video*")
+        self.refresh_status_and_logs()
+
+    def _on_remote_save_completed(self, ok, message, settings):
+        self.save_vision_button.setEnabled(True)
+        self.vision_settings_status.setText(message)
+        if ok:
+            self.vision_settings = settings
+            if self.remote_status_worker:
+                self.remote_status_worker.set_video_device(settings["video_device"])
+        self.append_log(message)
+
+    def _selected_video_device_changed(self, _device):
+        self.refresh_status_and_logs()
+
+    def _on_remote_connection_state(self, state):
+        self.remote_connection_state = state
+        self.refresh_status_and_logs()
+
+    def _on_tunnel_state(self, state):
+        self.tunnel_state = state
+        if self.remote_connection_state == "SSH 已连接":
+            self.refresh_status_and_logs()
+
+    def _on_remote_status_frame(self, status):
+        self.remote_status = status
+        docker_state = status.get("docker", "unknown")
+        self.docker_ok = docker_state == "ready"
+        self.docker_error = "" if self.docker_ok else (
+            "SSH 尚未返回状态" if docker_state == "unknown" else "远端 Docker daemon 不可用"
+        )
+        self.refresh_status_and_logs()
+
+    def _on_remote_log(self, logfile, content):
+        if content == "\x00RESET\x00":
+            self.remote_logs[logfile] = ""
+            for widget, name in self.log_widgets.values():
+                if name == logfile:
+                    widget.clear()
+            if logfile == "control.log":
+                self.readiness_text = ""
+            return
+        previous = self.remote_logs.get(logfile, "")
+        self.remote_logs[logfile] = (previous + content)[-262144:]
+        for widget, name in self.log_widgets.values():
+            if name == logfile:
+                widget.appendPlainText(content.rstrip("\n"))
+                widget.verticalScrollBar().setValue(widget.verticalScrollBar().maximum())
+        self.readiness_text += content
+        if self.ui_mode == "imu" and (
+            "Starting a 60-second static IMU calibration" in content
+            or "Static IMU calibration is active" in content
+        ):
+            self.calibration_started_at = time.monotonic()
+        if self.ui_mode == "imu" and "60-second Welford calibration complete" in content:
+            self.progress.setValue(60)
+            self.countdown_label.setText("60s 校准完成并已保存")
+        if self.ui_mode == "race" and self.auto_start_pending and "Enter 1 in the foreground" in self.readiness_text:
+            self.auto_start_pending = False
+            QTimer.singleShot(1200, self._send_start_signal)
 
     def add_action_buttons(self, parent):
         row = QHBoxLayout()
@@ -739,8 +991,11 @@ class MainWindow(QMainWindow):
         self.vision_settings_status.setWordWrap(True)
         layout.addWidget(self.vision_settings_status)
         layout.addStretch(1)
-        self.scan_video_devices(log_result=False)
+        if not self.is_remote:
+            self.scan_video_devices(log_result=False)
         self._populate_vision_controls(self.vision_settings)
+        if self.is_remote:
+            self.video_device_combo.currentTextChanged.connect(self._selected_video_device_changed)
         scroll.setWidget(panel)
         return scroll
 
@@ -765,6 +1020,9 @@ class MainWindow(QMainWindow):
         self.update_crosshair()
 
     def scan_video_devices(self, log_result=True):
+        if self.is_remote:
+            self._start_remote_settings_worker(fetch_settings=False)
+            return list(self.remote_video_devices)
         current = self.video_device_combo.currentText().strip()
         devices = sorted(str(item) for item in Path("/dev").glob("video*"))
         self.video_device_combo.clear()
@@ -813,6 +1071,18 @@ class MainWindow(QMainWindow):
 
     def save_vision_defaults(self):
         settings = self._vision_settings_from_controls()
+        if self.is_remote:
+            worker = RemoteSaveVisionWorker(self.remote_config, settings, self)
+            worker.completed.connect(
+                lambda ok, message, saved=settings: self._on_remote_save_completed(ok, message, saved)
+            )
+            worker.finished.connect(self._prune_remote_workers)
+            self.remote_workers.append(worker)
+            self.save_vision_button.setEnabled(False)
+            self.vision_settings_status.setText("正在通过 SSH 保存到实车…")
+            self.append_log("正在通过 SSH 原子保存远端视觉设置…")
+            worker.start()
+            return
         try:
             save_vision_settings(settings)
         except OSError as exc:
@@ -829,14 +1099,15 @@ class MainWindow(QMainWindow):
             self.append_log("实时应用曝光失败：请先选择相机设备。")
             return
         worker = V4L2ExposureWorker(
-            device, self.exposure_mode_combo.currentData(), self.exposure_absolute_spin.value(), self
+            device, self.exposure_mode_combo.currentData(), self.exposure_absolute_spin.value(),
+            self.remote_config, self
         )
         self.apply_exposure_button.setEnabled(False)
         self._start_vision_worker(worker, "正在后台查询并应用相机曝光…")
 
     def test_clue_detection(self):
         name = os.environ.get("SHOOT_ZHOU_CONTAINER_NAME", "shoot_zhou_real_active")
-        worker = ClueDetectionWorker(name, self)
+        worker = ClueDetectionWorker(name, self.remote_config, self)
         self.test_clue_button.setEnabled(False)
         self.clue_test_result.setText("正在调用 /clue_detection …")
         self._start_vision_worker(worker, "正在后台测试线索识别服务…")
@@ -895,8 +1166,103 @@ class MainWindow(QMainWindow):
                 return True
         return False
 
+    def _remote_device_exists(self, key):
+        value = self.remote_status.get(key)
+        return None if value is None else value == "1"
+
+    def _remote_map_exists(self, key):
+        value = self.remote_status.get(key)
+        return None if value is None else value == "1"
+
+    def _refresh_remote_status(self):
+        process_active = self.process is not None and self.process.state() != QProcess.NotRunning
+        docker_value = self.remote_status.get("docker", "unknown")
+        docker_badge = self.badge("远端 Docker", "ready" if docker_value == "ready" else "offline" if docker_value == "offline" else "unknown")
+        hardware = self.log_text("hardware.log")
+        nav = self.log_text("nav.log")
+        vision = self.log_text("vision.log")
+        control = self.log_text("control.log")
+        if "video_devices" in self.remote_status:
+            video_selected = self.current_video_device() in self.remote_status["video_devices"]
+        else:
+            video_selected = self._remote_device_exists("video_selected")
+        if self.ui_mode == "race":
+            modules = [
+                ("底盘", self._remote_device_exists("dev_abot"), process_active and "abot_base_driver" in hardware, hardware),
+                ("IMU 已校准", self._remote_map_exists("imu_calibration"), process_active and "abot_imu_filter" in hardware, hardware),
+                ("A1 雷达", self._remote_device_exists("dev_rplidar"), process_active and ("rplidar_node" in nav or "sllidar_node" in nav), nav),
+                ("相机", video_selected, process_active and "v4l2_camera" in vision, vision),
+                ("Nav2", process_active, process_active and ("bt_navigator is active" in nav or "bt_navigator is active" in self.readiness_text), nav + self.readiness_text),
+                ("视觉", process_active, process_active and ("shoot_target_detector" in vision or "shoot_clue_detection" in vision), vision),
+                ("主控", process_active, process_active and "shoot_control" in control, control),
+                ("地图 field_map", self._remote_map_exists("field_map"), self._remote_map_exists("field_map"), ""),
+            ]
+        elif self.ui_mode == "slam":
+            modules = [
+                ("底盘", self._remote_device_exists("dev_abot"), process_active and "abot_base_driver" in hardware, hardware),
+                ("IMU", self._remote_map_exists("imu_calibration"), process_active and "abot_imu_filter" in hardware, hardware),
+                ("A1 雷达", self._remote_device_exists("dev_rplidar"), process_active and ("rplidar_node" in nav or "sllidar_node" in nav), nav),
+                ("SLAM", process_active, process_active and ("slam_toolbox is active" in nav or "slam_toolbox is active" in self.readiness_text), nav + self.readiness_text),
+            ]
+        elif self.ui_mode == "shoot":
+            modules = [
+                ("射击串口", self._remote_device_exists("dev_shoot"), process_active and ("abot_shoot_driver" in control or "Shooter ready" in self.readiness_text), control + self.readiness_text),
+                ("相机", video_selected, process_active and "v4l2_camera" in vision, vision),
+            ]
+        else:
+            modules = [
+                ("底盘串口", self._remote_device_exists("dev_abot"), process_active and "abot_base_driver" in hardware, hardware),
+                ("校准文件", self._remote_map_exists("imu_calibration"), self._remote_map_exists("imu_calibration"), ""),
+            ]
+        container_value = self.remote_status.get("container", "unknown")
+        container_state = "ready" if container_value == "true" else "offline" if container_value in ("false", "stopped") else "unknown"
+        labels = [("Docker", docker_badge), ("命名容器", self.badge("命名容器", container_state))]
+        for name, present, ready, log_content in modules:
+            failed = self.log_has_failure(log_content, name)
+            known = present is not None
+            state = ("offline" if failed else "ready" if ready else "running" if process_active and present
+                     else "offline" if known and not present else "unknown")
+            labels.append((name, self.badge(name, state)))
+        for name, text in labels:
+            label = self.node_badges.get(name)
+            if label is None:
+                label = QLabel()
+                label.setProperty("class", "node")
+                self.node_badges[name] = label
+                self.node_status_layout.addWidget(label)
+            if label.text() != text:
+                label.setText(text)
+        if not self.node_status_stretch_added:
+            self.node_status_layout.addStretch(1)
+            self.node_status_stretch_added = True
+
+        missing_calibration = (
+            self.ui_mode in ("race", "slam")
+            and "imu_calibration" in self.remote_status
+            and not self._remote_map_exists("imu_calibration")
+        )
+        status_parts = [f"[远程: {self.remote_config['remote']}]", self.remote_connection_state,
+                        f"隧道：{self.tunnel_state}"]
+        status_parts.append("远端 Docker 正常" if docker_value == "ready" else f"远端 Docker 不可用：{self.docker_error}" if docker_value == "offline" else "等待远端 Docker 状态")
+        if missing_calibration:
+            status_parts.append("⚠ 未找到 real_maps/imu_calibration.yaml；IMU 可能启动 60 秒静止校准")
+        self.status_label.setText("　｜　".join(status_parts))
+        if docker_value == "offline":
+            self.status_label.setStyleSheet("background:#4b2028;border:1px solid #d94a5c;padding:8px;color:#ffdce0")
+        elif missing_calibration:
+            self.status_label.setStyleSheet("background:#5a3d12;border:1px solid #d99b2b;padding:8px;color:#ffe4a3")
+        else:
+            self.status_label.setStyleSheet("background:#153528;border:1px solid #2c8b65;padding:8px;color:#86edb6")
+        if self.ui_mode == "imu" and self.calibration_started_at is not None:
+            elapsed = min(60, int(time.monotonic() - self.calibration_started_at))
+            self.progress.setValue(elapsed)
+            self.countdown_label.setText("校准完成" if elapsed >= 60 else f"60s 静止校准中 · 剩余 {60 - elapsed}s")
+
     def refresh_status_and_logs(self):
         self._drain_container_stop_messages()
+        if self.is_remote:
+            self._refresh_remote_status()
+            return
         process_active = self.process is not None and self.process.state() != QProcess.NotRunning
         docker_state = self.badge("Docker", "ready" if self.docker_ok else "offline")
         if self.ui_mode == "race":
@@ -1020,6 +1386,8 @@ class MainWindow(QMainWindow):
                 pass
 
     def log_text(self, logfile):
+        if self.is_remote:
+            return self.remote_logs.get(logfile, "")
         path = ROOT / "real_logs" / logfile
         try:
             stat = path.stat()
@@ -1062,10 +1430,51 @@ class MainWindow(QMainWindow):
         if not image.isNull():
             self.camera.setPixmap(QPixmap.fromImage(image).scaled(self.camera.size(), Qt.KeepAspectRatio, Qt.FastTransformation))
 
+    def _prepare_remote_logs_for_start(self):
+        name = shlex.quote(self.container_name)
+        inspect_command = f"docker inspect --format '{{{{.State.Running}}}}' {name}"
+        try:
+            state = run_remote(self.remote_config, inspect_command, timeout=3)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            self.append_log(f"SSH 不可达，未清理远端旧日志：{exc}")
+            return False
+        missing = any(marker in (state.stderr or "").lower() for marker in ("no such object", "no such container"))
+        if state.returncode == 255:
+            self.append_log(f"SSH 不可达，未清理远端旧日志：{(state.stderr or state.stdout).strip()}")
+            return False
+        if state.returncode == 0 and state.stdout.strip().lower() == "true":
+            self.append_log(f"远端容器 {self.container_name} 正在运行；未清空日志，也未启动重复任务。")
+            return False
+        if state.returncode != 0 and not missing:
+            self.append_log(f"远端 Docker inspect 失败，未清理日志：{(state.stderr or state.stdout).strip()}")
+            return False
+        root = remote_root_expression(self.remote_config["remote_dir"])
+        script = (f"root={root}; mkdir -p \"$root/real_logs\" && "
+                  'for name in hardware nav vision control bridge; do : > "$root/real_logs/$name.log"; done')
+        try:
+            cleared = run_remote(self.remote_config, remote_bash_command(script), timeout=7)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            self.append_log(f"清理远端旧日志失败，任务未启动：{exc}")
+            return False
+        if cleared.returncode != 0:
+            self.append_log(f"清理远端旧日志失败，任务未启动：{(cleared.stderr or cleared.stdout).strip()}")
+            return False
+        for widget, _logfile in self.log_widgets.values():
+            widget.clear()
+        self.remote_logs.clear()
+        self.log_offsets = {logfile: 0 for _widget, logfile in self.log_widgets.values()}
+        self.log_cache.clear()
+        self.readiness_text = ""
+        if self.remote_status_worker:
+            self.remote_status_worker.reset_log_offsets()
+        return True
+
     def _prepare_logs_for_start(self):
+        if self.is_remote:
+            return self._prepare_remote_logs_for_start()
         name = os.environ.get("SHOOT_ZHOU_CONTAINER_NAME", "shoot_zhou_real_active")
         try:
-            state = subprocess.run(
+            state = run_process(
                 ["docker", "inspect", "--format", "{{.State.Running}}", name],
                 capture_output=True, text=True, timeout=3, check=False,
             )
@@ -1098,6 +1507,8 @@ class MainWindow(QMainWindow):
     def _vision_settings_for_start(self):
         if self.ui_mode == "shoot":
             return self._vision_settings_from_controls()
+        if self.is_remote:
+            return normalize_vision_settings(self.vision_settings)
         return load_vision_settings(include_environment=True)
 
     @staticmethod
@@ -1116,9 +1527,79 @@ class MainWindow(QMainWindow):
             environment.insert(key, value)
         return values
 
+    def _start_remote_action(self, action):
+        self.readiness_text = ""
+        self.auto_start_pending = False
+        if self.remote_status.get("docker") != "ready":
+            state = self.remote_status.get("docker", "unknown")
+            message = "远端 Docker 尚未确认；等待 SSH 状态或稍后重试。" if state == "unknown" else "远端 Docker 不可用；任务未启动。"
+            self.append_log(message)
+            return
+        if self.remote_start_pending:
+            self.append_log("远端启动预检仍在运行，请稍候。")
+            return
+        self.remote_start_cancelled = False
+        self.remote_start_pending = True
+        self.remote_start_worker = RemoteStartPreflightWorker(
+            self.remote_config, self.container_name, self
+        )
+        self.remote_start_worker.completed.connect(
+            lambda ok, message, requested=action: self._on_remote_start_preflight(ok, message, requested)
+        )
+        self.remote_start_worker.start()
+        self.append_log("正在后台检查远端 Docker/容器并清理本轮旧日志…")
+
+    def _on_remote_start_preflight(self, ok, message, action):
+        if self.remote_start_cancelled or not self.remote_start_pending:
+            return
+        self.remote_start_pending = False
+        self.append_log(message)
+        if ok:
+            for widget, _logfile in self.log_widgets.values():
+                widget.clear()
+            self.remote_logs.clear()
+            self.log_offsets = {logfile: 0 for _widget, logfile in self.log_widgets.values()}
+            self.log_cache.clear()
+            self.readiness_text = ""
+            if self.remote_status_worker:
+                self.remote_status_worker.reset_log_offsets()
+            self._launch_remote_action(action)
+
+    def _launch_remote_action(self, action):
+        run_action = {"race": "start", "slam": "slam", "shoot": "shoot", "imu": "imu-cal"}[self.ui_mode]
+        env = QProcessEnvironment.systemEnvironment()
+        values = self.apply_vision_environment(env, self._vision_settings_for_start())
+        values["SHOOT_ZHOU_CONTAINER_NAME"] = self.container_name
+        assignments = " ".join(
+            shlex.quote(f"{key}={value}") for key, value in values.items()
+        )
+        root = remote_root_expression(self.remote_config["remote_dir"])
+        command = f"cd {root} && env {assignments} ./docker/run_real_car.sh {shlex.quote(run_action)}"
+        args = build_ssh_args(self.remote_config, command)
+        self.process = QProcess(self)
+        self.process.setProcessEnvironment(env)
+        self.process.setWorkingDirectory(str(ROOT))
+        self.process.setProgram(args[0])
+        self.process.setArguments(args[1:])
+        self.process.readyReadStandardOutput.connect(lambda: self._read_process(False))
+        self.process.readyReadStandardError.connect(lambda: self._read_process(True))
+        self.process.finished.connect(self._process_finished)
+        self.process.errorOccurred.connect(lambda error: self.append_log(f"SSH 进程错误：{error}"))
+        self.action_mode = action
+        self.process.start()
+        if self.ui_mode == "imu":
+            self.calibration_started_at = None
+            self.progress.setValue(0)
+            self.countdown_label.setText("等待校准启动")
+        self.append_log(f"远端启动：{self.remote_config['remote']} · {run_action}")
+        self.refresh_status_and_logs()
+
     def start_action(self, action):
         if self.process and self.process.state() != QProcess.NotRunning:
             self.append_log("已有任务运行，请先急停。")
+            return
+        if self.is_remote:
+            self._start_remote_action(action)
             return
         self.readiness_text = ""
         self.auto_start_pending = False
@@ -1188,6 +1669,50 @@ class MainWindow(QMainWindow):
             self.send_input(b"1\n")
             self.append_log("已自动发送起跑信号 1。")
 
+    def _stop_remote_container(self, stop_timeout):
+        name = shlex.quote(self.container_name)
+        inspect_command = f"docker inspect --format '{{{{.State.Running}}}}' {name}"
+        try:
+            state = run_remote(self.remote_config, inspect_command, timeout=3)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return f"远端容器检查失败（SSH 超时/不可达）：{exc}"
+        missing = any(marker in (state.stderr or "").lower() for marker in ("no such object", "no such container"))
+        if missing:
+            return f"远端命名容器 {self.container_name} 未运行。"
+        if state.returncode == 255:
+            return f"远端容器检查失败（SSH 不可达）：{(state.stderr or state.stdout).strip()}"
+        if state.returncode != 0 and not missing:
+            return f"远端 Docker inspect 失败：{(state.stderr or state.stdout).strip()}"
+        if state.returncode == 0 and state.stdout.strip().lower() == "true":
+            try:
+                stopped = run_remote(
+                    self.remote_config, f"docker stop -t {int(stop_timeout)} {name}",
+                    timeout=float(stop_timeout) + 4.0,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                stopped = None
+                stop_error = str(exc)
+            else:
+                stop_error = (stopped.stderr or stopped.stdout).strip()
+            if stopped is None or stopped.returncode != 0:
+                try:
+                    killed = run_remote(self.remote_config, f"docker kill {name}", timeout=3)
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    return f"docker stop 超时且 docker kill 失败：{exc}"
+                if killed.returncode != 0 and not any(
+                    marker in (killed.stderr or "").lower() for marker in ("no such object", "no such container")
+                ):
+                    return f"docker stop/kill 失败：{stop_error}; {(killed.stderr or killed.stdout).strip()}"
+        try:
+            removed = run_remote(self.remote_config, f"docker rm {name}", timeout=3)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return f"远端容器停止后清理失败：{exc}"
+        if removed.returncode != 0 and not any(
+            marker in (removed.stderr or "").lower() for marker in ("no such object", "no such container")
+        ):
+            return f"docker rm 失败：{(removed.stderr or removed.stdout).strip()}"
+        return f"远端命名容器 {self.container_name} 已停止并清理。"
+
     def action(self, key):
         if key in ("start", "slam", "shoot", "imu-cal"):
             self.start_action(key)
@@ -1204,6 +1729,22 @@ class MainWindow(QMainWindow):
             self.send_input(b"\n")
             self.append_log("已发送单发射击输入。")
         elif key in ("save-stop", "stop"):
+            if self.is_remote:
+                if self.remote_start_pending:
+                    self.remote_start_cancelled = True
+                    self.remote_start_pending = False
+                    if self.remote_start_worker is not None and self.remote_start_worker.isRunning():
+                        self.remote_start_worker.stop()
+                    self.append_log("已取消尚未完成的远端启动预检。")
+                running = self.process and self.process.state() != QProcess.NotRunning
+                if running and self.ui_mode == "shoot" and key == "stop":
+                    self.send_input(b"q\n")
+                timeout = 15 if key == "save-stop" else 2
+                self._stop_named_container(stop_timeout=timeout)
+                self.append_log("已通过 SSH 请求停止并清理远端命名容器。")
+                if running:
+                    QTimer.singleShot((timeout + 5) * 1000, self._force_stop_if_needed)
+                return
             if self.process and self.process.state() != QProcess.NotRunning:
                 self.send_input(b"\x03")
                 if key == "save-stop":
@@ -1228,10 +1769,21 @@ class MainWindow(QMainWindow):
             self.append_log(message)
 
     def _stop_named_container(self, minimal_blocking=False, stop_timeout=2):
+        if self.is_remote:
+            if minimal_blocking:
+                self.append_log(self._stop_remote_container(stop_timeout))
+                return
+            if self.container_stop_thread and self.container_stop_thread.is_alive():
+                return
+            def stop_remote_container():
+                self.container_stop_messages.put(self._stop_remote_container(stop_timeout))
+            self.container_stop_thread = threading.Thread(target=stop_remote_container, daemon=True)
+            self.container_stop_thread.start()
+            return
         name = os.environ.get("SHOOT_ZHOU_CONTAINER_NAME", "shoot_zhou_real_active")
         if minimal_blocking:
             try:
-                state = subprocess.run(
+                state = run_process(
                     ["docker", "inspect", "--format", "{{.State.Running}}", name],
                     capture_output=True, text=True, timeout=0.8, check=False,
                 )
@@ -1245,25 +1797,25 @@ class MainWindow(QMainWindow):
                 return
             if state.stdout.strip().lower() == "true":
                 try:
-                    stopped = subprocess.run(
+                    stopped = run_process(
                         ["docker", "stop", "-t", str(stop_timeout), name],
                         capture_output=True, text=True, timeout=stop_timeout + 0.5, check=False,
                     )
                     if stopped.returncode != 0:
-                        subprocess.run(
+                        run_process(
                             ["docker", "kill", name], capture_output=True, text=True,
                             timeout=0.8, check=False,
                         )
                 except (OSError, subprocess.TimeoutExpired):
                     try:
-                        subprocess.run(
+                        run_process(
                             ["docker", "kill", name], capture_output=True, text=True,
                             timeout=0.8, check=False,
                         )
                     except (OSError, subprocess.TimeoutExpired) as exc:
                         self.append_log(f"关闭时无法强制停止容器 {name}：{exc}")
             try:
-                subprocess.run(
+                run_process(
                     ["docker", "rm", name], capture_output=True, text=True,
                     timeout=0.8, check=False,
                 )
@@ -1278,7 +1830,7 @@ class MainWindow(QMainWindow):
         def stop_container():
             def run(args, timeout):
                 try:
-                    return subprocess.run(args, capture_output=True, text=True, timeout=timeout, check=False)
+                    return run_process(args, capture_output=True, text=True, timeout=timeout, check=False)
                 except (OSError, subprocess.TimeoutExpired) as exc:
                     messages.put(f"容器清理命令失败：{exc}")
                     return None
@@ -1338,7 +1890,48 @@ class MainWindow(QMainWindow):
                 else None,
             )
 
+    def _close_remote(self, event):
+        if hasattr(self, "timer"):
+            self.timer.stop()
+        self.remote_start_cancelled = True
+        self.remote_start_pending = False
+        if self.remote_start_worker is not None:
+            self.remote_start_worker.stop()
+            if self.remote_start_worker.isRunning():
+                self.remote_start_worker.wait(1500)
+        for worker in (self.remote_status_worker, self.remote_tunnel_worker):
+            if worker is not None:
+                worker.stop()
+        for worker in (self.remote_status_worker, self.remote_tunnel_worker):
+            if worker is not None and worker.isRunning():
+                worker.wait(1500)
+        if hasattr(self, "telemetry"):
+            self.telemetry.requestInterruption()
+            self.telemetry.wait(1500)
+        if hasattr(self, "camera_worker"):
+            self.camera_worker.requestInterruption()
+            self.camera_worker.wait(5500)
+        for worker in self._vision_workers:
+            worker.wait(11000)
+        for worker in list(self.remote_workers):
+            if worker.isRunning():
+                worker.wait(9000)
+        timeout = 15 if self.ui_mode == "slam" and self.process and self.process.state() != QProcess.NotRunning else 2
+        self._stop_named_container(minimal_blocking=True, stop_timeout=timeout)
+        if self.process and self.process.state() != QProcess.NotRunning:
+            self.process.waitForFinished(500)
+            if self.process.state() != QProcess.NotRunning:
+                self.process.terminate()
+                self.process.waitForFinished(1000)
+            if self.process.state() != QProcess.NotRunning:
+                self.process.kill()
+                self.process.waitForFinished(1000)
+        event.accept()
+
     def closeEvent(self, event):
+        if self.is_remote:
+            self._close_remote(event)
+            return
         if hasattr(self, "telemetry"):
             self.telemetry.requestInterruption()
             self.telemetry.wait(1500)
@@ -1367,10 +1960,17 @@ def main():
 
     parser = argparse.ArgumentParser(description="ShootCar native desktop console")
     parser.add_argument("--mode", choices=("race", "slam", "shoot", "imu"), default="race")
+    parser.add_argument("--remote", default=None, help="Windows OpenSSH target, e.g. sun@192.168.1.10")
+    parser.add_argument("--remote-dir", default=None)
+    parser.add_argument("--ssh-port", type=int, default=None)
+    parser.add_argument("--ssh-key", default=None)
+    parser.add_argument("--bridge-port", type=int, default=None)
+    parser.add_argument("--remote-config", default=None)
     args, _qt_args = parser.parse_known_args()
+    remote_config, remote_config_error = resolve_remote_configuration(args)
     app = QApplication([sys.argv[0]])
     app.setApplicationName("ShootCar Console")
-    window = MainWindow(args.mode)
+    window = MainWindow(args.mode, remote_config, remote_config_error)
     window.show()
     return app.exec()
 

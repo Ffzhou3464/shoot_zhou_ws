@@ -30,6 +30,18 @@
 - 可选 CAMERA_APPLY_V4L2=1 会用 v4l2-ctl 设置 640×480 MJPEG。曝光自动模式与绝对曝光值需按摄像头实际支持的 controls 显式设置 CAMERA_EXPOSURE_AUTO / CAMERA_EXPOSURE_ABSOLUTE；未设置时保留摄像头当前曝光。启动脚本会先读取 controls，兼容 auto_exposure / exposure_auto 与 exposure_time_absolute / exposure_absolute；设备不支持或设置失败时记录 WARNING 并继续启动视觉栈。
 - 射击测试 UI（`real_car_desktop_ui.py --mode shoot`）的视觉设置保存到 `real_maps/vision_settings.json`，供 race/slam 模式复用。race/slam 启动时显式环境变量优先于 JSON，再回退到代码默认值；shoot 启动时当前面板值优先，面板初值按显式环境变量、JSON、代码默认值的顺序读取。
 
+## Windows 远程直控（Ubuntu 18.04/Melodic 实车主机）
+
+ROS 2 Jazzy 与视觉依赖运行在 `shoot_zhou_real:jazzy` Docker 镜像内。Ubuntu 实车主机只需可用的 SSH 服务、Docker、仓库脚本及现有设备权限，不安装 Python 3、PyQt5 或 `v4l-utils`。Windows 11 桌面端使用 OpenSSH 密钥连接：先把 Windows 公钥加入远端 `~/.ssh/authorized_keys`，并确认 `ssh -o BatchMode=yes <用户>@<实车IP> hostname` 成功。
+
+在 Windows 仓库目录用 Python 3.9+ 执行：
+
+```powershell
+.\install_windows_shortcuts.ps1 -Remote abot@192.168.137.50
+```
+
+脚本创建 `.win_ui_venv`、写入被 Git 忽略的 `remote_car.json`，并在桌面生成全程、建图、射击和 IMU 校准快捷方式。默认远端目录为 `~/shoot_zhou_ws_ros2`；仓库路径不同时传 `-RemoteDir`，端口和私钥可传 `-SshPort`、`-SshKey`。窗口通过单条持久 SSH 状态流读取设备状态和 `real_logs/` 增量日志，视频及遥测使用本机回环端口转发。修改 `remote_car.json` 中的远端 IP 后，快捷方式会直接读取新配置。
+
 ## ArUco 尺度与地图原点参数
 
 - 实车 TAG_SIZE 应按 ArUco 黑色标记外缘实测边长填写，不要把白色画布边缘算入尺寸；默认值为 0.07 m。

@@ -13,9 +13,13 @@ shoot_zhou_ws/
 ├── .dockerignore
 ├── run_sim.sh
 ├── real_car_desktop_ui.py
+├── remote_car_control.py
 ├── install_desktop_shortcut.sh
+├── install_windows_shortcuts.ps1
 ├── 启动实车控制台.sh
-├── icons/shootcar-console.svg
+├── icons/
+│   ├── shootcar-console.svg
+│   └── shootcar-console.ico
 ├── docs/
 │   ├── PROJECT_STRUCTURE.md
 │   ├── SIMULATION_JAZZY.md
@@ -65,7 +69,8 @@ shoot_zhou_ws/
 - `docker/run_real_car.sh`：host 网络/IPC、设备访问、地图和日志挂载；`start` 启动实车导航/视觉并等待比赛输入，目标视觉默认 `15Hz`；`slam` 在线建图并在 Ctrl+C 保存地图，`imu-cal` 执行强制校准，`shoot` 独立测试射击串口；日志按模块存于 `real_logs/`。启动曝光前读取 V4L2 controls，兼容 `auto_exposure` / `exposure_auto` 与 `exposure_time_absolute` / `exposure_absolute`，不支持或设置失败时记录告警并继续启动。
 - `shoot_bringup/scripts/web_telemetry_bridge.py`：8766 端口提供地图、扫描、路径、TF 位姿 JSON 和优先目标检测图像的 MJPEG 流。`real_car_desktop_ui.py` 是 PyQt5 原生桌面控制台，使用 `--mode race|slam|shoot|imu` 展示比赛、建图、射击或 IMU 校准界面；`shoot` 模式提供相机设备、TAG_SIZE、TARGET_RATE、V4L2 曝光和准星设置，保存到 `real_maps/vision_settings.json`，供 race/slam 模式复用。
 - `run_sim.sh`：本地一键仿真，默认无头，传入 `gui` 显示 Gazebo；等待 Nav2 active 后前台等待比赛输入，Ctrl+C 清理启动进程。
-- `启动实车控制台.sh`：使用系统 `/usr/bin/python3` 启动默认 race 原生 Qt 界面，也可追加 `slam`、`shoot` 或 `imu`。首次运行 `./install_desktop_shortcut.sh` 会在桌面和应用菜单创建四种模式快捷方式；宿主机依赖为 apt 包 `python3-pyqt5`。各模式按钮通过 PTY 调用现有 `docker/run_real_car.sh`。
+- `启动实车控制台.sh`：使用系统 `/usr/bin/python3` 启动默认 race 原生 Qt 界面，也可追加 `slam`、`shoot` 或 `imu`。首次运行 `./install_desktop_shortcut.sh` 会在 Linux 桌面和应用菜单创建四种模式快捷方式；本机 Linux 模式依赖 apt 包 `python3-pyqt5`，各模式按钮通过 PTY 调用现有 `docker/run_real_car.sh`。
+- `remote_car_control.py`：Windows/跨平台 OpenSSH 参数、远端 Bash 路径引用、状态与日志流、隧道和视觉设置读写线程；远端命令只依赖 Bash、GNU coreutils 与 Docker。`install_windows_shortcuts.ps1` 为 Windows Python 3.9+ 创建桌面虚拟环境、`remote_car.json` 和四个 `.lnk`；实车主机无需 Python 3、PyQt5 或 `v4l-utils`。`icons/shootcar-console.ico` 为 Windows 快捷方式图标。
 - `docker/README_DOCKER.md`：镜像构建、相机固定曝光、Docker 子命令及原生桌面控制台安装/运行说明。
 
 离线镜像包导入与运行（假设仓库和镜像包已复制到实车主机）：

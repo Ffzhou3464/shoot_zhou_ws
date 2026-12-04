@@ -38,3 +38,5 @@ API_KEY*.py
 real_logs/
 real_maps/*
 !real_maps/.gitkeep
+.win_ui_venv/
+remote_car.json

@@ -13,13 +13,13 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 try:
-    from PyQt6.QtCore import QByteArray, QBuffer, QIODevice, QProcess, QProcessEnvironment
+    from PyQt6.QtCore import QByteArray, QBuffer, QIODevice, QPoint, QProcess, QProcessEnvironment
     from PyQt6.QtGui import QFont, QFontDatabase, QImage
-    from PyQt6.QtWidgets import QApplication
+    from PyQt6.QtWidgets import QApplication, QPushButton
 except ImportError:
-    from PyQt5.QtCore import QByteArray, QBuffer, QIODevice, QProcess, QProcessEnvironment
+    from PyQt5.QtCore import QByteArray, QBuffer, QIODevice, QPoint, QProcess, QProcessEnvironment
     from PyQt5.QtGui import QFont, QFontDatabase, QImage
-    from PyQt5.QtWidgets import QApplication
+    from PyQt5.QtWidgets import QApplication, QPushButton
 
 import real_car_desktop_ui as ui
 
@@ -129,6 +129,10 @@ class FakeProcess:
 class CloseEvent:
     def __init__(self): self.accepted = 0
     def accept(self): self.accepted += 1
+
+
+class FakeMouseEvent:
+    def accept(self): pass
 
 
 class UnifiedWorkbenchOfflineTests(unittest.TestCase):
@@ -281,6 +285,93 @@ class UnifiedWorkbenchOfflineTests(unittest.TestCase):
         owned.closeEvent(owned_event_2)
         self.assertEqual(owned._stop_named_container.call_count, 1)
 
+    def test_shoot_vision_panel_keeps_only_orbbec_controls(self):
+        window, _created = self.make_window("shoot")
+        window.show()
+        self.app.processEvents()
+        self.assertTrue(window.tag_size_spin.isVisible())
+        for name in ("video_device_combo", "apply_v4l2_checkbox", "exposure_mode_combo",
+                     "exposure_absolute_spin", "scan_video_button", "apply_exposure_button",
+                     "shoot_log_excerpt"):
+            self.assertFalse(hasattr(window, name), name)
+        window.tag_size_spin.setValue(0.09)
+        window.target_rate_spin.setValue(30.0)
+        window.crosshair_offset_x_spin.setValue(40)
+        window.crosshair_offset_y_spin.setValue(-15)
+        settings = window._vision_settings_from_controls()
+        self.assertAlmostEqual(settings["tag_size"], 0.09)
+        self.assertAlmostEqual(settings["target_rate"], 30.0)
+        self.assertEqual(settings["crosshair_offset_x"], 40)
+        self.assertEqual(settings["video_device"], window.vision_settings["video_device"])
+        self.assertEqual(settings["exposure_mode"], window.vision_settings["exposure_mode"])
+        camera = window.camera_widgets["shoot"]
+        self.assertEqual((camera.offset_x, camera.offset_y), (40, -15))
+        window.show_crosshair_checkbox.setChecked(False)
+        self.assertFalse(camera.show_crosshair)
+        window.show_crosshair_checkbox.setChecked(True)
+        self.assertTrue(camera.show_crosshair)
+        window.closeEvent(CloseEvent())
+
+    def test_log_drawer_height_and_manual_detached_window(self):
+        window, _created = self.make_window("race")
+        window.show()
+        self.app.processEvents()
+        self.assertIsNone(window.log_window)
+        window._toggle_log_drawer(True)
+        self.app.processEvents()
+        self.assertTrue(150 <= window.log_drawer.height() <= 170, window.log_drawer.height())
+        window._open_log_window()
+        self.app.processEvents()
+        self.assertIsNotNone(window.log_window)
+        self.assertTrue(window.log_window.isVisible())
+        self.assertEqual(window.log_window.tabs.count(), len(window.LOG_TABS))
+        window._append_log_text("视觉/相机", "detached-mirror-line")
+        self.assertIn("detached-mirror-line", window.log_window.edits["视觉/相机"].toPlainText())
+        window.log_window.close()
+        window.closeEvent(CloseEvent())
+
+    def test_error_summary_elides_then_expands(self):
+        window, _created = self.make_window("race")
+        window.resize(900, 620)
+        window.show()
+        self.app.processEvents()
+        window.recent_error_label.setText("最近异常：" + "long diagnostic segment; " * 30)
+        self.app.processEvents()
+        self.assertFalse(window.recent_error_label.wordWrap())
+        self.assertFalse(window.recent_error_label.isExpanded())
+        self.assertLessEqual(window.recent_error_label.height(), 30)
+        window.recent_error_label.mousePressEvent(FakeMouseEvent())
+        self.app.processEvents()
+        self.assertTrue(window.recent_error_label.isExpanded())
+        self.assertTrue(window.recent_error_label.wordWrap())
+        self.assertGreater(window.recent_error_label.height(), 24)
+        window.recent_error_label.mousePressEvent(FakeMouseEvent())
+        self.assertFalse(window.recent_error_label.isExpanded())
+        window.closeEvent(CloseEvent())
+
+    def test_camera_title_and_imu_stats_keep_fixed_bands(self):
+        window, _created = self.make_window("shoot")
+        window.resize(900, 620)
+        window.show()
+        self.app.processEvents()
+        title = window.camera_titles["shoot"]
+        camera = window.camera_widgets["shoot"]
+        self.assertLessEqual(title.height(), 22)
+        self.assertGreaterEqual(camera.height(), 110)
+        self.assertLessEqual(title.geometry().bottom(), camera.geometry().top())
+        window.closeEvent(CloseEvent())
+
+        window, _created = self.make_window("imu")
+        window.resize(900, 620)
+        window.show()
+        self.app.processEvents()
+        waveform = window.imu_panel.waveform
+        self.assertGreaterEqual(waveform.height(), 110)
+        for label in window.imu_panel.stats_values.values():
+            self.assertGreaterEqual(label.geometry().top(), waveform.geometry().bottom())
+            self.assertEqual(label.height(), 22)
+        window.closeEvent(CloseEvent())
+
     def test_scale_screenshots(self):
         for scale in ("1.0", "1.25", "1.5"):
             env = dict(os.environ)
@@ -289,7 +380,7 @@ class UnifiedWorkbenchOfflineTests(unittest.TestCase):
             result = subprocess.run(
                 [sys.executable, str(Path(__file__).resolve()), "--scale-smoke", scale],
                 cwd=str(Path(__file__).resolve().parents[1]), env=env,
-                capture_output=True, text=True, timeout=90,
+                capture_output=True, text=True, timeout=180,
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("SCREENSHOTS=", result.stdout)
@@ -298,49 +389,117 @@ class UnifiedWorkbenchOfflineTests(unittest.TestCase):
 def run_scale_smoke(scale):
     app = QApplication.instance() or QApplication([])
     prepare_offscreen_fonts(app)
-    output = Path(tempfile.gettempdir()) / "shoot_zhou_unified_workbench_screenshots" / scale.replace(".", "_")
-    output.mkdir(parents=True, exist_ok=True)
+    base_output = Path(tempfile.gettempdir()) / "shoot_zhou_unified_workbench_screenshots" / scale.replace(".", "_")
     paths = []
-    for mode in ui.MainWindow.TAB_ORDER:
-        test = UnifiedWorkbenchOfflineTests()
-        window, _created = test.make_window(mode)
-        window.status_label.setText("无法确认：" + "远端状态暂不可用；" * 16)
-        window.status_label.setWordWrap(True)
-        window.recent_error_label.setText("最近异常：" + "simulated long diagnostic line; " * 14)
-        window.race_reason_label.setText("起跑不可用原因：" + "SSH 断连、Docker 服务不可用、容器外部占用；" * 8)
-        window.race_reason_label.setWordWrap(True)
-        window.resize(1180, 760)
-        window._toggle_log_drawer(True)
-        window.update_telemetry({"map_version": 1, "map": {
-            "width": 4, "height": 3, "resolution": 0.05, "origin": {"x": -0.1, "y": -0.1},
-            "data": [0, 0, 100, 100, 0, -1, 50, 100, 0, 0, 0, 100],
-        }, "pose": {"x": 0.01, "y": 0.02, "yaw": 0.1}, "image_source": "raw"})
-        image = QImage(32, 24, ui._enum_value(QImage, "Format", "Format_RGB32"))
-        image.fill(0xff336699)
-        buffer = QBuffer()
-        buffer.open(QIODevice.OpenModeFlag.WriteOnly if hasattr(QIODevice, "OpenModeFlag") else QIODevice.WriteOnly)
-        image.save(buffer, "JPEG")
-        window.show_frame(bytes(buffer.data()))
-        window.show()
-        app.processEvents()
-        if not window.stop_button.isVisible():
-            raise AssertionError(f"global stop button hidden at scale {scale} for {mode}")
-        stop_rect = window.stop_button.geometry()
-        if stop_rect.bottom() > window.height():
-            raise AssertionError(f"global stop button clipped at scale {scale} for {mode}: {stop_rect}")
-        if window.shoot_log_excerpt.lineWrapMode() != ui._enum_value(ui.QPlainTextEdit, "LineWrapMode", "WidgetWidth"):
-            raise AssertionError("shoot diagnostics do not wrap by widget width")
-        if window.log_tabs.widget(0).lineWrapMode() != ui._enum_value(ui.QPlainTextEdit, "LineWrapMode", "WidgetWidth"):
-            raise AssertionError("log drawer does not wrap by widget width")
-        for index, tab in enumerate(ui.MainWindow.TAB_ORDER):
-            window.tab_bar.setCurrentIndex(index)
+    for width, height in ((1180, 760), (900, 620)):
+        output = base_output / f"{width}x{height}"
+        output.mkdir(parents=True, exist_ok=True)
+        for mode in ui.MainWindow.TAB_ORDER:
+            test = UnifiedWorkbenchOfflineTests()
+            window, _created = test.make_window(mode)
+            window.status_label.setText("无法确认：" + "远端状态暂不可用；" * 16)
+            window.recent_error_label.setText("最近异常：" + "simulated long diagnostic line; " * 14)
+            window.race_reason_label.setText("起跑不可用原因：" + "SSH 断连、Docker 服务不可用、容器外部占用；" * 8)
+            window.resize(width, height)
+            window.show()
             app.processEvents()
-            path = output / f"{tab}.png"
-            if not window.grab().save(str(path)):
-                raise AssertionError(f"failed saving screenshot: {path}")
-            paths.append(str(path))
-        event = CloseEvent()
-        window.closeEvent(event)
+            window.update_telemetry({"map_version": 1, "map": {
+                "width": 4, "height": 3, "resolution": 0.05, "origin": {"x": -0.1, "y": -0.1},
+                "data": [0, 0, 100, 100, 0, -1, 50, 100, 0, 0, 0, 100],
+            }, "pose": {"x": 0.01, "y": 0.02, "yaw": 0.1}, "image_source": "raw"})
+            image = QImage(32, 24, ui._enum_value(QImage, "Format", "Format_RGB32"))
+            image.fill(0xff336699)
+            buffer = QBuffer()
+            buffer.open(QIODevice.OpenModeFlag.WriteOnly if hasattr(QIODevice, "OpenModeFlag") else QIODevice.WriteOnly)
+            image.save(buffer, "JPEG")
+            window.show_frame(bytes(buffer.data()))
+            window._toggle_log_drawer(True)
+            app.processEvents()
+
+            def fail(message):
+                raise AssertionError(f"[scale {scale} {width}x{height} {mode}] {message}")
+
+            if (window.width(), window.height()) != (width, height):
+                fail(f"window clamped to {window.width()}x{window.height()}")
+            if not 150 <= window.log_drawer.height() <= 170:
+                fail(f"log drawer height {window.log_drawer.height()}")
+            if not window.stop_button.isVisible():
+                fail("global stop button hidden")
+            if window.stop_button.height() < 30:
+                fail("global stop button compressed")
+            if window.stop_button.width() + 1 < window.stop_button.minimumSizeHint().width():
+                fail("global stop button narrower than its text")
+            page = window.page_widgets[mode]
+            for button in page.findChildren(QPushButton):
+                if not button.isVisible():
+                    continue
+                if button.height() < 30:
+                    fail(f"button {button.text()!r} compressed to {button.height()}px")
+                if button.width() + 1 < button.minimumSizeHint().width():
+                    fail(f"button {button.text()!r} narrower than {button.minimumSizeHint().width()}px")
+            drawer_bottom = window.log_drawer.mapTo(window, QPoint(0, 0)).y() + window.log_drawer.height()
+            if drawer_bottom > window.height():
+                fail(f"log drawer overflows window: {drawer_bottom}")
+            if window.tab_bar.currentIndex() != window.page_stack.currentIndex():
+                fail("tab bar and page stack disagree")
+            if window.recent_error_label.wordWrap():
+                fail("error summary is not a single line")
+            if mode == "imu":
+                if window.imu_panel.waveform.height() < 110:
+                    fail("IMU waveform compressed")
+                for label in window.imu_panel.stats_values.values():
+                    if label.geometry().top() < window.imu_panel.waveform.geometry().bottom():
+                        fail("IMU stats overlap the waveform")
+            if mode in ("race", "slam"):
+                if window.map_canvases[mode].height() < 110:
+                    fail("map canvas compressed")
+            if mode in ("race", "slam", "shoot"):
+                title = window.camera_titles[mode]
+                camera = window.camera_widgets[mode]
+                if title.height() > 22:
+                    fail(f"camera title height {title.height()}")
+                if camera.height() < 110:
+                    fail("camera image compressed")
+                if title.geometry().bottom() > camera.geometry().top():
+                    fail("camera title overlaps camera image")
+            if mode == "shoot":
+                if not window.tag_size_spin.isVisible() or window.tag_size_spin.visibleRegion().isEmpty():
+                    fail("TAG_SIZE control is not visible")
+                if window.tag_size_spin.height() < 24:
+                    fail("TAG_SIZE control compressed")
+                for name in ("video_device_combo", "apply_v4l2_checkbox", "exposure_mode_combo",
+                             "exposure_absolute_spin", "shoot_log_excerpt"):
+                    if hasattr(window, name):
+                        fail(f"legacy V4L2/diagnostic widget {name} still present")
+                if window.log_window is not None:
+                    fail("detached log window opened without user action")
+            if mode == "shoot" and width == 1180:
+                window._open_log_window()
+                app.processEvents()
+                if not window.log_window.isVisible():
+                    fail("detached log window did not open")
+                if window.log_window.tabs.count() != len(window.LOG_TABS):
+                    fail("detached log window lost tabs")
+                window._append_log_text("视觉/相机", "detached-scale-smoke")
+                if "detached-scale-smoke" not in window.log_window.edits["视觉/相机"].toPlainText():
+                    fail("detached log window did not mirror appended text")
+                window.log_window.close()
+            if mode == "race":
+                window.recent_error_label.mousePressEvent(FakeMouseEvent())
+                app.processEvents()
+                if not window.recent_error_label.isExpanded():
+                    fail("error summary did not expand on click")
+                window.recent_error_label.mousePressEvent(FakeMouseEvent())
+                app.processEvents()
+
+            for index, tab in enumerate(ui.MainWindow.TAB_ORDER):
+                window.tab_bar.setCurrentIndex(index)
+                app.processEvents()
+                path = output / f"{tab}.png"
+                if not window.grab().save(str(path)):
+                    fail(f"failed saving screenshot: {path}")
+                paths.append(str(path))
+            window.closeEvent(CloseEvent())
     print("SCREENSHOTS=" + ";".join(paths))
 
 

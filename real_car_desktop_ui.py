@@ -29,8 +29,8 @@ try:
     from PyQt6.QtWidgets import (
         QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout, QGroupBox,
         QHBoxLayout, QLabel, QMainWindow, QMessageBox, QPushButton, QPlainTextEdit,
-        QGridLayout, QProgressBar, QScrollArea, QSpinBox, QSplitter, QStackedWidget,
-        QTabBar, QTabWidget, QVBoxLayout, QWidget,
+        QGridLayout, QProgressBar, QScrollArea, QSizePolicy, QSpinBox, QSplitter,
+        QStackedWidget, QTabBar, QTabWidget, QVBoxLayout, QWidget,
     )
     QT_API = "PyQt6"
 except ImportError:
@@ -39,8 +39,8 @@ except ImportError:
     from PyQt5.QtWidgets import (
         QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout, QGroupBox,
         QHBoxLayout, QLabel, QMainWindow, QMessageBox, QPushButton, QPlainTextEdit,
-        QGridLayout, QProgressBar, QScrollArea, QSpinBox, QSplitter, QStackedWidget,
-        QTabBar, QTabWidget, QVBoxLayout, QWidget,
+        QGridLayout, QProgressBar, QScrollArea, QSizePolicy, QSpinBox, QSplitter,
+        QStackedWidget, QTabBar, QTabWidget, QVBoxLayout, QWidget,
     )
     QT_API = "PyQt5"
 
@@ -52,9 +52,121 @@ def _enum_value(owner, group_name, member_name):
         return getattr(group, member_name)
     return getattr(owner, member_name)
 
+
+class ElidedLabel(QLabel):
+    """One-line label that elides text to its width; optional click-to-expand."""
+
+    def __init__(self, text="", parent=None, clickable=False):
+        super().__init__(parent)
+        self._full_text = ""
+        self._expanded = False
+        self._clickable = bool(clickable)
+        self._collapsed_height = max(26, self.fontMetrics().height() + 10)
+        self.setTextFormat(_enum_value(Qt, "TextFormat", "PlainText"))
+        self.setWordWrap(False)
+        self.setAlignment(_enum_value(Qt, "AlignmentFlag", "AlignLeft")
+                          | _enum_value(Qt, "AlignmentFlag", "AlignVCenter"))
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setFixedHeight(self._collapsed_height)
+        if self._clickable:
+            self.setCursor(_enum_value(Qt, "CursorShape", "PointingHandCursor"))
+            self.setToolTip("点击展开 / 收起完整内容")
+        self.setText(text)
+
+    def fullText(self):
+        return self._full_text
+
+    def isExpanded(self):
+        return self._expanded
+
+    def setText(self, text):
+        self._full_text = "" if text is None else str(text)
+        self._refresh_elide()
+
+    def _refresh_elide(self):
+        if self._expanded:
+            QLabel.setText(self, self._full_text)
+            return
+        width = max(40, self.width() - 2)
+        QLabel.setText(self, self.fontMetrics().elidedText(
+            self._full_text, _enum_value(Qt, "TextElideMode", "ElideRight"), width))
+        if not self._clickable:
+            self.setToolTip(self._full_text if len(self._full_text) > 20 else "")
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._refresh_elide()
+
+    def mousePressEvent(self, event):
+        if not self._clickable:
+            super().mousePressEvent(event)
+            return
+        self._expanded = not self._expanded
+        if self._expanded:
+            self.setWordWrap(True)
+            self.setMaximumHeight(self._collapsed_height * 3)
+            self.setMinimumHeight(self._collapsed_height)
+            self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        else:
+            self.setWordWrap(False)
+            self.setFixedHeight(self._collapsed_height)
+            self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self._refresh_elide()
+        self.updateGeometry()
+        event.accept()
+
+
+class DetachedLogWindow(QWidget):
+    """Manually opened full-log window; it never appears on its own."""
+
+    def __init__(self, log_tabs, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("ShootCar 完整日志")
+        self.setWindowFlag(_enum_value(Qt, "WindowType", "Window"), True)
+        self.resize(980, 640)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(4)
+        self.tabs = QTabWidget()
+        self.edits = {}
+        for title, _logfile in log_tabs:
+            edit = QPlainTextEdit()
+            edit.setObjectName("logView")
+            edit.setReadOnly(True)
+            edit.setMaximumBlockCount(12000)
+            edit.setLineWrapMode(_enum_value(QPlainTextEdit, "LineWrapMode", "WidgetWidth"))
+            self.tabs.addTab(edit, title)
+            self.edits[title] = edit
+        layout.addWidget(self.tabs)
+
+    def populate(self, contents):
+        for title, text in contents.items():
+            edit = self.edits.get(title)
+            if edit is None:
+                continue
+            edit.setPlainText(text or "")
+            bar = edit.verticalScrollBar()
+            bar.setValue(bar.maximum())
+
+    def append(self, title, text):
+        edit = self.edits.get(title)
+        if edit is None:
+            return
+        edit.appendPlainText(text.rstrip("\n"))
+        edit.verticalScrollBar().setValue(edit.verticalScrollBar().maximum())
+
+    def clear(self):
+        for edit in self.edits.values():
+            edit.clear()
+
 ROOT = Path(__file__).resolve().parent
 BRIDGE = "http://127.0.0.1:8766"
 VISION_SETTINGS_PATH = ROOT / "real_maps" / "vision_settings.json"
+UI_FONT_STACK = "'Microsoft YaHei UI','Segoe UI','Noto Sans CJK SC',sans-serif"
+MONO_FONT_STACK = "'Cascadia Mono','Consolas','Courier New',monospace"
+BUTTON_MIN_HEIGHT = 32
+CANVAS_MIN_HEIGHT = 120
+LOG_DRAWER_HEIGHT = 160
 DEFAULT_VISION_SETTINGS = {
     "video_device": "/dev/video0", "tag_size": 0.07, "target_rate": 50.0,
     "apply_v4l2": False, "exposure_mode": "", "exposure_absolute": 156,
@@ -394,33 +506,40 @@ class ImuMonitorPanel(QWidget):
         self.metric_values = {}
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(4, 2, 4, 2)
-        layout.setSpacing(6)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(4)
         cards = QGridLayout()
-        cards.setSpacing(6)
+        cards.setSpacing(4)
         for index, title in enumerate((
             "横滚 Roll (°)", "俯仰 Pitch (°)", "航向 Yaw (°)", "采样率 (Hz)",
             "角速度 X (°/s)", "角速度 Y (°/s)", "角速度 Z (°/s)", "校准状态",
         )):
             card = QGroupBox(title)
+            card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             card_layout = QVBoxLayout(card)
+            card_layout.setContentsMargins(3, 2, 3, 3)
+            card_layout.setSpacing(0)
             value = QLabel("--")
+            value.setObjectName("numeric")
             value.setAlignment(_enum_value(Qt, "AlignmentFlag", "AlignCenter"))
-            value.setStyleSheet("font-size:20px;font-weight:700;color:#eaf2fa;padding:2px")
+            value.setStyleSheet("font-size:16px;font-weight:700;color:#eaf2fa;padding:0")
             card_layout.addWidget(value)
             cards.addWidget(card, index // 4, index % 4)
             self.metric_values[title] = value
         layout.addLayout(cards)
 
         toolbar = QHBoxLayout()
+        toolbar.setSpacing(4)
         toolbar.addWidget(QLabel("波形"))
         self.plot_mode = QComboBox()
         self.plot_mode.addItems(("姿态角", "角速度"))
+        self.plot_mode.setMinimumHeight(28)
         toolbar.addWidget(self.plot_mode)
         toolbar.addWidget(QLabel("时间窗"))
         self.time_window = QComboBox()
         self.time_window.addItems(("5s", "10s", "30s", "60s"))
         self.time_window.setCurrentText("10s")
+        self.time_window.setMinimumHeight(28)
         self.time_window.currentTextChanged.connect(self._set_time_window)
         toolbar.addWidget(self.time_window)
         self.axis_checks = []
@@ -432,25 +551,33 @@ class ImuMonitorPanel(QWidget):
             toolbar.addWidget(check)
         self.pause_button = QPushButton("暂停波形")
         self.pause_button.setCheckable(True)
+        self.pause_button.setMinimumHeight(28)
+        self.pause_button.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.pause_button.toggled.connect(self._set_paused)
         toolbar.addWidget(self.pause_button)
         clear_button = QPushButton("清空")
+        clear_button.setMinimumHeight(28)
+        clear_button.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         clear_button.clicked.connect(self.clear_waveform)
         toolbar.addWidget(clear_button)
         toolbar.addStretch(1)
         layout.addLayout(toolbar)
 
         self.waveform = ImuWaveformWidget(self)
-        self.waveform.setMinimumHeight(230)
+        self.waveform.setMinimumHeight(CANVAS_MIN_HEIGHT)
+        self.waveform.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         layout.addWidget(self.waveform, 1)
         stats = QHBoxLayout()
+        stats.setSpacing(0)
         self.stats_values = {}
         for title in ("接收帧数", "Yaw 漂移 (°/min)", "Gz 均值 (°/s)", "Gz 标准差 (°/s)"):
             label = QLabel(f"{title}：--")
-            label.setStyleSheet("color:#bdcad8;padding:4px 10px")
-            stats.addWidget(label)
+            label.setObjectName("numeric")
+            label.setStyleSheet("color:#bdcad8;padding:0 8px;font-size:11px")
+            label.setFixedHeight(22)
+            label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            stats.addWidget(label, 1)
             self.stats_values[title] = label
-        stats.addStretch(1)
         layout.addLayout(stats)
         self.plot_mode.currentIndexChanged.connect(self._refresh_waveform)
 
@@ -556,7 +683,8 @@ class ImuWaveformWidget(QWidget):
         self.window_seconds = 10
         self.mode = 0
         self.axes = (True, True, True)
-        self.setMinimumHeight(180)
+        self.setMinimumHeight(CANVAS_MIN_HEIGHT)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
     def set_samples(self, samples, window_seconds, mode, axes):
         self.samples = tuple(samples)
@@ -617,7 +745,8 @@ class ImuWaveformWidget(QWidget):
 class MapCanvas(QWidget):
     def __init__(self):
         super().__init__()
-        self.setMinimumSize(500, 320)
+        self.setMinimumSize(260, CANVAS_MIN_HEIGHT)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.telemetry = {}
         self.zoom = 1.0
         self.center = None
@@ -967,6 +1096,7 @@ class MainWindow(QMainWindow):
         self.camera_widgets, self.camera_titles, self.map_canvases = {}, {}, {}
         self.device_state_labels = {}
         self.log_offsets, self.log_cache, self.log_widgets = {}, {}, {}
+        self.log_window = None
         self.container_stop_thread = None
         self.container_stop_messages = queue.Queue()
         self.docker_ok, self.docker_error = self.check_docker()
@@ -977,35 +1107,48 @@ class MainWindow(QMainWindow):
 
         root = QWidget()
         root_layout = QVBoxLayout(root)
-        root_layout.setContentsMargins(10, 8, 10, 8)
-        root_layout.setSpacing(5)
+        root_layout.setContentsMargins(8, 6, 8, 6)
+        root_layout.setSpacing(4)
         self.title_label = QLabel("SHOOTCAR  /  统一工作台")
         self.title_label.setObjectName("title")
+        self.title_label.setFixedHeight(28)
+        self.title_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         root_layout.addWidget(self.title_label)
         status_row = QHBoxLayout()
+        status_row.setSpacing(5)
         self.status_labels = {}
         for key, caption in (("ssh", "SSH"), ("tunnel", "隧道"), ("docker", "Docker 服务"),
                              ("container", "车端容器"), ("task", "当前任务")):
             label = QLabel(f"{caption}：无法确认")
             label.setObjectName("commonStatus")
-            label.setMinimumWidth(105)
-            status_row.addWidget(label)
+            label.setMinimumWidth(100)
+            label.setMinimumHeight(28)
+            label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            status_row.addWidget(label, 1)
             self.status_labels[key] = label
         self.stop_button = QPushButton("停止任务")
         self.stop_button.setObjectName("emergency")
+        self.stop_button.setMinimumHeight(BUTTON_MIN_HEIGHT)
+        self.stop_button.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
         self.stop_button.clicked.connect(lambda: self.action(self._global_stop_action()))
         status_row.addWidget(self.stop_button)
         root_layout.addLayout(status_row)
-        self.status_label = QLabel("无法确认：等待车端状态（状态超过 6 秒未更新会过期）")
+        self.status_label = ElidedLabel("无法确认：等待车端状态（状态超过 6 秒未更新会过期）")
         self.status_label.setObjectName("status")
-        self.status_label.setWordWrap(True)
         root_layout.addWidget(self.status_label)
         self.tab_bar = QTabBar()
+        self.tab_bar.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         for tab in self.TAB_ORDER:
             self.tab_bar.addTab(self.MODE_NAMES[tab])
         root_layout.addWidget(self.tab_bar)
         self.page_stack = QStackedWidget()
-        root_layout.addWidget(self.page_stack, 1)
+        self.page_scroll = QScrollArea()
+        self.page_scroll.setWidgetResizable(True)
+        self.page_scroll.setHorizontalScrollBarPolicy(
+            _enum_value(Qt, "ScrollBarPolicy", "ScrollBarAlwaysOff"))
+        self.page_scroll.setStyleSheet("QScrollArea { border: 0; background: transparent; }")
+        self.page_scroll.setWidget(self.page_stack)
+        root_layout.addWidget(self.page_scroll, 1)
         self.page_widgets, self.buttons, self.node_badges = {}, {}, {}
         self.node_status_layout = QHBoxLayout()
         self.node_status_stretch_added = True
@@ -1018,48 +1161,63 @@ class MainWindow(QMainWindow):
         self._set_active_camera(mode)
         self.tab_bar.currentChanged.connect(self._on_tab_changed)
         drawer_row = QHBoxLayout()
+        drawer_row.setSpacing(5)
         self.log_toggle_button = QPushButton("展开日志")
         self.log_toggle_button.setCheckable(True)
+        self.log_toggle_button.setMinimumWidth(94)
+        self.log_toggle_button.setMinimumHeight(BUTTON_MIN_HEIGHT)
+        self.log_toggle_button.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.log_toggle_button.toggled.connect(self._toggle_log_drawer)
         drawer_row.addWidget(self.log_toggle_button)
-        self.recent_error_label = QLabel("最近异常：暂无")
-        self.recent_error_label.setWordWrap(True)
-        self.recent_error_label.setMaximumHeight(36)
+        self.log_window_button = QPushButton("独立窗口")
+        self.log_window_button.setToolTip("手动在独立窗口查看完整日志")
+        self.log_window_button.setMinimumHeight(BUTTON_MIN_HEIGHT)
+        self.log_window_button.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.log_window_button.clicked.connect(self._open_log_window)
+        drawer_row.addWidget(self.log_window_button)
+        self.recent_error_label = ElidedLabel("最近异常：暂无", clickable=True)
+        self.recent_error_label.setObjectName("errorSummary")
         drawer_row.addWidget(self.recent_error_label, 1)
         root_layout.addLayout(drawer_row)
         self.log_drawer = QWidget()
+        self.log_drawer.setFixedHeight(LOG_DRAWER_HEIGHT)
         drawer_layout = QVBoxLayout(self.log_drawer)
         drawer_layout.setContentsMargins(0, 0, 0, 0)
+        drawer_layout.setSpacing(0)
         self.log_tabs = QTabWidget()
         for title, logfile in self.LOG_TABS:
             edit = QPlainTextEdit()
+            edit.setObjectName("logView")
             edit.setReadOnly(True)
             edit.setMaximumBlockCount(3000)
             edit.setLineWrapMode(_enum_value(QPlainTextEdit, "LineWrapMode", "WidgetWidth"))
-            edit.setFixedHeight(150)
             self.log_tabs.addTab(edit, title)
             self.log_widgets[title] = (edit, logfile)
         drawer_layout.addWidget(self.log_tabs)
         self.log_drawer.hide()
         root_layout.addWidget(self.log_drawer)
         self.setCentralWidget(root)
-        self.setStyleSheet("""
-            QMainWindow,QWidget { background:#151d27;color:#dce5ee;font-family:'Noto Sans CJK SC','Sans';font-size:13px; }
-            QLabel#title { color:#6dd6c8;font-size:20px;font-weight:700;padding:3px; }
-            QLabel#commonStatus { background:#202c39;border:1px solid #304253;border-radius:5px;padding:5px;color:#c7d2df; }
-            QLabel#status { background:#4b3b20;border:1px solid #b98228;border-radius:5px;padding:5px;color:#ffe4a3; }
-            QPushButton { background:#253646;border:1px solid #3b566c;border-radius:5px;padding:7px 9px;color:#e3edf5; }
-            QPushButton:disabled { color:#71808d;background:#202833; }
-            QPushButton#emergency { background:#9f2635;border:2px solid #ed5969;color:white;font-size:16px;font-weight:700;padding:8px 14px; }
-            QPlainTextEdit,QTabWidget::pane { background:#0e141c;border:1px solid #293746;border-radius:4px; }
-            QTabBar::tab { background:#202b37;padding:7px 13px;margin-right:2px; }
-            QTabBar::tab:selected { background:#31516a;color:white; }
-            QGroupBox { border:1px solid #304253;border-radius:5px;margin-top:7px;padding:6px;font-weight:600;color:#78b9d4; }
-            QGroupBox::title { subcontrol-origin:margin;left:8px;padding:0 4px; }
-            QComboBox,QDoubleSpinBox,QSpinBox { background:#0e141c;border:1px solid #344b5d;border-radius:5px;padding:4px;color:#dce5ee; }
-            QProgressBar { border:1px solid #344b5d;border-radius:4px;text-align:center;background:#0e141c;min-height:18px; }
-            QProgressBar::chunk { background:#36b7a9;border-radius:3px; }
+        self.setStyleSheet(f"""
+            QMainWindow,QWidget {{ background:#151d27;color:#dce5ee;font-family:{UI_FONT_STACK};font-size:13px; }}
+            QLabel#title {{ color:#6dd6c8;font-size:18px;font-weight:700;padding:1px 3px; }}
+            QLabel#commonStatus {{ background:#202c39;border:1px solid #304253;border-radius:5px;padding:4px 6px;color:#c7d2df; }}
+            QLabel#status {{ background:#4b3b20;border:1px solid #b98228;border-radius:5px;padding:4px 6px;color:#ffe4a3; }}
+            QLabel#errorSummary {{ background:#1b2631;border:1px solid #304253;border-radius:4px;padding:2px 6px;color:#f0c9c9; }}
+            QLabel#numeric {{ font-family:{MONO_FONT_STACK}; }}
+            QPushButton {{ background:#253646;border:1px solid #3b566c;border-radius:5px;padding:4px 10px;color:#e3edf5;min-height:30px; }}
+            QPushButton:disabled {{ color:#71808d;background:#202833; }}
+            QPushButton#emergency {{ background:#9f2635;border:2px solid #ed5969;color:white;font-size:15px;font-weight:700;padding:4px 12px;min-height:32px; }}
+            QPlainTextEdit,QTabWidget::pane {{ background:#0e141c;border:1px solid #293746;border-radius:4px; }}
+            QPlainTextEdit#logView {{ font-family:{MONO_FONT_STACK};font-size:12px; }}
+            QTabBar::tab {{ background:#202b37;padding:5px 12px;margin-right:2px; }}
+            QTabBar::tab:selected {{ background:#31516a;color:white; }}
+            QGroupBox {{ border:1px solid #304253;border-radius:5px;margin-top:7px;padding:5px;font-weight:600;color:#78b9d4; }}
+            QGroupBox::title {{ subcontrol-origin:margin;left:8px;padding:0 4px; }}
+            QComboBox,QDoubleSpinBox,QSpinBox {{ background:#0e141c;border:1px solid #344b5d;border-radius:5px;padding:3px 5px;color:#dce5ee;font-family:{MONO_FONT_STACK}; }}
+            QProgressBar {{ border:1px solid #344b5d;border-radius:4px;text-align:center;background:#0e141c;min-height:16px;max-height:18px;font-family:{MONO_FONT_STACK}; }}
+            QProgressBar::chunk {{ background:#36b7a9;border-radius:3px; }}
         """)
+
         self.telemetry = self.worker_factories["telemetry"](self.bridge_url, self)
         self.telemetry.received.connect(self.update_telemetry)
         self.telemetry.start()
@@ -1097,34 +1255,46 @@ class MainWindow(QMainWindow):
     def _make_map_panel(self, mode):
         box = QWidget()
         layout = QVBoxLayout(box)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(3)
         title = QLabel("MAP / ODOM / SCAN / PLAN")
+        title.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        title.setFixedHeight(20)
         canvas = MapCanvas()
-        canvas.setMinimumSize(240, 140)
+        canvas.setMinimumSize(260, CANVAS_MIN_HEIGHT)
+        canvas.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.map_canvases[mode] = canvas
-        layout.addWidget(title)
+        layout.addWidget(title, 0)
         layout.addWidget(canvas, 1)
         return box
 
     def _button(self, text, action, layout):
         button = QPushButton(text)
+        button.setMinimumHeight(BUTTON_MIN_HEIGHT)
+        button.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
         button.clicked.connect(lambda _checked=False, key=action: self.action(key))
         layout.addWidget(button)
         self.buttons[action] = button
         return button
 
     def _build_race_page(self):
-        page, outer = QWidget(), None
+        page = QWidget()
         outer = QHBoxLayout(page)
+        outer.setContentsMargins(0, 0, 0, 0)
         split = QSplitter(_enum_value(Qt, "Orientation", "Horizontal"))
         split.addWidget(self._make_map_panel("race"))
-        right, right_layout = QWidget(), QVBoxLayout()
-        right.setLayout(right_layout)
-        right_layout.addWidget(self.make_camera_panel("race", (240, 140)), 3)
+        right = QWidget()
+        right_layout = QVBoxLayout(right)
+        right_layout.setContentsMargins(0, 0, 0, 0)
+        right_layout.setSpacing(4)
+        right_layout.addWidget(self.make_camera_panel("race", (240, CANVAS_MIN_HEIGHT)), 3)
         card, controls = QGroupBox("全程控制"), QVBoxLayout()
         card.setLayout(controls)
+        controls.setContentsMargins(6, 4, 6, 5)
+        controls.setSpacing(3)
         self.race_phase_label = QLabel("阶段：空闲")
-        self.race_reason_label = QLabel("启动原因：等待检查")
-        self.race_reason_label.setWordWrap(True)
+        self.race_phase_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.race_reason_label = ElidedLabel("启动原因：等待检查", clickable=True)
         controls.addWidget(self.race_phase_label)
         controls.addWidget(self.race_reason_label)
         row = QHBoxLayout()
@@ -1139,23 +1309,33 @@ class MainWindow(QMainWindow):
         self._add_page("race", page)
 
     def _build_slam_page(self):
-        page, outer = QWidget(), None
+        page = QWidget()
         outer = QHBoxLayout(page)
+        outer.setContentsMargins(0, 0, 0, 0)
         split = QSplitter(_enum_value(Qt, "Orientation", "Horizontal"))
-        left, left_layout = QWidget(), QVBoxLayout()
-        left.setLayout(left_layout)
+        left = QWidget()
+        left_layout = QVBoxLayout(left)
+        left_layout.setContentsMargins(0, 0, 0, 0)
+        left_layout.setSpacing(4)
         left_layout.addWidget(self._make_map_panel("slam"), 1)
         self.slam_teleop_panel = self.make_slam_teleop_panel()
-        left_layout.addWidget(self.slam_teleop_panel)
-        right, right_layout = QWidget(), QVBoxLayout()
-        right.setLayout(right_layout)
-        right_layout.addWidget(self.make_camera_panel("slam", (240, 140)), 3)
+        left_layout.addWidget(self.slam_teleop_panel, 0)
+        right = QWidget()
+        right_layout = QVBoxLayout(right)
+        right_layout.setContentsMargins(0, 0, 0, 0)
+        right_layout.setSpacing(4)
+        right_layout.addWidget(self.make_camera_panel("slam", (240, CANVAS_MIN_HEIGHT)), 3)
         card, controls = QGroupBox("建图任务"), QVBoxLayout()
         card.setLayout(controls)
-        self.slam_save_state = QLabel("地图保存：未请求")
+        controls.setContentsMargins(6, 4, 6, 5)
+        controls.setSpacing(3)
+        self.slam_save_state = ElidedLabel("地图保存：未请求", clickable=True)
         controls.addWidget(self.slam_save_state)
-        self._button("开始建图", "slam", controls)
-        self._button("保存地图并停止", "save-stop", controls)
+        slam_actions = QHBoxLayout()
+        slam_actions.setSpacing(4)
+        self._button("开始建图", "slam", slam_actions)
+        self._button("保存地图并停止", "save-stop", slam_actions)
+        controls.addLayout(slam_actions)
         right_layout.addWidget(card, 1)
         split.addWidget(left)
         split.addWidget(right)
@@ -1165,52 +1345,88 @@ class MainWindow(QMainWindow):
         self._add_page("slam", page)
 
     def _build_imu_page(self):
-        page, layout = QWidget(), None
+        page = QWidget()
         layout = QVBoxLayout(page)
-        self.imu_stage_label = QLabel("静止采样")
-        layout.addWidget(self.imu_stage_label)
-        self.countdown_label = QLabel("等待校准启动")
-        layout.addWidget(self.countdown_label)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(5)
+        card = QGroupBox("IMU 校准流程")
+        card_layout = QVBoxLayout(card)
+        card_layout.setContentsMargins(6, 4, 6, 5)
+        card_layout.setSpacing(3)
+        status_row = QHBoxLayout()
+        status_row.setSpacing(6)
+        self.imu_stage_label = QLabel("阶段：静止采样")
+        self.imu_stage_label.setMinimumWidth(104)
+        self.imu_stage_label.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
+        status_row.addWidget(self.imu_stage_label)
+        self.countdown_label = ElidedLabel("等待校准启动")
+        status_row.addWidget(self.countdown_label, 1)
         self.progress = QProgressBar()
         self.progress.setRange(0, 60)
-        layout.addWidget(self.progress)
+        self.progress.setFormat("%v / 60 s")
+        self.progress.setMinimumWidth(180)
+        self.progress.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        status_row.addWidget(self.progress, 1)
+        card_layout.addLayout(status_row)
         controls = QHBoxLayout()
+        controls.setSpacing(5)
         self._button("开始 60s 校准", "imu-cal", controls)
         self._button("实时监控", "imu-monitor", controls)
         self._button("姿态归零", "imu-zero", controls)
-        layout.addLayout(controls)
+        controls.addStretch(1)
+        card_layout.addLayout(controls)
+        card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        layout.addWidget(card, 0)
         self.imu_panel = ImuMonitorPanel()
         self.imu_panel.set_calibration_status(self.imu_calibration_status)
         layout.addWidget(self.imu_panel, 1)
         self._add_page("imu", page)
 
     def _build_shoot_page(self):
-        page, outer = QWidget(), None
+        page = QWidget()
         outer = QHBoxLayout(page)
-        outer.addWidget(self.make_camera_panel("shoot", (240, 140)), 3)
-        diagnosis, right = QWidget(), QVBoxLayout()
-        diagnosis.setLayout(right)
-        states, state_layout = QGroupBox("只读设备诊断"), QVBoxLayout()
-        states.setLayout(state_layout)
-        for key, title in (("dev_shoot", "射击设备 /dev/shoot"), ("camera", "相机 / 画面帧"), ("container", "容器状态")):
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(6)
+        outer.addWidget(self.make_camera_panel("shoot", (300, CANVAS_MIN_HEIGHT)), 3)
+        side = QWidget()
+        side.setMinimumWidth(300)
+        side_layout = QVBoxLayout(side)
+        side_layout.setContentsMargins(0, 0, 0, 0)
+        side_layout.setSpacing(5)
+        states = QGroupBox("只读设备诊断")
+        state_grid = QGridLayout(states)
+        state_grid.setContentsMargins(6, 4, 6, 5)
+        state_grid.setHorizontalSpacing(8)
+        state_grid.setVerticalSpacing(3)
+        state_labels = (("dev_shoot", "射击设备"), ("camera", "相机"),
+                        ("container", "容器"))
+        for index, (key, title) in enumerate(state_labels):
             label = QLabel(f"{title}：无法确认")
-            label.setWordWrap(True)
-            state_layout.addWidget(label)
+            label.setMinimumHeight(22)
+            label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            state_grid.addWidget(label, index // 2, index % 2)
             self.device_state_labels[key] = label
-        right.addWidget(states)
-        self.shoot_fault_label = QLabel("最近故障：暂无")
-        self.shoot_fault_label.setWordWrap(True)
-        right.addWidget(self.shoot_fault_label)
-        excerpts, excerpt_layout = QGroupBox("最近诊断摘录（只读）"), QVBoxLayout()
-        excerpts.setLayout(excerpt_layout)
-        self.shoot_log_excerpt = QPlainTextEdit()
-        self.shoot_log_excerpt.setReadOnly(True)
-        self.shoot_log_excerpt.setLineWrapMode(_enum_value(QPlainTextEdit, "LineWrapMode", "WidgetWidth"))
-        self.shoot_log_excerpt.setMinimumHeight(125)
-        excerpt_layout.addWidget(self.shoot_log_excerpt)
-        right.addWidget(excerpts, 1)
-        outer.addWidget(diagnosis, 2)
+        log_jump = QPushButton("查看视觉 / 主控日志")
+        log_jump.setMinimumHeight(BUTTON_MIN_HEIGHT)
+        log_jump.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        log_jump.clicked.connect(self._jump_to_vision_logs)
+        state_grid.addWidget(log_jump, 1, 1)
+        self.shoot_fault_label = ElidedLabel("最近故障：暂无", clickable=True)
+        state_grid.addWidget(self.shoot_fault_label, 2, 0, 1, 2)
+        side_layout.addWidget(states, 0)
+        self.vision_panel = self.make_vision_settings_panel()
+        side_layout.addWidget(self.vision_panel, 1)
+        outer.addWidget(side, 2)
         self._add_page("shoot", page)
+
+    def _jump_to_vision_logs(self):
+        if not self.log_toggle_button.isChecked():
+            self.log_toggle_button.setChecked(True)
+        for index, (title, _logfile) in enumerate(self.LOG_TABS):
+            if title == "视觉/相机":
+                self.log_tabs.setCurrentIndex(index)
+                break
+        self.log_tabs.setFocus()
 
     def _on_tab_changed(self, index):
         if not 0 <= index < len(self.TAB_ORDER):
@@ -1222,6 +1438,7 @@ class MainWindow(QMainWindow):
             self.teleop_status_label.setText("切页停止 · vx=0 vy=0 wz=0")
         self.current_tab = next_tab
         self.page_stack.setCurrentIndex(index)
+        self.page_scroll.verticalScrollBar().setValue(0)
         if next_tab in ("race", "slam", "shoot"):
             self._ensure_tunnel_started()
         self._set_active_camera(next_tab)
@@ -1233,7 +1450,45 @@ class MainWindow(QMainWindow):
             self.camera_title = self.camera_titles[mode]
 
     def _toggle_log_drawer(self, expanded):
-        self.log_drawer.setVisible(bool(expanded))
+        expanded = bool(expanded)
+        self.log_drawer.setVisible(expanded)
+        self.log_toggle_button.setText("折叠日志" if expanded else "展开日志")
+
+    def _open_log_window(self):
+        if self.log_window is None:
+            self.log_window = DetachedLogWindow(self.LOG_TABS, self)
+            self.log_window.populate({
+                title: self.log_text(logfile) for title, logfile in self.LOG_TABS
+            })
+        self.log_window.show()
+        self.log_window.raise_()
+        self.log_window.activateWindow()
+
+    def _append_log_text(self, title, text):
+        if not text:
+            return
+        entry = self.log_widgets.get(title)
+        if entry is not None:
+            edit = entry[0]
+            edit.appendPlainText(text.rstrip("\n"))
+            edit.verticalScrollBar().setValue(edit.verticalScrollBar().maximum())
+        if self.log_window is not None:
+            self.log_window.append(title, text)
+
+    def _clear_log_widgets(self):
+        for edit, _logfile in self.log_widgets.values():
+            edit.clear()
+        if self.log_window is not None:
+            self.log_window.clear()
+
+    def _clear_log_text(self, title):
+        entry = self.log_widgets.get(title)
+        if entry is not None:
+            entry[0].clear()
+        if self.log_window is not None:
+            edit = self.log_window.edits.get(title)
+            if edit is not None:
+                edit.clear()
         self.log_toggle_button.setText("折叠日志" if expanded else "展开日志")
 
     def _ensure_tunnel_started(self):
@@ -1275,8 +1530,6 @@ class MainWindow(QMainWindow):
         )
         worker.finished.connect(self._prune_remote_workers)
         self.remote_workers.append(worker)
-        if self.ui_mode == "shoot" and hasattr(self, "scan_video_button"):
-            self.scan_video_button.setEnabled(False)
         worker.start()
 
     def _prune_remote_workers(self):
@@ -1284,24 +1537,13 @@ class MainWindow(QMainWindow):
 
     def _on_remote_settings_completed(self, settings, devices, error, fetch_settings):
         self.remote_video_devices = list(devices)
-        if self.ui_mode == "shoot" and hasattr(self, "video_device_combo"):
-            selected = self.video_device_combo.currentText().strip()
-            self.video_device_combo.blockSignals(True)
-            self.video_device_combo.clear()
-            self.video_device_combo.addItems(self.remote_video_devices)
-            if selected and selected not in self.remote_video_devices:
-                self.video_device_combo.addItem(selected)
-            self.video_device_combo.setCurrentText(selected or self.vision_settings["video_device"])
-            self.video_device_combo.blockSignals(False)
-            if hasattr(self, "scan_video_button"):
-                self.scan_video_button.setEnabled(True)
         if fetch_settings:
             merged = dict(DEFAULT_VISION_SETTINGS)
             if isinstance(settings, dict):
                 merged.update(settings)
             self.vision_settings = apply_vision_environment_overrides(merged)
             self.remote_settings_ready = not bool(error)
-            if self.ui_mode == "shoot" and hasattr(self, "video_device_combo"):
+            if hasattr(self, "tag_size_spin"):
                 self._populate_vision_controls(self.vision_settings)
         if error:
             self.append_log(error)
@@ -1316,6 +1558,7 @@ class MainWindow(QMainWindow):
     def _on_remote_save_completed(self, ok, message, settings):
         self.save_vision_button.setEnabled(True)
         self.vision_settings_status.setText(message)
+        self.vision_settings_status.setVisible(bool(message))
         if ok:
             self.vision_settings = settings
         self.append_log(message)
@@ -1344,18 +1587,19 @@ class MainWindow(QMainWindow):
     def _on_remote_log(self, logfile, content):
         if content == "\x00RESET\x00":
             self.remote_logs[logfile] = ""
-            for widget, name in self.log_widgets.values():
+            for title, (_widget, name) in self.log_widgets.items():
                 if name == logfile:
-                    widget.clear()
+                    self._clear_log_text(title)
+                    break
             if logfile == "control.log":
                 self.readiness_text = ""
             return
         previous = self.remote_logs.get(logfile, "")
         self.remote_logs[logfile] = (previous + content)[-262144:]
-        for widget, name in self.log_widgets.values():
+        for title, (_widget, name) in self.log_widgets.items():
             if name == logfile:
-                widget.appendPlainText(content.rstrip("\n"))
-                widget.verticalScrollBar().setValue(widget.verticalScrollBar().maximum())
+                self._append_log_text(title, content)
+                break
         if not self._has_running_process() or self.running_task_mode is None:
             return
         self.readiness_text += content
@@ -1402,6 +1646,8 @@ class MainWindow(QMainWindow):
                        ("姿态归零", "imu-zero", False), ("停止", "stop", True)]
         for label, key, emergency in actions:
             button = QPushButton(label)
+            button.setMinimumHeight(BUTTON_MIN_HEIGHT)
+            button.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
             if emergency:
                 button.setObjectName("emergency")
             button.clicked.connect(lambda _checked=False, action=key: self.action(action))
@@ -1410,40 +1656,56 @@ class MainWindow(QMainWindow):
         parent.addLayout(row)
 
     def make_slam_teleop_panel(self):
-        box = QGroupBox("建图遥控（WASD 全向移动 · QE 旋转 · 空格急停，松手即停）")
-        row = QHBoxLayout(box)
-        row.setSpacing(8)
-        row.addWidget(QLabel("速度档位"))
+        box = QGroupBox("建图遥控 · WASD 全向移动 / QE 旋转 / 空格急停，松手即停")
+        layout = QVBoxLayout(box)
+        layout.setContentsMargins(6, 4, 6, 5)
+        layout.setSpacing(4)
+        top = QHBoxLayout()
+        top.setSpacing(5)
+        top.addWidget(QLabel("速度档位"))
         self.teleop_speed_combo = QComboBox()
-        self.teleop_speed_combo.addItem("低速（0.15 m/s · 0.45 rad/s）", (0.15, 0.45))
-        self.teleop_speed_combo.addItem("中速（0.25 m/s · 0.70 rad/s）", (0.25, 0.70))
-        self.teleop_speed_combo.addItem("高速（0.35 m/s · 1.00 rad/s）", (0.35, 1.00))
+        self.teleop_speed_combo.addItem("低速 0.15 / 0.45", (0.15, 0.45))
+        self.teleop_speed_combo.addItem("中速 0.25 / 0.70", (0.25, 0.70))
+        self.teleop_speed_combo.addItem("高速 0.35 / 1.00", (0.35, 1.00))
         self.teleop_speed_combo.setCurrentIndex(1)
+        self.teleop_speed_combo.setMinimumWidth(150)
+        self.teleop_speed_combo.setMinimumHeight(30)
         self.teleop_speed_combo.currentIndexChanged.connect(self._on_teleop_speed_changed)
         self.teleop_speed_combo.setFocusPolicy(_enum_value(Qt, "FocusPolicy", "NoFocus"))
-        row.addWidget(self.teleop_speed_combo)
+        top.addWidget(self.teleop_speed_combo)
+        stop_btn = QPushButton("空格 急停")
+        stop_btn.setMinimumHeight(BUTTON_MIN_HEIGHT)
+        stop_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        stop_btn.setFocusPolicy(_enum_value(Qt, "FocusPolicy", "NoFocus"))
+        stop_btn.clicked.connect(self._teleop_stop_now)
+        top.addWidget(stop_btn)
+        self.pid_record_active = False
+        self.pid_record_button = QPushButton("录 PID/斜坡 CSV")
+        self.pid_record_button.setMinimumHeight(BUTTON_MIN_HEIGHT)
+        self.pid_record_button.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.pid_record_button.setFocusPolicy(_enum_value(Qt, "FocusPolicy", "NoFocus"))
+        self.pid_record_button.clicked.connect(self._toggle_pid_recording)
+        top.addWidget(self.pid_record_button)
+        self.teleop_status_label = ElidedLabel("待命")
+        self.teleop_status_label.setStyleSheet("color:#8fd3f4;padding:0 4px")
+        self.teleop_status_label.setMinimumWidth(70)
+        top.addWidget(self.teleop_status_label, 1)
+        layout.addLayout(top)
+        bottom = QHBoxLayout()
+        bottom.setSpacing(5)
         for label, key_name in (
             ("Q 左转", "q"), ("W 前进", "w"), ("E 右转", "e"),
             ("A 左移", "a"), ("S 后退", "s"), ("D 右移", "d"),
         ):
             btn = QPushButton(label)
+            btn.setMinimumHeight(BUTTON_MIN_HEIGHT)
+            btn.setMinimumWidth(72)
+            btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             btn.setFocusPolicy(_enum_value(Qt, "FocusPolicy", "NoFocus"))
             btn.pressed.connect(lambda k=key_name: self._teleop_press(k))
             btn.released.connect(lambda k=key_name: self._teleop_release(k))
-            row.addWidget(btn)
-        stop_btn = QPushButton("空格 急停")
-        stop_btn.setFocusPolicy(_enum_value(Qt, "FocusPolicy", "NoFocus"))
-        stop_btn.clicked.connect(self._teleop_stop_now)
-        row.addWidget(stop_btn)
-        self.pid_record_active = False
-        self.pid_record_button = QPushButton("录 PID/斜坡 CSV")
-        self.pid_record_button.setFocusPolicy(_enum_value(Qt, "FocusPolicy", "NoFocus"))
-        self.pid_record_button.clicked.connect(self._toggle_pid_recording)
-        row.addWidget(self.pid_record_button)
-        self.teleop_status_label = QLabel("待命")
-        self.teleop_status_label.setStyleSheet("color:#8fd3f4;padding:0 6px")
-        row.addWidget(self.teleop_status_label)
-        row.addStretch(1)
+            bottom.addWidget(btn, 1)
+        layout.addLayout(bottom)
         return box
 
     def _on_teleop_speed_changed(self, _index):
@@ -1591,23 +1853,29 @@ class MainWindow(QMainWindow):
                 return
         super().keyReleaseEvent(event)
 
-    def make_camera_panel(self, mode=None, minimum_size=(240, 140)):
+    def make_camera_panel(self, mode=None, minimum_size=(240, CANVAS_MIN_HEIGHT)):
         mode = mode or self.current_tab
         camera_box = QWidget()
+        camera_box.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         camera_layout = QVBoxLayout(camera_box)
+        camera_layout.setContentsMargins(0, 0, 0, 0)
+        camera_layout.setSpacing(3)
         camera_title = QLabel("LIVE CAMERA  /  等待图像源")
         camera_title.setObjectName("section")
+        camera_title.setFixedHeight(20)
+        camera_title.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         camera = CrosshairCamera("等待相机画面")
         camera.setAlignment(_enum_value(Qt, "AlignmentFlag", "AlignCenter"))
-        camera.setMinimumSize(*minimum_size)
+        camera.setMinimumSize(minimum_size[0], CANVAS_MIN_HEIGHT)
+        camera.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         camera.set_crosshair(
             self.vision_settings["show_crosshair"],
             self.vision_settings["crosshair_offset_x"],
             self.vision_settings["crosshair_offset_y"],
         )
         camera.setStyleSheet("background:#0b1016;border:1px solid #293746;color:#94a3b8")
-        camera_layout.addWidget(camera_title)
-        camera_layout.addWidget(camera)
+        camera_layout.addWidget(camera_title, 0)
+        camera_layout.addWidget(camera, 1)
         self.camera_widgets[mode] = camera
         self.camera_titles[mode] = camera_title
         if mode == self.current_tab:
@@ -1617,29 +1885,20 @@ class MainWindow(QMainWindow):
 
     def make_vision_settings_panel(self):
         scroll = QScrollArea()
+        scroll.setObjectName("visionScroll")
         scroll.setWidgetResizable(True)
+        scroll.setStyleSheet("QScrollArea { border: 0; background: transparent; }")
+        scroll.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        scroll.setMinimumHeight(120)
         panel = QWidget()
         layout = QVBoxLayout(panel)
-        layout.setContentsMargins(8, 4, 8, 4)
-        layout.setSpacing(7)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(4)
 
-        title = QLabel("VISION SETTINGS / 视觉设置")
-        title.setObjectName("section")
-        layout.addWidget(title)
-
-        device_group = QGroupBox("设备与检测（下次连接驱动/启动系统生效）")
-        device_form = QFormLayout(device_group)
-        device_row = QHBoxLayout()
-        self.video_device_combo = QComboBox()
-        self.video_device_combo.setEditable(True)
-        self.video_device_combo.setMinimumContentsLength(14)
-        self.video_device_combo.setSizeAdjustPolicy(_enum_value(QComboBox, "SizeAdjustPolicy", "AdjustToMinimumContentsLengthWithIcon"))
-        self.video_device_combo.setInsertPolicy(_enum_value(QComboBox, "InsertPolicy", "NoInsert"))
-        device_row.addWidget(self.video_device_combo, 1)
-        self.scan_video_button = QPushButton("扫描")
-        self.scan_video_button.clicked.connect(lambda _checked=False: self.scan_video_devices(log_result=True))
-        device_row.addWidget(self.scan_video_button)
-        device_form.addRow("VIDEO_DEVICE", device_row)
+        group = QGroupBox("视觉设置 · Orbbec Gemini Max")
+        form = QFormLayout(group)
+        form.setContentsMargins(6, 4, 6, 5)
+        form.setSpacing(3)
 
         self.tag_size_spin = QDoubleSpinBox()
         self.tag_size_spin.setRange(0.0200, 0.2000)
@@ -1647,125 +1906,94 @@ class MainWindow(QMainWindow):
         self.tag_size_spin.setSingleStep(0.005)
         self.tag_size_spin.setSuffix(" m")
         self.tag_size_spin.setToolTip("实测 ArUco 黑框外缘边长，不含白边")
-        device_form.addRow("TAG_SIZE (m)", self.tag_size_spin)
+        self.tag_size_spin.setMinimumHeight(28)
+        form.addRow("TAG_SIZE (m)", self.tag_size_spin)
+
         self.target_rate_spin = QDoubleSpinBox()
         self.target_rate_spin.setRange(5.0, 60.0)
         self.target_rate_spin.setDecimals(1)
         self.target_rate_spin.setSingleStep(1.0)
         self.target_rate_spin.setSuffix(" Hz")
-        device_form.addRow("TARGET_RATE (Hz)", self.target_rate_spin)
-        layout.addWidget(device_group)
+        self.target_rate_spin.setMinimumHeight(28)
+        form.addRow("TARGET_RATE (Hz)", self.target_rate_spin)
 
-        camera_group = QGroupBox("V4L2 格式与曝光")
-        camera_form = QFormLayout(camera_group)
-        self.apply_v4l2_checkbox = QCheckBox("启动时配置 V4L2 640×480 MJPG")
-        camera_form.addRow(self.apply_v4l2_checkbox)
-        self.exposure_mode_combo = QComboBox()
-        self.exposure_mode_combo.addItem("保持默认", "")
-        self.exposure_mode_combo.addItem("手动曝光 (1)", "1")
-        self.exposure_mode_combo.addItem("自动曝光 (3)", "3")
-        camera_form.addRow("曝光模式", self.exposure_mode_combo)
-        self.exposure_absolute_spin = QSpinBox()
-        self.exposure_absolute_spin.setRange(1, 5000)
-        camera_form.addRow("手动曝光值", self.exposure_absolute_spin)
-        self.exposure_mode_combo.currentIndexChanged.connect(
-            lambda _index: self.exposure_absolute_spin.setEnabled(self.exposure_mode_combo.currentData() == "1")
-        )
-        exposure_row = QHBoxLayout()
-        self.apply_exposure_button = QPushButton("实时应用曝光")
-        self.apply_exposure_button.clicked.connect(self.apply_live_exposure)
-        exposure_row.addWidget(self.apply_exposure_button)
-        camera_form.addRow(exposure_row)
-        layout.addWidget(camera_group)
-
-        crosshair_group = QGroupBox("准星与视觉自检（实时生效）")
-        crosshair_form = QFormLayout(crosshair_group)
         self.show_crosshair_checkbox = QCheckBox("显示准星")
         self.show_crosshair_checkbox.toggled.connect(self.update_crosshair)
-        crosshair_form.addRow(self.show_crosshair_checkbox)
+        form.addRow(self.show_crosshair_checkbox)
+
         offset_row = QHBoxLayout()
+        offset_row.setSpacing(4)
         offset_row.addWidget(QLabel("X"))
         self.crosshair_offset_x_spin = QSpinBox()
         self.crosshair_offset_x_spin.setRange(-200, 200)
+        self.crosshair_offset_x_spin.setMinimumHeight(28)
         offset_row.addWidget(self.crosshair_offset_x_spin)
         offset_row.addWidget(QLabel("Y"))
         self.crosshair_offset_y_spin = QSpinBox()
         self.crosshair_offset_y_spin.setRange(-200, 200)
+        self.crosshair_offset_y_spin.setMinimumHeight(28)
         offset_row.addWidget(self.crosshair_offset_y_spin)
         self.reset_crosshair_button = QPushButton("归零")
+        self.reset_crosshair_button.setMinimumHeight(30)
+        self.reset_crosshair_button.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.reset_crosshair_button.clicked.connect(self.reset_crosshair_offsets)
         offset_row.addWidget(self.reset_crosshair_button)
-        crosshair_form.addRow("准星偏移 (px)", offset_row)
+        form.addRow("准星偏移 (px)", offset_row)
         self.crosshair_offset_x_spin.valueChanged.connect(self.update_crosshair)
         self.crosshair_offset_y_spin.valueChanged.connect(self.update_crosshair)
-        self.test_clue_button = QPushButton("测试线索识别")
-        self.test_clue_button.clicked.connect(self.test_clue_detection)
-        crosshair_form.addRow(self.test_clue_button)
-        self.clue_test_result = QLabel("尚未测试")
-        self.clue_test_result.setWordWrap(True)
-        self.clue_test_result.setStyleSheet("color:#9eabb9")
-        crosshair_form.addRow("识别结果", self.clue_test_result)
-        layout.addWidget(crosshair_group)
+        layout.addWidget(group)
 
-        self.save_vision_button = QPushButton("保存为实车默认")
+        self.save_vision_button = QPushButton("保存默认设置")
+        self.save_vision_button.setMinimumHeight(BUTTON_MIN_HEIGHT)
+        self.save_vision_button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.save_vision_button.clicked.connect(self.save_vision_defaults)
         layout.addWidget(self.save_vision_button)
-        self.vision_settings_status = QLabel("")
-        self.vision_settings_status.setWordWrap(True)
+        self.vision_settings_status = ElidedLabel("")
+        self.vision_settings_status.setToolTip("保存结果")
+        self.vision_settings_status.setVisible(False)
         layout.addWidget(self.vision_settings_status)
         layout.addStretch(1)
-        if not self.is_remote:
-            self.scan_video_devices(log_result=False)
-        self._populate_vision_controls(self.vision_settings)
-        if self.is_remote:
-            self.video_device_combo.currentTextChanged.connect(self._selected_video_device_changed)
         scroll.setWidget(panel)
+
+        self._populate_vision_controls(self.vision_settings)
         return scroll
 
     def _populate_vision_controls(self, settings):
         settings = normalize_vision_settings(settings)
-        current_device = settings["video_device"]
-        index = self.video_device_combo.findText(current_device)
-        if index < 0:
-            self.video_device_combo.addItem(current_device)
-            index = self.video_device_combo.findText(current_device)
-        self.video_device_combo.setCurrentIndex(index)
-        self.tag_size_spin.setValue(settings["tag_size"])
-        self.target_rate_spin.setValue(settings["target_rate"])
-        self.apply_v4l2_checkbox.setChecked(settings["apply_v4l2"])
-        mode_index = self.exposure_mode_combo.findData(settings["exposure_mode"])
-        self.exposure_mode_combo.setCurrentIndex(max(0, mode_index))
-        self.exposure_absolute_spin.setValue(settings["exposure_absolute"])
-        self.exposure_absolute_spin.setEnabled(settings["exposure_mode"] == "1")
+        for spin, value in (
+            (self.tag_size_spin, settings["tag_size"]),
+            (self.target_rate_spin, settings["target_rate"]),
+            (self.crosshair_offset_x_spin, settings["crosshair_offset_x"]),
+            (self.crosshair_offset_y_spin, settings["crosshair_offset_y"]),
+        ):
+            spin.blockSignals(True)
+            spin.setValue(value)
+            spin.blockSignals(False)
+        self.show_crosshair_checkbox.blockSignals(True)
         self.show_crosshair_checkbox.setChecked(settings["show_crosshair"])
-        self.crosshair_offset_x_spin.setValue(settings["crosshair_offset_x"])
-        self.crosshair_offset_y_spin.setValue(settings["crosshair_offset_y"])
+        self.show_crosshair_checkbox.blockSignals(False)
         self.update_crosshair()
 
     def scan_video_devices(self, log_result=True):
         if self.is_remote:
             self._start_remote_settings_worker(fetch_settings=False)
             return list(self.remote_video_devices)
-        current = self.video_device_combo.currentText().strip()
         devices = sorted(str(item) for item in Path("/dev").glob("video*"))
-        self.video_device_combo.clear()
-        self.video_device_combo.addItems(devices)
-        if current and current not in devices:
-            self.video_device_combo.addItem(current)
-        if current:
-            self.video_device_combo.setCurrentText(current)
         if log_result:
             self.append_log("相机设备扫描：" + (", ".join(devices) if devices else "未发现 /dev/video*"))
         return devices
 
     def update_crosshair(self, *_args):
-        if not hasattr(self, "camera"):
+        if not hasattr(self, "show_crosshair_checkbox"):
             return
-        self.camera.set_crosshair(
-            self.show_crosshair_checkbox.isChecked(),
-            self.crosshair_offset_x_spin.value(),
-            self.crosshair_offset_y_spin.value(),
-        )
+        show = self.show_crosshair_checkbox.isChecked()
+        offset_x = self.crosshair_offset_x_spin.value()
+        offset_y = self.crosshair_offset_y_spin.value()
+        for camera in self.camera_widgets.values():
+            camera.set_crosshair(show, offset_x, offset_y)
+            camera.update()
+        if hasattr(self, "camera"):
+            self.camera.update()
 
     def reset_crosshair_offsets(self):
         self.crosshair_offset_x_spin.setValue(0)
@@ -1773,23 +2001,18 @@ class MainWindow(QMainWindow):
         self.update_crosshair()
 
     def _vision_settings_from_controls(self):
-        return normalize_vision_settings({
-            "video_device": self.video_device_combo.currentText(),
-            "tag_size": self.tag_size_spin.value(),
-            "target_rate": self.target_rate_spin.value(),
-            "apply_v4l2": self.apply_v4l2_checkbox.isChecked(),
-            "exposure_mode": self.exposure_mode_combo.currentData(),
-            "exposure_absolute": self.exposure_absolute_spin.value(),
-            "show_crosshair": self.show_crosshair_checkbox.isChecked(),
-            "crosshair_offset_x": self.crosshair_offset_x_spin.value(),
-            "crosshair_offset_y": self.crosshair_offset_y_spin.value(),
-        })
+        settings = dict(self.vision_settings)
+        if hasattr(self, "tag_size_spin"):
+            settings.update({
+                "tag_size": self.tag_size_spin.value(),
+                "target_rate": self.target_rate_spin.value(),
+                "show_crosshair": self.show_crosshair_checkbox.isChecked(),
+                "crosshair_offset_x": self.crosshair_offset_x_spin.value(),
+                "crosshair_offset_y": self.crosshair_offset_y_spin.value(),
+            })
+        return normalize_vision_settings(settings)
 
     def current_video_device(self):
-        if self.ui_mode == "shoot" and hasattr(self, "video_device_combo"):
-            selected = self.video_device_combo.currentText().strip()
-            if selected:
-                return selected
         return self.vision_settings["video_device"]
 
     def save_vision_defaults(self):
@@ -1803,6 +2026,7 @@ class MainWindow(QMainWindow):
             self.remote_workers.append(worker)
             self.save_vision_button.setEnabled(False)
             self.vision_settings_status.setText("正在通过 SSH 保存到实车…")
+            self.vision_settings_status.setVisible(True)
             self.append_log("正在通过 SSH 原子保存远端视觉设置…")
             worker.start()
             return
@@ -1810,29 +2034,30 @@ class MainWindow(QMainWindow):
             save_vision_settings(settings)
         except OSError as exc:
             self.vision_settings_status.setText(f"保存失败：{exc}")
+            self.vision_settings_status.setVisible(True)
             self.append_log(f"保存视觉设置失败：{exc}")
             return
         self.vision_settings = settings
         self.vision_settings_status.setText(f"已保存：{VISION_SETTINGS_PATH}")
+        self.vision_settings_status.setVisible(True)
         self.append_log(f"视觉设置已保存为实车默认：{VISION_SETTINGS_PATH}")
 
     def apply_live_exposure(self):
-        device = self.video_device_combo.currentText().strip()
-        if not device:
-            self.append_log("实时应用曝光失败：请先选择相机设备。")
+        if not hasattr(self, "exposure_mode_combo"):
+            self.append_log("当前 Orbbec 相机后端不使用 V4L2 曝光控制；曝光字段仍保留在配置文件中。")
             return
+        device = self.vision_settings["video_device"]
         worker = V4L2ExposureWorker(
             device, self.exposure_mode_combo.currentData(), self.exposure_absolute_spin.value(),
             self.remote_config, self
         )
-        self.apply_exposure_button.setEnabled(False)
+        if hasattr(self, "apply_exposure_button"):
+            self.apply_exposure_button.setEnabled(False)
         self._start_vision_worker(worker, "正在后台查询并应用相机曝光…")
 
     def test_clue_detection(self):
         name = os.environ.get("SHOOT_ZHOU_CONTAINER_NAME", "shoot_zhou_real_active")
         worker = ClueDetectionWorker(name, self.remote_config, self)
-        self.test_clue_button.setEnabled(False)
-        self.clue_test_result.setText("正在调用 /clue_detection …")
         self._start_vision_worker(worker, "正在后台测试线索识别服务…")
 
     def _start_vision_worker(self, worker, message):
@@ -1847,10 +2072,9 @@ class MainWindow(QMainWindow):
 
     def _on_vision_task_completed(self, kind, ok, message):
         self.append_log(("完成：" if ok else "失败：") + message)
-        if kind == "exposure":
+        if kind == "exposure" and hasattr(self, "apply_exposure_button"):
             self.apply_exposure_button.setEnabled(True)
-        elif kind == "clue":
-            self.test_clue_button.setEnabled(True)
+        elif kind == "clue" and hasattr(self, "clue_test_result"):
             self.clue_test_result.setText(message or ("识别服务调用成功" if ok else "识别服务调用失败"))
 
     def update_telemetry(self, data):
@@ -1925,7 +2149,7 @@ class MainWindow(QMainWindow):
                 else:
                     self.imu_stage = "静止采样"
                     self.countdown_label.setText(f"静止采样中 · 剩余 {60 - int(elapsed)}s")
-        self.imu_stage_label.setText(self.imu_stage)
+        self.imu_stage_label.setText(f"阶段：{self.imu_stage}")
 
     def _race_block_reason(self):
         if self.pending_task_mode and self.pending_task_mode != "race":
@@ -1976,7 +2200,7 @@ class MainWindow(QMainWindow):
             self.buttons["save-stop"].setEnabled(self.running_task_mode == "slam" and self.task_owned_by_window)
 
     def _refresh_shoot_diagnostics(self):
-        if not hasattr(self, "shoot_log_excerpt"):
+        if not hasattr(self, "shoot_fault_label"):
             return
         fresh = self._remote_status_fresh()
         if self.is_remote:
@@ -1986,16 +2210,18 @@ class MainWindow(QMainWindow):
             device = "1" if Path("/dev/shoot").exists() else "0"
             container = "true" if self._has_running_process() else "stopped"
         self.device_state_labels["dev_shoot"].setText(
-            "射击设备 /dev/shoot：" + ("无法确认" if device is None else "已连接" if device == "1" else "未连接"))
-        self.device_state_labels["container"].setText(f"容器状态：{container}")
+            "射击设备：" + ("无法确认" if device is None else "已连接" if device == "1" else "未连接"))
+        container_text = {"true": "运行中", "false": "已停止", "stopped": "已停止"}.get(container, "无法确认")
+        self.device_state_labels["container"].setText(f"容器：{container_text}")
         stale = self.last_camera_frame_at is None or time.monotonic() - self.last_camera_frame_at > 3.0
-        self.device_state_labels["camera"].setText("相机 / 画面帧：停帧（>3s）" if stale else "相机 / 画面帧：有新帧")
+        self.device_state_labels["camera"].setText("相机：停帧（>3s）" if stale else "相机：有新帧")
         self.device_state_labels["camera"].setStyleSheet("color:#f07178;font-weight:700" if stale else "color:#53d68a")
         excerpt = "\n".join((self.log_text("vision.log") + "\n" + self.log_text("control.log")).splitlines()[-12:])
-        if self.shoot_log_excerpt.toPlainText() != excerpt:
-            self.shoot_log_excerpt.setPlainText(excerpt or "暂无 vision.log / control.log 摘录")
-        faults = [line for line in excerpt.splitlines() if re.search(r"fatal|error|failed|failure|process has died|exception", line, re.I)]
-        self.shoot_fault_label.setText("最近故障：" + (faults[-1] if faults else "暂无"))
+        faults = [line for line in excerpt.splitlines()
+                  if re.search(r"fatal|error|failed|failure|process has died|exception", line, re.I)]
+        fault_text = "最近故障：" + (faults[-1] if faults else "暂无")
+        if self.shoot_fault_label.fullText() != fault_text:
+            self.shoot_fault_label.setText(fault_text)
 
     def _update_common_status(self):
         fresh = self._remote_status_fresh()
@@ -2031,13 +2257,13 @@ class MainWindow(QMainWindow):
         if not fresh or tunnel_lost:
             reason = "SSH 隧道已断开" if tunnel_lost and fresh else "SSH 已断开或车端状态超过 6 秒未更新"
             self.status_label.setText(f"无法确认：{reason}。")
-            self.status_label.setStyleSheet("background:#4b2028;border:1px solid #d94a5c;padding:6px;color:#ffdce0")
+            self.status_label.setStyleSheet("background:#4b2028;border:1px solid #d94a5c;padding:4px 6px;color:#ffdce0")
         elif docker_state == "offline":
             self.status_label.setText("车端 Docker 服务不可用。")
-            self.status_label.setStyleSheet("background:#4b2028;border:1px solid #d94a5c;padding:6px;color:#ffdce0")
+            self.status_label.setStyleSheet("background:#4b2028;border:1px solid #d94a5c;padding:4px 6px;color:#ffdce0")
         else:
             self.status_label.setText("状态已更新；切页不会停止或重启车端任务。")
-            self.status_label.setStyleSheet("background:#153528;border:1px solid #2c8b65;padding:6px;color:#86edb6")
+            self.status_label.setStyleSheet("background:#153528;border:1px solid #2c8b65;padding:4px 6px;color:#86edb6")
 
     def _sync_bridge_workers(self):
         active = self._has_running_process() or (self.is_remote and self.remote_status.get("container") == "true")
@@ -2049,7 +2275,7 @@ class MainWindow(QMainWindow):
         self._sync_bridge_workers()
         self._update_imu_stage()
         if not self.is_remote:
-            for _title, (widget, logfile) in self.log_widgets.items():
+            for title, (_widget, logfile) in self.log_widgets.items():
                 path = ROOT / "real_logs" / logfile
                 try:
                     size = path.stat().st_size
@@ -2064,7 +2290,7 @@ class MainWindow(QMainWindow):
                         chunk = stream.read()
                         self.log_offsets[logfile] = stream.tell()
                     if chunk:
-                        widget.appendPlainText(chunk.rstrip("\n"))
+                        self._append_log_text(title, chunk)
         self._update_common_status()
         self._update_race_controls()
         self._refresh_shoot_diagnostics()
@@ -2108,9 +2334,7 @@ class MainWindow(QMainWindow):
     def append_log(self, text, mode=None):
         mode = mode or self.running_task_mode or self.pending_task_mode or self.current_tab
         name = {"race": "主控", "slam": "雷达/Nav2/SLAM", "shoot": "主控", "imu": "底盘/IMU"}[mode]
-        widget = self.log_widgets[name][0]
-        widget.appendPlainText(text.rstrip("\n"))
-        widget.verticalScrollBar().setValue(widget.verticalScrollBar().maximum())
+        self._append_log_text(name, text)
 
     def set_camera_waiting(self, text):
         for camera in self.camera_widgets.values():
@@ -2156,8 +2380,7 @@ class MainWindow(QMainWindow):
         if cleared.returncode != 0:
             self.append_log(f"清理远端旧日志失败，任务未启动：{(cleared.stderr or cleared.stdout).strip()}")
             return False
-        for widget, _logfile in self.log_widgets.values():
-            widget.clear()
+        self._clear_log_widgets()
         self.remote_logs.clear()
         self.log_offsets = {logfile: 0 for _widget, logfile in self.log_widgets.values()}
         self.log_cache.clear()
@@ -2186,8 +2409,7 @@ class MainWindow(QMainWindow):
             self.append_log(f"无法确认命名容器状态，未清空旧日志：{state.stderr.strip()}")
             return False
 
-        for widget, _logfile in self.log_widgets.values():
-            widget.clear()
+        self._clear_log_widgets()
         log_dir = ROOT / "real_logs"
         try:
             for logfile in log_dir.glob("*.log"):
@@ -2202,7 +2424,7 @@ class MainWindow(QMainWindow):
         return True
 
     def _vision_settings_for_start(self, task_mode=None):
-        if (task_mode or self.ui_mode) == "shoot" and hasattr(self, "video_device_combo"):
+        if (task_mode or self.ui_mode) == "shoot" and hasattr(self, "tag_size_spin"):
             return self._vision_settings_from_controls()
         if self.is_remote:
             return normalize_vision_settings(self.vision_settings)
@@ -2271,8 +2493,7 @@ class MainWindow(QMainWindow):
                 self.remote_status["container"] = "true"
             self.refresh_status_and_logs()
             return
-        for widget, _logfile in self.log_widgets.values():
-            widget.clear()
+        self._clear_log_widgets()
         self.remote_logs.clear()
         self.log_offsets = {logfile: 0 for _widget, logfile in self.log_widgets.values()}
         self.log_cache.clear()
@@ -2759,6 +2980,8 @@ class MainWindow(QMainWindow):
             self._post_cmd_vel(0.0, 0.0, 0.0)
         if hasattr(self, "timer"):
             self.timer.stop()
+        if self.log_window is not None:
+            self.log_window.close()
         if self.remote_start_pending:
             self.remote_start_cancelled = True
             self.remote_start_pending = False
@@ -2812,6 +3035,10 @@ def main():
     remote_config, remote_config_error = resolve_remote_configuration(args)
     app = QApplication([sys.argv[0]])
     app.setApplicationName("ShootCar Console")
+    app_font = app.font()
+    app_font.setFamily(UI_FONT_FAMILY)
+    app_font.setPointSize(9)
+    app.setFont(app_font)
     window = MainWindow(args.mode, remote_config, remote_config_error)
     window.show()
     return app.exec()

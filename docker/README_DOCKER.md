@@ -28,15 +28,15 @@ v4l2-ctl -d /dev/video0 --set-fmt-video=width=640,height=480,pixelformat=MJPG
 exit
 ```
 
-`docker/run_real_car.sh` 与射击测试 UI 会先读取 `--list-ctrls`，兼容 `auto_exposure` / `exposure_auto`、`exposure_time_absolute` / `exposure_absolute` 两组名称。UI 的“实时应用曝光”可直接应用当前设置；命令行设置时应使用本机 `--list-ctrls` 实际列出的名称。控件不支持或设置失败时启动脚本会记录 `WARNING` 并继续启动视觉节点。实车地图默认保存并读取 `./real_maps/field_map.yaml`（配套 `field_map.pgm`），并确认雷达软链接 `/dev/rplidar`、底盘 `/dev/abot` 和射击器 `/dev/shoot` 存在且容器映射可见。
+上述 `v4l2-ctl` 曝光设置仅在 `CAMERA_BACKEND=v4l2` 且 `CAMERA_APPLY_V4L2=1` 时生效；`docker/run_real_car.sh` 会先读取 `--list-ctrls`，兼容 `auto_exposure` / `exposure_auto`、`exposure_time_absolute` / `exposure_absolute` 两组名称。当前默认相机后端为 Orbbec（`CAMERA_BACKEND=orbbec`，`ORBBEC_LAUNCH_FILE=gemini2.launch.py`，`CAMERA_FPS=60`）。控件不支持或设置失败时启动脚本会记录 `WARNING` 并继续启动视觉节点。实车地图默认保存并读取 `./real_maps/field_map.yaml`（配套 `field_map.pgm`），并确认雷达软链接 `/dev/rplidar`、底盘 `/dev/abot` 和射击器 `/dev/shoot` 存在且容器映射可见。
 
-完整实车入口会在同一容器中启动底盘/IMU/EKF、A1 雷达、USB 相机、Nav2 和默认 15Hz 的视觉目标检测；等待 `/bt_navigator` 进入 active 后，前台启动比赛控制并停在“输入 1 起跑”。在仓库根目录运行：
+完整实车入口会在同一容器中启动底盘/IMU/EKF、A1 雷达、相机（默认 Orbbec，可选 V4L2）、Nav2、默认 50Hz 的视觉目标检测以及 `8766` 遥测桥；等待 `/bt_navigator` 进入 active 后，前台启动比赛控制并停在“输入 1 起跑”。在仓库根目录运行：
 
 ```bash
 ./docker/run_real_car.sh start
 ```
 
-宿主机先安装系统 PyQt5：`sudo apt-get install python3-pyqt5`，再运行 `./install_desktop_shortcut.sh`。脚本会在桌面与应用菜单创建四个原生控制台入口：`一键跑全程.desktop`、`一键建图.desktop`、`射击测试.desktop`、`IMU校准.desktop`；也可直接运行 `./启动实车控制台.sh [race|slam|shoot|imu]`。比赛/建图界面绘制遥测地图并显示相机，射击界面带中心准星，IMU 界面提供 60 秒进度与校准日志。程序启动时会检查 `docker info` 权限；无权限时顶部显示红色提示。各按钮仍调用现有 `docker/run_real_car.sh`，遥测桥监听 `8766`。桌面控制台 `--mode shoot` 提供“视觉设置”面板，保存到 `real_maps/vision_settings.json`，并供 race/slam 模式使用。射击界面当前控件值用于本次启动；其他相机模式使用保存值，显式环境变量优先于保存值。`real_maps/` 内运行时文件不进入 Git。
+宿主机安装系统包 `sudo apt-get install -y python3-pyqt5 python3-numpy`（兼容 Ubuntu 18.04 系统 Python 3.6），再运行 `./install_desktop_shortcut.sh`。桌面端已统一为单窗四页签工作台（一键跑全程 / 一键建图 / IMU 校准 / 射击测试），同时保留四个快捷入口与 `./启动实车控制台.sh [race|slam|shoot|imu]` CLI 参数。建图页内置全向遥控与 50 Hz PID/斜坡 CSV 录制下载，射击页提供 Orbbec 视觉设置与中心准星，IMU 页提供 60 秒进度与实时波形。程序启动时会检查 `docker info` 权限；无权限时顶部显示红色提示。各按钮仍调用现有 `docker/run_real_car.sh`，遥测桥监听 `8766`。桌面控制台 `--mode shoot` 提供“视觉设置”面板，保存到 `real_maps/vision_settings.json`，并供 race/slam 模式使用。射击界面当前控件值用于本次启动；其他相机模式使用保存值，显式环境变量优先于保存值。`real_maps/` 内运行时文件不进入 Git。
 
 FastDDS 配置 `ros2_ws/src/shoot_bringup/config/fastdds_local_shm.xml` 将 UDP 接口白名单限制到 `127.0.0.1`，节点间通信使用本机共享内存；此配置不用于跨主机 ROS 2 DDS 通信。`slam` 模式直接启动 `slam_toolbox/launch/online_async_launch.py`，不启动 Nav2 规划与控制器。
 
@@ -50,7 +50,7 @@ FastDDS 配置 `ros2_ws/src/shoot_bringup/config/fastdds_local_shm.xml` 将 UDP 
 
 停止建图时地图保存到 `./real_maps/field_map.yaml` 与 `field_map.pgm`。
 
-`start` 和单独导航 `nav` 会自动加载 `./real_maps/field_map.yaml`；地图尚未生成时会提示并使用包内默认地图。单独测试射击器时只启动射击驱动，不启动底盘、雷达或 Nav2；默认串口为 `/dev/shoot`、波特率为 `9600`，可按位置参数覆盖：
+`start` 和单独导航 `nav` 会自动加载 `./real_maps/field_map.yaml`；地图尚未生成时会提示并使用包内默认地图。单独测试射击器时不启动底盘、雷达或 Nav2，但会自动拉起相机、视觉目标检测和 `8766` 遥测桥（便于同步核对准星和 ArUco 测距）；发射器默认串口为 `/dev/shoot`、波特率为 `9600`，可按位置参数覆盖：
 
 ```bash
 ./docker/run_real_car.sh shoot

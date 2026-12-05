@@ -36,7 +36,7 @@ source ros2_ws/install/setup.bash
 
 ## Windows 远程直控
 
-Windows 桌面控制台可通过 OpenSSH 直接管理 Ubuntu 实车主机，适用于 Ubuntu 18.04 Melodic 等旧系统。ROS 2 Jazzy 在 Docker 镜像内运行；实车主机需要可用的 `sshd`、Docker、仓库脚本和设备权限，不需要 Python 3、PyQt5 或 `v4l-utils`。Windows 本机安装 Python 3.9+ 后运行安装脚本，由本机虚拟环境提供 PyQt5 与 NumPy：
+Windows 桌面控制台可通过 OpenSSH 直接管理 Ubuntu 实车主机，适用于 Ubuntu 18.04 Melodic 等旧系统。ROS 2 Jazzy 在 Docker 镜像内运行；实车主机需要可用的 `sshd`、Docker、仓库脚本和设备权限，不需要 Python 3、PyQt5 或 `v4l-utils`。Windows 本机安装 Python 3.9+ 后运行安装脚本，由本机虚拟环境提供 PyQt6（或 PyQt5 回退）与 NumPy：
 
 ```powershell
 .\install_windows_shortcuts.ps1 -Remote abot@192.168.137.50
@@ -64,12 +64,12 @@ Windows 桌面控制台可通过 OpenSSH 直接管理 Ubuntu 实车主机，适�
 3. 在机器人桌面安装 PyQt5 并创建快捷方式，随后打开射击测试控制台：
 
    ```bash
-   sudo apt-get install -y python3-pyqt5
+   sudo apt-get install -y python3-pyqt5 python3-numpy
    ./install_desktop_shortcut.sh
    ./启动实车控制台.sh shoot
    ```
 
-   控制台也可通过 `./启动实车控制台.sh race`、`slam` 或 `imu` 启动对应模式。射击界面的视觉配置保存在 `real_maps/vision_settings.json`，供其他带相机模式复用。
+   工作台为单窗四页签（一键跑全程 / 一键建图 / IMU 校准 / 射击测试），兼容 Ubuntu 18.04 系统 Python 3.6 + PyQt5，仍支持通过 `./启动实车控制台.sh race`、`slam`、`imu`、`shoot` 直接进入对应页签。建图页内置全向遥控与 50 Hz PID/斜坡 CSV 录制；射击页视觉配置保存在 `real_maps/vision_settings.json`，供其他带相机模式复用。
 
 4. 地图准备好后运行完整实车链路；需要在线建图时先执行 SLAM 模式：
 

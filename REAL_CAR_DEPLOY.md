@@ -6,7 +6,7 @@
 |---|---|---|
 | 底盘、IMU、里程计 | Gazebo、`truth_odom.py`、仿真 EKF | `abot_driver_ros2` 的真实串口底盘、IMU 与 `hardware_ekf.yaml` |
 | 激光与地图定位 | `map_scan.py`、仿真静态 `map -> odom`、仿真 AMCL | 实车 `/scan`、真实建图地图与 AMCL（`tf_broadcast: true`） |
-| 相机与视觉 | Gazebo 相机、仿真 CameraInfo、`simulation_mode:=true` | 实机相机 CameraInfo、`simulation_mode:=false`、线索服务与目标检测默认 15Hz |
+| 相机与视觉 | Gazebo 相机、仿真 CameraInfo、`simulation_mode:=true` | 实机相机（默认 Orbbec `gemini2.launch.py` 60fps，可选 V4L2）、`simulation_mode:=false`、线索服务与目标检测默认 50Hz |
 | 靶标与场地 | `shoot_sim.py`、`target_motion.py`、Gazebo 世界 | 实际靶标与比赛场地 |
 
 `real_car.launch.py` 只启动硬件驱动、Nav2 和视觉，不包含 Gazebo、仿真里程计/雷达、靶标仿真或静态 `map -> odom`。
@@ -14,10 +14,10 @@
 ## 上电前五项必检
 
 1. 确认当前用户可访问底盘与发射器串口（默认 `/dev/abot`、`/dev/shoot`），并确认设备节点对应正确。
-2. 相机输出设为 **640×480 MJPEG**；锁定曝光、增益和白平衡，避免识别期间自动变化。
+2. 默认相机后端为 **Orbbec（`CAMERA_BACKEND=orbbec`，`ORBBEC_LAUNCH_FILE=gemini2.launch.py`，`CAMERA_FPS=60`，`TARGET_RATE=50.0`）**；若硬件仅支持 30fps 或改用普通 USB 相机，可通过 `CAMERA_FPS=30` 或 `CAMERA_BACKEND=v4l2` 覆盖（V4L2 模式下再按需启用 `CAMERA_APPLY_V4L2=1` 设为 640×480 MJPEG 并锁定曝光）。
 3. 在 **1.5m、1.9m** 两个距离做实弹两点外参/落点标定，记录相机到枪口偏移及 `rotating_fire_lead`、`moving_fire_lead`。
 4. 首跑限制全向巡航速度为 **0.40m/s**、拐角速度为 **0.20m/s**；确认里程计、急停和速度方向后再逐步提高。
-5. 用真实场地地图启动 AMCL；完成建图后将定位参数切换至工程中的 `slam_toolbox_localization.yaml`，并核对 `map -> odom -> base_footprint` 连通。
+5. 用真实场地地图（`real_maps/field_map.yaml`）启动 AMCL（`nav2_params_real.yaml`，`real_car.launch.py` 检测到 `field_map.yaml` 时自动将 `initial_pose` 重置为 `0, 0, 0, 0`），并核对 `map -> odom -> base_footprint` 连通。
 
 
 
@@ -26,9 +26,9 @@
 - 远程操作统一使用有线网或同一稳定热点入口；SSH 和 VNC 使用同一台机器人地址，先确认 SSH 链路，再启动长时间建图或遥测。
 - 无显示器部署不需要启动 RViz；保持 VNC 虚拟桌面分辨率固定，网络切换后先确认 SSH 仍连通，再刷新 VNC。遥测桥仅在活跃图像源上编码 JPEG，地图通过 map_version 协商减少重复传输。
 - fastdds_local_shm.xml 的 UDP 白名单限制为 loopback，ROS 2 节点间数据应走本机共享内存；不要把此配置用于跨主机 ROS 2 通信。
-- 默认摄像头处理频率为 15 Hz。若相机输出格式或设备路径不同，可在宿主环境设置 VIDEO_DEVICE、TARGET_RATE、TAG_SIZE 后由 docker/run_real_car.sh 透传。
+- 默认摄像头处理频率为 50 Hz（`TARGET_RATE=50.0`），默认相机后端为 `orbbec`（`CAMERA_FPS=60`）。若使用普通 USB 相机或不同参数，可在宿主环境设置 `CAMERA_BACKEND=v4l2`、`VIDEO_DEVICE`、`CAMERA_FPS`、`TARGET_RATE`、`TAG_SIZE` 后由 `docker/run_real_car.sh` 透传。
 - 可选 CAMERA_APPLY_V4L2=1 会用 v4l2-ctl 设置 640×480 MJPEG。曝光自动模式与绝对曝光值需按摄像头实际支持的 controls 显式设置 CAMERA_EXPOSURE_AUTO / CAMERA_EXPOSURE_ABSOLUTE；未设置时保留摄像头当前曝光。启动脚本会先读取 controls，兼容 auto_exposure / exposure_auto 与 exposure_time_absolute / exposure_absolute；设备不支持或设置失败时记录 WARNING 并继续启动视觉栈。
-- 射击测试 UI（`real_car_desktop_ui.py --mode shoot`）的视觉设置保存到 `real_maps/vision_settings.json`，供 race/slam 模式复用。race/slam 启动时显式环境变量优先于 JSON，再回退到代码默认值；shoot 启动时当前面板值优先，面板初值按显式环境变量、JSON、代码默认值的顺序读取。
+- 统一工作台的射击测试页（`real_car_desktop_ui.py --mode shoot`）保留 Orbbec 精简视觉设置（`TAG_SIZE`、`TARGET_RATE`、准星偏移）并原子保存到 `real_maps/vision_settings.json`，供 race/slam 模式复用。race/slam 启动时显式环境变量优先于 JSON，再回退到代码默认值；shoot 启动时当前面板值优先，面板初值按显式环境变量、JSON、代码默认值的顺序读取。
 
 ## Windows 远程直控（Ubuntu 18.04/Melodic 实车主机）
 
@@ -61,7 +61,7 @@ ROS 2 Jazzy 与视觉依赖运行在 `shoot_zhou_real:jazzy` Docker 镜像内。
 先在终端 1 启动硬件、Nav2 和视觉（把地图路径替换为实车地图）：
 
 ```bash
-cd ~/shoot_zhou_ws
+cd ~/shoot_zhou_ws_ros2
 source /opt/ros/jazzy/setup.bash
 source ros2_ws/install/setup.bash
 ros2 launch shoot_bringup real_car.launch.py map:=/absolute/path/to/real_map.yaml base_port:=/dev/abot shoot_port:=/dev/shoot
@@ -70,7 +70,7 @@ ros2 launch shoot_bringup real_car.launch.py map:=/absolute/path/to/real_map.yam
 Nav2、相机和目标检测就绪后，在终端 2 启动比赛控制：
 
 ```bash
-cd ~/shoot_zhou_ws
+cd ~/shoot_zhou_ws_ros2
 source /opt/ros/jazzy/setup.bash
 source ros2_ws/install/setup.bash
 ros2 launch shoot_control_ros2 shoot_control.launch.py use_sim_time:=false auto_start:=true mock_clue:=false fast_omni_executor:=true omni_cruise_speed:=0.40 omni_corner_speed:=0.20 rotating_fire_lead:=0.0 moving_fire_lead:=0.0

@@ -1,9 +1,12 @@
 import os
+import json
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
+import unittest.mock
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -22,6 +25,7 @@ except ImportError:
     from PyQt5.QtWidgets import QApplication, QPushButton
 
 import real_car_desktop_ui as ui
+import remote_car_control
 
 
 def prepare_offscreen_fonts(app):
@@ -404,6 +408,48 @@ class UnifiedWorkbenchOfflineTests(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("SCREENSHOTS=", result.stdout)
+
+
+    def test_subprocess_kwargs_normalized_for_python36(self):
+        normalized = remote_car_control._normalize_subprocess_kwargs(
+            {"capture_output": True, "text": True, "timeout": 3, "check": False}
+        )
+        self.assertNotIn("capture_output", normalized)
+        self.assertNotIn("text", normalized)
+        self.assertEqual(normalized["stdout"], remote_car_control.subprocess.PIPE)
+        self.assertEqual(normalized["stderr"], remote_car_control.subprocess.PIPE)
+        self.assertTrue(normalized["universal_newlines"])
+
+    def test_no_pyqt6_only_sizepolicy_enums(self):
+        source = (Path(__file__).resolve().parents[1] / "real_car_desktop_ui.py").read_text(encoding="utf-8")
+        self.assertNotIn("QSizePolicy.Policy.", source)
+
+    def test_teleop_cmd_vel_posts_stop_after_motion(self):
+        window, _created = self.make_window("slam")
+        sent = []
+        gate = threading.Event()
+
+        class _DummyResp:
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+
+        def fake_urlopen(req, timeout=0.35):
+            payload = json.loads(req.data.decode("utf-8"))
+            sent.append(payload)
+            if len(sent) == 1:
+                gate.wait(1.0)
+            return _DummyResp()
+
+        with unittest.mock.patch.object(ui.urllib.request, "urlopen", side_effect=fake_urlopen):
+            window._post_cmd_vel(0.25, 0.0, 0.0)
+            time.sleep(0.03)
+            window._post_cmd_vel(0.25, 0.0, 0.0)
+            window._post_cmd_vel(0.0, 0.0, 0.0)
+            gate.set()
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and (window._teleop_post_active or len(sent) < 2):
+                time.sleep(0.01)
+        self.assertEqual(sent[-1], {"vx": 0.0, "vy": 0.0, "wz": 0.0})
 
 
 def run_scale_smoke(scale):

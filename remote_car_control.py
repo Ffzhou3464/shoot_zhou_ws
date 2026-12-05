@@ -22,14 +22,27 @@ def subprocess_options():
     return {}
 
 
+def _normalize_subprocess_kwargs(kwargs):
+    normalized = dict(kwargs)
+    if normalized.pop("capture_output", False):
+        if "stdout" in normalized or "stderr" in normalized:
+            raise ValueError("stdout and stderr arguments may not be used with capture_output.")
+        normalized["stdout"] = subprocess.PIPE
+        normalized["stderr"] = subprocess.PIPE
+    if "text" in normalized:
+        text_mode = normalized.pop("text")
+        if text_mode is not None:
+            normalized.setdefault("universal_newlines", bool(text_mode))
+    normalized.update(subprocess_options())
+    return normalized
+
+
 def run_process(args, **kwargs):
-    kwargs.update(subprocess_options())
-    return subprocess.run(args, **kwargs)
+    return subprocess.run(args, **_normalize_subprocess_kwargs(kwargs))
 
 
 def popen_process(args, **kwargs):
-    kwargs.update(subprocess_options())
-    return subprocess.Popen(args, **kwargs)
+    return subprocess.Popen(args, **_normalize_subprocess_kwargs(kwargs))
 
 
 def ssh_executable(platform_name=None):

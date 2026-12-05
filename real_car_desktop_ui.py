@@ -66,7 +66,7 @@ class ElidedLabel(QLabel):
         self.setWordWrap(False)
         self.setAlignment(_enum_value(Qt, "AlignmentFlag", "AlignLeft")
                           | _enum_value(Qt, "AlignmentFlag", "AlignVCenter"))
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setSizePolicy(_enum_value(QSizePolicy, "Policy", "Expanding"), _enum_value(QSizePolicy, "Policy", "Fixed"))
         self.setFixedHeight(self._collapsed_height)
         if self._clickable:
             self.setCursor(_enum_value(Qt, "CursorShape", "PointingHandCursor"))
@@ -106,11 +106,11 @@ class ElidedLabel(QLabel):
             self.setWordWrap(True)
             self.setMaximumHeight(self._collapsed_height * 3)
             self.setMinimumHeight(self._collapsed_height)
-            self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+            self.setSizePolicy(_enum_value(QSizePolicy, "Policy", "Expanding"), _enum_value(QSizePolicy, "Policy", "Preferred"))
         else:
             self.setWordWrap(False)
             self.setFixedHeight(self._collapsed_height)
-            self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            self.setSizePolicy(_enum_value(QSizePolicy, "Policy", "Expanding"), _enum_value(QSizePolicy, "Policy", "Fixed"))
         self._refresh_elide()
         self.updateGeometry()
         event.accept()
@@ -524,7 +524,7 @@ class ImuMonitorPanel(QWidget):
             "角速度 X (°/s)", "角速度 Y (°/s)", "角速度 Z (°/s)", "校准状态",
         )):
             card = QGroupBox(title)
-            card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            card.setSizePolicy(_enum_value(QSizePolicy, "Policy", "Expanding"), _enum_value(QSizePolicy, "Policy", "Fixed"))
             card_layout = QVBoxLayout(card)
             card_layout.setContentsMargins(3, 2, 3, 3)
             card_layout.setSpacing(0)
@@ -561,12 +561,12 @@ class ImuMonitorPanel(QWidget):
         self.pause_button = QPushButton("暂停波形")
         self.pause_button.setCheckable(True)
         self.pause_button.setMinimumHeight(28)
-        self.pause_button.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.pause_button.setSizePolicy(_enum_value(QSizePolicy, "Policy", "Fixed"), _enum_value(QSizePolicy, "Policy", "Fixed"))
         self.pause_button.toggled.connect(self._set_paused)
         toolbar.addWidget(self.pause_button)
         clear_button = QPushButton("清空")
         clear_button.setMinimumHeight(28)
-        clear_button.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        clear_button.setSizePolicy(_enum_value(QSizePolicy, "Policy", "Fixed"), _enum_value(QSizePolicy, "Policy", "Fixed"))
         clear_button.clicked.connect(self.clear_waveform)
         toolbar.addWidget(clear_button)
         toolbar.addStretch(1)
@@ -574,7 +574,7 @@ class ImuMonitorPanel(QWidget):
 
         self.waveform = ImuWaveformWidget(self)
         self.waveform.setMinimumHeight(CANVAS_MIN_HEIGHT)
-        self.waveform.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.waveform.setSizePolicy(_enum_value(QSizePolicy, "Policy", "Expanding"), _enum_value(QSizePolicy, "Policy", "Expanding"))
         layout.addWidget(self.waveform, 1)
         stats = QHBoxLayout()
         stats.setSpacing(0)
@@ -584,7 +584,7 @@ class ImuMonitorPanel(QWidget):
             label.setObjectName("numeric")
             label.setStyleSheet("color:#bdcad8;padding:0 8px;font-size:11px")
             label.setFixedHeight(22)
-            label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            label.setSizePolicy(_enum_value(QSizePolicy, "Policy", "Expanding"), _enum_value(QSizePolicy, "Policy", "Fixed"))
             stats.addWidget(label, 1)
             self.stats_values[title] = label
         layout.addLayout(stats)
@@ -693,7 +693,7 @@ class ImuWaveformWidget(QWidget):
         self.mode = 0
         self.axes = (True, True, True)
         self.setMinimumHeight(CANVAS_MIN_HEIGHT)
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.setSizePolicy(_enum_value(QSizePolicy, "Policy", "Expanding"), _enum_value(QSizePolicy, "Policy", "Expanding"))
 
     def set_samples(self, samples, window_seconds, mode, axes):
         self.samples = tuple(samples)
@@ -755,7 +755,7 @@ class MapCanvas(QWidget):
     def __init__(self):
         super().__init__()
         self.setMinimumSize(260, CANVAS_MIN_HEIGHT)
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.setSizePolicy(_enum_value(QSizePolicy, "Policy", "Expanding"), _enum_value(QSizePolicy, "Policy", "Expanding"))
         self.telemetry = {}
         self.zoom = 1.0
         self.center = None
@@ -1100,6 +1100,9 @@ class MainWindow(QMainWindow):
         self.calibration_started_at = None
         self.imu_calibration_status, self.imu_stage = "未校准", "静止采样"
         self.teleop_keys = set()
+        self._teleop_post_lock = threading.Lock()
+        self._teleop_pending_cmd = None
+        self._teleop_post_active = False
         self.teleop_linear_speed, self.teleop_angular_speed = 0.25, 0.70
         self.last_camera_frame_at = None
         self.camera_widgets, self.camera_titles, self.map_canvases = {}, {}, {}
@@ -1121,7 +1124,7 @@ class MainWindow(QMainWindow):
         self.title_label = QLabel("SHOOTCAR  /  统一工作台")
         self.title_label.setObjectName("title")
         self.title_label.setFixedHeight(28)
-        self.title_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        self.title_label.setSizePolicy(_enum_value(QSizePolicy, "Policy", "Preferred"), _enum_value(QSizePolicy, "Policy", "Fixed"))
         root_layout.addWidget(self.title_label)
         status_row = QHBoxLayout()
         status_row.setSpacing(5)
@@ -1132,13 +1135,13 @@ class MainWindow(QMainWindow):
             label.setObjectName("commonStatus")
             label.setMinimumWidth(100)
             label.setMinimumHeight(28)
-            label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            label.setSizePolicy(_enum_value(QSizePolicy, "Policy", "Expanding"), _enum_value(QSizePolicy, "Policy", "Fixed"))
             status_row.addWidget(label, 1)
             self.status_labels[key] = label
         self.stop_button = QPushButton("停止任务")
         self.stop_button.setObjectName("emergency")
         self.stop_button.setMinimumHeight(BUTTON_MIN_HEIGHT)
-        self.stop_button.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
+        self.stop_button.setSizePolicy(_enum_value(QSizePolicy, "Policy", "Minimum"), _enum_value(QSizePolicy, "Policy", "Fixed"))
         self.stop_button.clicked.connect(lambda: self.action(self._global_stop_action()))
         status_row.addWidget(self.stop_button)
         root_layout.addLayout(status_row)
@@ -1146,7 +1149,7 @@ class MainWindow(QMainWindow):
         self.status_label.setObjectName("status")
         root_layout.addWidget(self.status_label)
         self.tab_bar = QTabBar()
-        self.tab_bar.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.tab_bar.setSizePolicy(_enum_value(QSizePolicy, "Policy", "Expanding"), _enum_value(QSizePolicy, "Policy", "Fixed"))
         for tab in self.TAB_ORDER:
             self.tab_bar.addTab(self.MODE_NAMES[tab])
         root_layout.addWidget(self.tab_bar)
@@ -1175,13 +1178,13 @@ class MainWindow(QMainWindow):
         self.log_toggle_button.setCheckable(True)
         self.log_toggle_button.setMinimumWidth(94)
         self.log_toggle_button.setMinimumHeight(BUTTON_MIN_HEIGHT)
-        self.log_toggle_button.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.log_toggle_button.setSizePolicy(_enum_value(QSizePolicy, "Policy", "Fixed"), _enum_value(QSizePolicy, "Policy", "Fixed"))
         self.log_toggle_button.toggled.connect(self._toggle_log_drawer)
         drawer_row.addWidget(self.log_toggle_button)
         self.log_window_button = QPushButton("独立窗口")
         self.log_window_button.setToolTip("手动在独立窗口查看完整日志")
         self.log_window_button.setMinimumHeight(BUTTON_MIN_HEIGHT)
-        self.log_window_button.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.log_window_button.setSizePolicy(_enum_value(QSizePolicy, "Policy", "Fixed"), _enum_value(QSizePolicy, "Policy", "Fixed"))
         self.log_window_button.clicked.connect(self._open_log_window)
         drawer_row.addWidget(self.log_window_button)
         self.recent_error_label = ElidedLabel("最近异常：暂无", clickable=True)
@@ -1267,11 +1270,11 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(3)
         title = QLabel("MAP / ODOM / SCAN / PLAN")
-        title.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        title.setSizePolicy(_enum_value(QSizePolicy, "Policy", "Preferred"), _enum_value(QSizePolicy, "Policy", "Fixed"))
         title.setFixedHeight(20)
         canvas = MapCanvas()
         canvas.setMinimumSize(260, CANVAS_MIN_HEIGHT)
-        canvas.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        canvas.setSizePolicy(_enum_value(QSizePolicy, "Policy", "Expanding"), _enum_value(QSizePolicy, "Policy", "Expanding"))
         self.map_canvases[mode] = canvas
         layout.addWidget(title, 0)
         layout.addWidget(canvas, 1)
@@ -1280,7 +1283,7 @@ class MainWindow(QMainWindow):
     def _button(self, text, action, layout):
         button = QPushButton(text)
         button.setMinimumHeight(BUTTON_MIN_HEIGHT)
-        button.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
+        button.setSizePolicy(_enum_value(QSizePolicy, "Policy", "Minimum"), _enum_value(QSizePolicy, "Policy", "Fixed"))
         button.clicked.connect(lambda _checked=False, key=action: self.action(key))
         layout.addWidget(button)
         self.buttons[action] = button
@@ -1302,7 +1305,7 @@ class MainWindow(QMainWindow):
         controls.setContentsMargins(6, 4, 6, 5)
         controls.setSpacing(3)
         self.race_phase_label = QLabel("阶段：空闲")
-        self.race_phase_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.race_phase_label.setSizePolicy(_enum_value(QSizePolicy, "Policy", "Expanding"), _enum_value(QSizePolicy, "Policy", "Fixed"))
         self.race_reason_label = ElidedLabel("启动原因：等待检查", clickable=True)
         controls.addWidget(self.race_phase_label)
         controls.addWidget(self.race_reason_label)
@@ -1366,7 +1369,7 @@ class MainWindow(QMainWindow):
         status_row.setSpacing(6)
         self.imu_stage_label = QLabel("阶段：静止采样")
         self.imu_stage_label.setMinimumWidth(104)
-        self.imu_stage_label.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
+        self.imu_stage_label.setSizePolicy(_enum_value(QSizePolicy, "Policy", "Minimum"), _enum_value(QSizePolicy, "Policy", "Fixed"))
         status_row.addWidget(self.imu_stage_label)
         self.countdown_label = ElidedLabel("等待校准启动")
         status_row.addWidget(self.countdown_label, 1)
@@ -1374,7 +1377,7 @@ class MainWindow(QMainWindow):
         self.progress.setRange(0, 60)
         self.progress.setFormat("%v / 60 s")
         self.progress.setMinimumWidth(180)
-        self.progress.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.progress.setSizePolicy(_enum_value(QSizePolicy, "Policy", "Expanding"), _enum_value(QSizePolicy, "Policy", "Fixed"))
         status_row.addWidget(self.progress, 1)
         card_layout.addLayout(status_row)
         controls = QHBoxLayout()
@@ -1384,7 +1387,7 @@ class MainWindow(QMainWindow):
         self._button("姿态归零", "imu-zero", controls)
         controls.addStretch(1)
         card_layout.addLayout(controls)
-        card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        card.setSizePolicy(_enum_value(QSizePolicy, "Policy", "Expanding"), _enum_value(QSizePolicy, "Policy", "Fixed"))
         layout.addWidget(card, 0)
         self.imu_panel = ImuMonitorPanel()
         self.imu_panel.set_calibration_status(self.imu_calibration_status)
@@ -1412,12 +1415,12 @@ class MainWindow(QMainWindow):
         for index, (key, title) in enumerate(state_labels):
             label = QLabel(f"{title}：无法确认")
             label.setMinimumHeight(22)
-            label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            label.setSizePolicy(_enum_value(QSizePolicy, "Policy", "Expanding"), _enum_value(QSizePolicy, "Policy", "Fixed"))
             state_grid.addWidget(label, index // 2, index % 2)
             self.device_state_labels[key] = label
         log_jump = QPushButton("查看视觉 / 主控日志")
         log_jump.setMinimumHeight(BUTTON_MIN_HEIGHT)
-        log_jump.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        log_jump.setSizePolicy(_enum_value(QSizePolicy, "Policy", "Expanding"), _enum_value(QSizePolicy, "Policy", "Fixed"))
         log_jump.clicked.connect(self._jump_to_vision_logs)
         state_grid.addWidget(log_jump, 1, 1)
         self.shoot_fault_label = ElidedLabel("最近故障：暂无", clickable=True)
@@ -1655,7 +1658,7 @@ class MainWindow(QMainWindow):
         for label, key, emergency in actions:
             button = QPushButton(label)
             button.setMinimumHeight(BUTTON_MIN_HEIGHT)
-            button.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
+            button.setSizePolicy(_enum_value(QSizePolicy, "Policy", "Minimum"), _enum_value(QSizePolicy, "Policy", "Fixed"))
             if emergency:
                 button.setObjectName("emergency")
             button.clicked.connect(lambda _checked=False, action=key: self.action(action))
@@ -1683,14 +1686,14 @@ class MainWindow(QMainWindow):
         top.addWidget(self.teleop_speed_combo)
         stop_btn = QPushButton("空格 急停")
         stop_btn.setMinimumHeight(BUTTON_MIN_HEIGHT)
-        stop_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        stop_btn.setSizePolicy(_enum_value(QSizePolicy, "Policy", "Fixed"), _enum_value(QSizePolicy, "Policy", "Fixed"))
         stop_btn.setFocusPolicy(_enum_value(Qt, "FocusPolicy", "NoFocus"))
         stop_btn.clicked.connect(self._teleop_stop_now)
         top.addWidget(stop_btn)
         self.pid_record_active = False
         self.pid_record_button = QPushButton("录 PID/斜坡 CSV")
         self.pid_record_button.setMinimumHeight(BUTTON_MIN_HEIGHT)
-        self.pid_record_button.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.pid_record_button.setSizePolicy(_enum_value(QSizePolicy, "Policy", "Fixed"), _enum_value(QSizePolicy, "Policy", "Fixed"))
         self.pid_record_button.setFocusPolicy(_enum_value(Qt, "FocusPolicy", "NoFocus"))
         self.pid_record_button.clicked.connect(self._toggle_pid_recording)
         top.addWidget(self.pid_record_button)
@@ -1708,7 +1711,7 @@ class MainWindow(QMainWindow):
             btn = QPushButton(label)
             btn.setMinimumHeight(BUTTON_MIN_HEIGHT)
             btn.setMinimumWidth(72)
-            btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            btn.setSizePolicy(_enum_value(QSizePolicy, "Policy", "Expanding"), _enum_value(QSizePolicy, "Policy", "Fixed"))
             btn.setFocusPolicy(_enum_value(Qt, "FocusPolicy", "NoFocus"))
             btn.pressed.connect(lambda k=key_name: self._teleop_press(k))
             btn.released.connect(lambda k=key_name: self._teleop_release(k))
@@ -1820,16 +1823,31 @@ class MainWindow(QMainWindow):
     def _post_cmd_vel(self, vx, vy, wz):
         url = self.bridge_url.rstrip("/") + "/api/cmd_vel"
         payload = json.dumps({"vx": vx, "vy": vy, "wz": wz}).encode("utf-8")
-        def _send():
-            try:
-                req = urllib.request.Request(
-                    url, data=payload, headers={"Content-Type": "application/json"}, method="POST"
-                )
-                with urllib.request.urlopen(req, timeout=0.35):
+        with self._teleop_post_lock:
+            self._teleop_pending_cmd = (url, payload)
+            if self._teleop_post_active:
+                return
+            self._teleop_post_active = True
+
+        def _drain():
+            while True:
+                with self._teleop_post_lock:
+                    item = self._teleop_pending_cmd
+                    self._teleop_pending_cmd = None
+                    if item is None:
+                        self._teleop_post_active = False
+                        return
+                target_url, body = item
+                try:
+                    req = urllib.request.Request(
+                        target_url, data=body, headers={"Content-Type": "application/json"}, method="POST"
+                    )
+                    with urllib.request.urlopen(req, timeout=0.35):
+                        pass
+                except Exception:
                     pass
-            except Exception:
-                pass
-        threading.Thread(target=_send, daemon=True).start()
+
+        threading.Thread(target=_drain, daemon=True).start()
 
     def keyPressEvent(self, event):
         if self.ui_mode == "slam" and not event.isAutoRepeat():
@@ -1864,18 +1882,18 @@ class MainWindow(QMainWindow):
     def make_camera_panel(self, mode=None, minimum_size=(240, CANVAS_MIN_HEIGHT)):
         mode = mode or self.current_tab
         camera_box = QWidget()
-        camera_box.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        camera_box.setSizePolicy(_enum_value(QSizePolicy, "Policy", "Expanding"), _enum_value(QSizePolicy, "Policy", "Expanding"))
         camera_layout = QVBoxLayout(camera_box)
         camera_layout.setContentsMargins(0, 0, 0, 0)
         camera_layout.setSpacing(3)
         camera_title = QLabel("LIVE CAMERA  /  等待图像源")
         camera_title.setObjectName("section")
         camera_title.setFixedHeight(20)
-        camera_title.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        camera_title.setSizePolicy(_enum_value(QSizePolicy, "Policy", "Preferred"), _enum_value(QSizePolicy, "Policy", "Fixed"))
         camera = CrosshairCamera("等待相机画面")
         camera.setAlignment(_enum_value(Qt, "AlignmentFlag", "AlignCenter"))
         camera.setMinimumSize(minimum_size[0], CANVAS_MIN_HEIGHT)
-        camera.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        camera.setSizePolicy(_enum_value(QSizePolicy, "Policy", "Expanding"), _enum_value(QSizePolicy, "Policy", "Expanding"))
         camera.set_crosshair(
             self.vision_settings["show_crosshair"],
             self.vision_settings["crosshair_offset_x"],
@@ -1896,7 +1914,7 @@ class MainWindow(QMainWindow):
         scroll.setObjectName("visionScroll")
         scroll.setWidgetResizable(True)
         scroll.setStyleSheet("QScrollArea { border: 0; background: transparent; }")
-        scroll.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        scroll.setSizePolicy(_enum_value(QSizePolicy, "Policy", "Expanding"), _enum_value(QSizePolicy, "Policy", "Expanding"))
         scroll.setMinimumHeight(120)
         panel = QWidget()
         layout = QVBoxLayout(panel)
@@ -1943,7 +1961,7 @@ class MainWindow(QMainWindow):
         offset_row.addWidget(self.crosshair_offset_y_spin)
         self.reset_crosshair_button = QPushButton("归零")
         self.reset_crosshair_button.setMinimumHeight(30)
-        self.reset_crosshair_button.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.reset_crosshair_button.setSizePolicy(_enum_value(QSizePolicy, "Policy", "Fixed"), _enum_value(QSizePolicy, "Policy", "Fixed"))
         self.reset_crosshair_button.clicked.connect(self.reset_crosshair_offsets)
         offset_row.addWidget(self.reset_crosshair_button)
         form.addRow("准星偏移 (px)", offset_row)
@@ -1953,7 +1971,7 @@ class MainWindow(QMainWindow):
 
         self.save_vision_button = QPushButton("保存默认设置")
         self.save_vision_button.setMinimumHeight(BUTTON_MIN_HEIGHT)
-        self.save_vision_button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.save_vision_button.setSizePolicy(_enum_value(QSizePolicy, "Policy", "Expanding"), _enum_value(QSizePolicy, "Policy", "Fixed"))
         self.save_vision_button.clicked.connect(self.save_vision_defaults)
         layout.addWidget(self.save_vision_button)
         self.vision_settings_status = ElidedLabel("")
@@ -3046,7 +3064,10 @@ def main():
     apply_app_font(app)
     window = MainWindow(args.mode, remote_config, remote_config_error)
     window.show()
-    return app.exec()
+    exec_method = getattr(app, "exec", None)
+    if exec_method is None:
+        exec_method = app.exec_
+    return exec_method()
 
 
 if __name__ == "__main__":

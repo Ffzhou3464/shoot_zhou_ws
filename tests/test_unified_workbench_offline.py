@@ -285,6 +285,14 @@ class UnifiedWorkbenchOfflineTests(unittest.TestCase):
         owned.closeEvent(owned_event_2)
         self.assertEqual(owned._stop_named_container.call_count, 1)
 
+    def test_main_font_family_is_defined_and_applied(self):
+        """pythonw hides tracebacks, so main()'s font setup must be exercised."""
+        self.assertTrue(ui.UI_FONT_FAMILY)
+        self.assertIn(ui.UI_FONT_FAMILY, ui.UI_FONT_STACK)
+        ui.apply_app_font(self.app)
+        self.assertEqual(self.app.font().family(), ui.UI_FONT_FAMILY)
+        self.assertEqual(self.app.font().pointSize(), 9)
+
     def test_shoot_vision_panel_keeps_only_orbbec_controls(self):
         window, _created = self.make_window("shoot")
         window.show()
@@ -328,6 +336,18 @@ class UnifiedWorkbenchOfflineTests(unittest.TestCase):
         window._append_log_text("视觉/相机", "detached-mirror-line")
         self.assertIn("detached-mirror-line", window.log_window.edits["视觉/相机"].toPlainText())
         window.log_window.close()
+        window.closeEvent(CloseEvent())
+
+    def test_remote_log_reset_clears_only_matching_tab(self):
+        """A RESET frame must not touch the drawer toggle or unrelated tabs."""
+        window, _created = self.make_window("race")
+        window._append_log_text("主控", "before-reset")
+        window._append_log_text("视觉/相机", "vision-kept")
+        window._toggle_log_drawer(True)
+        window._on_remote_log("control.log", "\x00RESET\x00")
+        self.assertEqual(window.log_widgets["主控"][0].toPlainText(), "")
+        self.assertEqual(window.log_widgets["视觉/相机"][0].toPlainText(), "vision-kept")
+        self.assertEqual(window.log_toggle_button.text(), "折叠日志")
         window.closeEvent(CloseEvent())
 
     def test_error_summary_elides_then_expands(self):

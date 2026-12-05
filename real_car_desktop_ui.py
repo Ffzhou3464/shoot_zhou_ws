@@ -162,7 +162,8 @@ class DetachedLogWindow(QWidget):
 ROOT = Path(__file__).resolve().parent
 BRIDGE = "http://127.0.0.1:8766"
 VISION_SETTINGS_PATH = ROOT / "real_maps" / "vision_settings.json"
-UI_FONT_STACK = "'Microsoft YaHei UI','Segoe UI','Noto Sans CJK SC',sans-serif"
+UI_FONT_FAMILY = "Microsoft YaHei UI"
+UI_FONT_STACK = f"'{UI_FONT_FAMILY}','Segoe UI','Noto Sans CJK SC',sans-serif"
 MONO_FONT_STACK = "'Cascadia Mono','Consolas','Courier New',monospace"
 BUTTON_MIN_HEIGHT = 32
 CANVAS_MIN_HEIGHT = 120
@@ -204,6 +205,14 @@ def _parse_bool(value):
         if lowered in ("0", "false", "no", "off", ""):
             return False
     return None
+
+
+def apply_app_font(app):
+    """Apply the shared UI font; factored out so the main() path stays testable."""
+    font = app.font()
+    font.setFamily(UI_FONT_FAMILY)
+    font.setPointSize(9)
+    app.setFont(font)
 
 
 def normalize_vision_settings(values):
@@ -1489,7 +1498,6 @@ class MainWindow(QMainWindow):
             edit = self.log_window.edits.get(title)
             if edit is not None:
                 edit.clear()
-        self.log_toggle_button.setText("折叠日志" if expanded else "展开日志")
 
     def _ensure_tunnel_started(self):
         task_mode = self.running_task_mode or self.pending_task_mode
@@ -3035,10 +3043,7 @@ def main():
     remote_config, remote_config_error = resolve_remote_configuration(args)
     app = QApplication([sys.argv[0]])
     app.setApplicationName("ShootCar Console")
-    app_font = app.font()
-    app_font.setFamily(UI_FONT_FAMILY)
-    app_font.setPointSize(9)
-    app.setFont(app_font)
+    apply_app_font(app)
     window = MainWindow(args.mode, remote_config, remote_config_error)
     window.show()
     return app.exec()

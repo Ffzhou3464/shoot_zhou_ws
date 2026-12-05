@@ -1,17 +1,33 @@
 #!/usr/bin/env bash
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PYTHON=/usr/bin/python3
+select_ui_python() {
+  local candidate
+  local candidates=()
+  if [[ -n "${SHOOT_UI_PYTHON:-}" ]]; then
+    candidates+=("$SHOOT_UI_PYTHON")
+  fi
+  candidates+=("$HOME/anaconda3/bin/python" "$HOME/miniconda3/bin/python" /usr/bin/python3)
+
+  for candidate in "${candidates[@]}"; do
+    [[ -x "$candidate" ]] || continue
+    if "$candidate" -c 'import numpy; from PyQt6 import QtCore, QtGui, QtWidgets' >/dev/null 2>&1 ||
+       "$candidate" -c 'import numpy; from PyQt5 import QtCore, QtGui, QtWidgets' >/dev/null 2>&1; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+
+  echo "未找到同时具备 PyQt6/PyQt5 与 numpy 的 Python；可通过 SHOOT_UI_PYTHON 指定解释器。" >&2
+  return 1
+}
+
+PYTHON="$(select_ui_python)"
 DESKTOP="$(xdg-user-dir DESKTOP 2>/dev/null || true)"
 [[ -n "$DESKTOP" ]] || DESKTOP="$HOME/Desktop"
 APPLICATIONS="$HOME/.local/share/applications"
 UI="$ROOT/real_car_desktop_ui.py"
 ICON="$ROOT/icons/shootcar-console.svg"
-
-if ! "$PYTHON" -c 'from PyQt5 import QtCore, QtGui, QtWidgets' >/dev/null 2>&1; then
-  echo "缺少系统 PyQt5；请先运行：sudo apt-get install python3-pyqt5" >&2
-  exit 1
-fi
 
 mkdir -p "$DESKTOP" "$APPLICATIONS"
 write_shortcut() {

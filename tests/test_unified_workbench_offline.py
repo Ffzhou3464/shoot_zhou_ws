@@ -97,13 +97,14 @@ class FakeProcess:
         self._state = ui._enum_value(QProcess, "ProcessState", "NotRunning")
         self._stdout = QByteArray()
         self._stderr = QByteArray()
+        self.environment = None
         self.program = ""
         self.arguments = []
         self.start_count = 0
         self.writes = []
 
     def setWorkingDirectory(self, _value): pass
-    def setProcessEnvironment(self, _value): pass
+    def setProcessEnvironment(self, value): self.environment = value
     def setProgram(self, value): self.program = value
     def setArguments(self, value): self.arguments = list(value)
     def processEnvironment(self): return QProcessEnvironment.systemEnvironment()
@@ -419,6 +420,29 @@ class UnifiedWorkbenchOfflineTests(unittest.TestCase):
         self.assertEqual(normalized["stdout"], remote_car_control.subprocess.PIPE)
         self.assertEqual(normalized["stderr"], remote_car_control.subprocess.PIPE)
         self.assertTrue(normalized["universal_newlines"])
+
+    def test_local_process_inherits_system_environment(self):
+        window, created = self.make_window("race")
+        environment = QProcessEnvironment()
+        for key, value in (
+            ("PATH", "/opt/test/bin"), ("HOME", "/home/abot"),
+            ("CAMERA_BACKEND", "orbbec"), ("CAMERA_FPS", "60"),
+            ("SHOOT_CONTROL_ARGS", "--pulse-ms 90"),
+        ):
+            environment.insert(key, value)
+
+        with unittest.mock.patch.object(
+            ui.QProcessEnvironment, "systemEnvironment", return_value=environment
+        ) as system_environment:
+            window._launch_process("/bin/true", [], "start", "race", remote=False)
+
+        system_environment.assert_called_once_with()
+        process = created["process"][0]
+        self.assertIs(process.environment, environment)
+        for key in ("PATH", "HOME", "CAMERA_BACKEND", "CAMERA_FPS", "SHOOT_CONTROL_ARGS"):
+            self.assertEqual(process.environment.value(key), environment.value(key))
+        window._stop_named_container = Mock()
+        window.closeEvent(CloseEvent())
 
     def test_no_pyqt6_only_sizepolicy_enums(self):
         source = (Path(__file__).resolve().parents[1] / "real_car_desktop_ui.py").read_text(encoding="utf-8")

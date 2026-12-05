@@ -2561,7 +2561,7 @@ class MainWindow(QMainWindow):
         if environment is not None:
             process.setProcessEnvironment(environment)
         elif not remote:
-            env = process.processEnvironment()
+            env = QProcessEnvironment.systemEnvironment()
             env.insert("TERM", "xterm-256color")
             self.apply_vision_environment(env, self._vision_settings_for_start(task_mode))
             process.setProcessEnvironment(env)

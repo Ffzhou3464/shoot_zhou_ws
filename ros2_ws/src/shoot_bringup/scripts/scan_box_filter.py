@@ -3,6 +3,7 @@ from copy import deepcopy
 
 import numpy as np
 import rclpy
+from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import (
     DurabilityPolicy,
@@ -13,18 +14,86 @@ from rclpy.qos import (
 from sensor_msgs.msg import LaserScan
 
 
-def filter_scan(scan, min_x, max_x, min_y, max_y, filter_speckles=True, speckle_max_gap=0.15):
-    """Return a copy with robot-body returns and isolated edge speckles removed."""
+def _filter_speckles(
+    ranges,
+    angles,
+    range_min,
+    range_max,
+    max_gap,
+    min_cluster_size,
+    wrap_around,
+):
+    """Remove isolated returns and small edge-burr clusters shorter than min_cluster_size."""
+    valid = (
+        np.isfinite(ranges)
+        & (ranges >= range_min)
+        & (ranges <= range_max)
+    )
+    safe_r = np.where(valid, ranges, 0.0)
+    pts_x = safe_r * np.cos(angles)
+    pts_y = safe_r * np.sin(angles)
+    prev_r = np.roll(safe_r, 1)
+    dist_prev = np.hypot(pts_x - np.roll(pts_x, 1), pts_y - np.roll(pts_y, 1))
+    gap_limit = max_gap + 0.015 * np.minimum(safe_r, prev_r)
+    connected_prev = valid & np.roll(valid, 1) & (dist_prev <= gap_limit)
+    if not wrap_around:
+        connected_prev[0] = False
+
+    n = ranges.size
+    keep = np.zeros(n, dtype=bool)
+    min_pts = max(1, int(min_cluster_size))
+    start = None
+    for idx in range(n):
+        if not valid[idx]:
+            if start is not None and (idx - start) >= min_pts:
+                keep[start:idx] = True
+            start = None
+        elif start is None:
+            start = idx
+        elif not connected_prev[idx]:
+            if (idx - start) >= min_pts:
+                keep[start:idx] = True
+            start = idx
+    if start is not None and (n - start) >= min_pts:
+        keep[start:n] = True
+
+    if connected_prev[0] and valid[0] and valid[-1]:
+        head = 0
+        while head < n and valid[head] and (head == 0 or connected_prev[head]):
+            head += 1
+        tail = n - 1
+        while tail > 0 and connected_prev[tail]:
+            tail -= 1
+        if tail >= head and (head + (n - tail)) >= min_pts:
+            keep[:head] = True
+            keep[tail:] = True
+
+    ranges[valid & (~keep)] = float('nan')
+
+
+def filter_scan(
+    scan,
+    min_x,
+    max_x,
+    min_y,
+    max_y,
+    filter_speckles=True,
+    speckle_max_gap=0.05,
+    min_cluster_size=2,
+):
+    """Return a copy with robot-body returns and small isolated edge burrs removed."""
     ranges = np.asarray(scan.ranges, dtype=np.float64)
     filtered_ranges = ranges.copy()
     angles = (
         float(scan.angle_min)
         + np.arange(ranges.size, dtype=np.float64) * float(scan.angle_increment)
     )
+    range_min = float(scan.range_min)
+    range_max = float(scan.range_max)
     valid = (
         np.isfinite(ranges)
-        & (ranges >= float(scan.range_min))
-        & (ranges <= float(scan.range_max))
+        & (ranges >= range_min)
+        & (ranges <= range_max)
     )
     indices = np.flatnonzero(valid)
     x = ranges[indices] * np.cos(angles[indices])
@@ -38,17 +107,16 @@ def filter_scan(scan, min_x, max_x, min_y, max_y, filter_speckles=True, speckle_
     filtered_ranges[indices[inside]] = float('nan')
 
     if filter_speckles and filtered_ranges.size >= 3 and speckle_max_gap > 0.0:
-        valid_after = (
-            np.isfinite(filtered_ranges)
-            & (filtered_ranges >= float(scan.range_min))
-            & (filtered_ranges <= float(scan.range_max))
+        wrap_around = abs(float(scan.angle_max) - float(scan.angle_min)) >= 6.0
+        _filter_speckles(
+            filtered_ranges,
+            angles,
+            range_min,
+            range_max,
+            float(speckle_max_gap),
+            min_cluster_size,
+            wrap_around,
         )
-        prev_r = np.roll(filtered_ranges, 1)
-        next_r = np.roll(filtered_ranges, -1)
-        prev_ok = np.roll(valid_after, 1) & (np.abs(filtered_ranges - prev_r) <= speckle_max_gap)
-        next_ok = np.roll(valid_after, -1) & (np.abs(filtered_ranges - next_r) <= speckle_max_gap)
-        speckles = valid_after & (~prev_ok) & (~next_ok)
-        filtered_ranges[speckles] = float('nan')
 
     filtered_scan = deepcopy(scan)
     filtered_scan.ranges = filtered_ranges.tolist()
@@ -60,12 +128,14 @@ class ScanBoxFilter(Node):
         super().__init__('scan_box_filter')
         input_topic = str(self.declare_parameter('input_topic', '/scan_raw').value)
         output_topic = str(self.declare_parameter('output_topic', '/scan').value)
-        self.min_x = float(self.declare_parameter('min_x', -0.28).value)
-        self.max_x = float(self.declare_parameter('max_x', 0.12).value)
-        self.min_y = float(self.declare_parameter('min_y', -0.175).value)
-        self.max_y = float(self.declare_parameter('max_y', 0.175).value)
+        self.min_x = float(self.declare_parameter('min_x', -0.25).value)
+        self.max_x = float(self.declare_parameter('max_x', 0.125).value)
+        self.min_y = float(self.declare_parameter('min_y', -0.165).value)
+        self.max_y = float(self.declare_parameter('max_y', 0.165).value)
         self.filter_speckles = bool(self.declare_parameter('filter_speckles', True).value)
-        self.speckle_max_gap = float(self.declare_parameter('speckle_max_gap', 0.15).value)
+        self.speckle_max_gap = float(self.declare_parameter('speckle_max_gap', 0.05).value)
+        self.min_cluster_size = int(self.declare_parameter('min_cluster_size', 2).value)
+        # RELIABLE serves all BEST_EFFORT SLAM/Nav2 subscribers and default RELIABLE tools over local SHM.
         output_qos = QoSProfile(
             depth=10,
             reliability=ReliabilityPolicy.RELIABLE,
@@ -93,6 +163,7 @@ class ScanBoxFilter(Node):
                 self.max_y,
                 filter_speckles=self.filter_speckles,
                 speckle_max_gap=self.speckle_max_gap,
+                min_cluster_size=self.min_cluster_size,
             )
         )
 
@@ -103,7 +174,7 @@ def main(args=None):
     try:
         node = ScanBoxFilter()
         rclpy.spin(node)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
         if node is not None:

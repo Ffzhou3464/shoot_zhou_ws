@@ -5,13 +5,13 @@ abot_base_driver:
     baud_rate: 921600
     control_rate: 50.0
     wheel_diameter: 97
-    wheel_track: 220
+    wheel_track: 503
     encoder_resolution: 3960
     imu_type: 69
-    do_pid_interval: 10
-    kp: 280
-    ki: 2200
-    kd: 5
+    do_pid_interval: 20
+    kp: 200
+    ki: 2400
+    kd: 2
     ko: 10
     cmd_last_time: 250
     max_v_liner_x: 250

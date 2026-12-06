@@ -5,7 +5,9 @@
 #include <chrono>
 #include <cstring>
 #include <fcntl.h>
+#include <linux/serial.h>
 #include <poll.h>
+#include <sys/ioctl.h>
 #include <termios.h>
 #include <unistd.h>
 
@@ -69,6 +71,12 @@ bool SimpleDataframe::open(const std::string & port, unsigned int baud_rate, std
     ::close(fd_);
     fd_ = -1;
     return false;
+  }
+  // Best-effort 1 ms USB serial latency so 50 Hz control_cycle is not throttled by 16 ms FTDI buffering.
+  serial_struct serial_info{};
+  if (::ioctl(fd_, TIOCGSERIAL, &serial_info) == 0) {
+    serial_info.flags |= ASYNC_LOW_LATENCY;
+    (void)::ioctl(fd_, TIOCSSERIAL, &serial_info);
   }
   tcflush(fd_, TCIOFLUSH);
   return true;

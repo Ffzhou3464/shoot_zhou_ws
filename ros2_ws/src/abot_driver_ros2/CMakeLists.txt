@@ -19,7 +19,7 @@ add_executable(abot_base_driver src/base_driver.cpp src/simple_dataframe.cpp)
 ament_target_dependencies(abot_base_driver rclcpp geometry_msgs nav_msgs sensor_msgs std_msgs)
 
 add_executable(abot_imu_filter src/imu_filter.cpp)
-ament_target_dependencies(abot_imu_filter rclcpp sensor_msgs std_srvs)
+ament_target_dependencies(abot_imu_filter rclcpp nav_msgs sensor_msgs std_srvs)
 
 add_executable(abot_shoot_driver src/shoot_driver.cpp src/serial_frame.cpp)
 ament_target_dependencies(abot_shoot_driver rclcpp std_msgs)

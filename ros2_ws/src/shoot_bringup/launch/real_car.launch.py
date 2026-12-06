@@ -3,7 +3,7 @@ import tempfile
 
 import yaml
 
-from ament_index_python.packages import get_package_share_directory, get_packages_with_prefixes
+from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import (
     DeclareLaunchArgument,
@@ -82,7 +82,7 @@ def generate_launch_description():
                 "map": LaunchConfiguration("map"),
                 "params_file": params_file,
                 "use_sim_time": "false",
-                "slam": "false",
+                "slam": "False",
                 "autostart": "true",
                 "use_composition": "False",
             }.items(),
@@ -106,30 +106,17 @@ def generate_launch_description():
     def build_lidar(context, *args, **kwargs):
         if LaunchConfiguration("use_lidar").perform(context).lower() != "true":
             return []
-        packages = get_packages_with_prefixes()
-        if "rplidar_ros" in packages:
-            package, executable = "rplidar_ros", "rplidar_composition"
-            parameters = {}
-        elif "sllidar_ros2" in packages:
-            package, executable = "sllidar_ros2", "sllidar_node"
-            parameters = {"channel_type": "serial"}
-        else:
-            raise RuntimeError("Neither rplidar_ros nor sllidar_ros2 is installed")
-        parameters.update({
-            "serial_port": LaunchConfiguration("serial_port"),
-            "serial_baudrate": ParameterValue(LaunchConfiguration("serial_baudrate"), value_type=int),
-            "frame_id": LaunchConfiguration("lidar_frame"),
-            "inverted": False,
-            "angle_compensate": True,
-        })
         return [
-            Node(
-                package=package,
-                executable=executable,
-                name="rplidar_node" if package == "rplidar_ros" else "sllidar_node",
-                output="screen",
-                parameters=[parameters],
-                remappings=[("scan", "/scan_raw")],
+            IncludeLaunchDescription(
+                PythonLaunchDescriptionSource(
+                    str(driver_share / "launch" / "rplidar_ros2_template.launch.py")
+                ),
+                launch_arguments={
+                    "serial_port": LaunchConfiguration("serial_port"),
+                    "serial_baudrate": LaunchConfiguration("serial_baudrate"),
+                    "frame_id": LaunchConfiguration("lidar_frame"),
+                    "scan_topic": "/scan_raw",
+                }.items(),
             ),
             Node(
                 package="shoot_bringup",
@@ -140,10 +127,10 @@ def generate_launch_description():
                     "use_sim_time": False,
                     "input_topic": "/scan_raw",
                     "output_topic": "/scan",
-                    "min_x": -0.28,
-                    "max_x": 0.12,
-                    "min_y": -0.175,
-                    "max_y": 0.175,
+                    "min_x": -0.25,
+                    "max_x": 0.125,
+                    "min_y": -0.165,
+                    "max_y": 0.165,
                 }],
             ),
         ]

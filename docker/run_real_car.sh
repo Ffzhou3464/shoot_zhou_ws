@@ -12,7 +12,7 @@ HOST_GID="$(id -g)"
 container_name="${SHOOT_ZHOU_CONTAINER_NAME:-shoot_zhou_real_active}"
 container_run_attempted=false
 docker_pid=""
-stop_timeout=5
+stop_timeout=10
 mkdir -p "$ROOT/real_maps" "$ROOT/real_logs"
 
 cleanup_host_outputs() {
@@ -205,7 +205,11 @@ if [[ "$mode" == slam ]]; then
     wait_for_active /slam_toolbox
     save_map_on_exit=true
     if [[ -n "${DISPLAY:-}" ]] && command -v rviz2 >/dev/null 2>&1; then
-        launch_logged rviz rviz2
+        rviz_args=()
+        if [[ -f /ws/ros2_ws/install/shoot_bringup/share/shoot_bringup/config/real_car.rviz ]]; then
+            rviz_args=(-d /ws/ros2_ws/install/shoot_bringup/share/shoot_bringup/config/real_car.rviz)
+        fi
+        launch_logged rviz rviz2 "${rviz_args[@]}"
     fi
     echo "SLAM is active. Keyboard teleop runs in this terminal when available; exit it or press Ctrl+C to save the map."
     if [[ -t 0 ]] && ros2 pkg prefix teleop_twist_keyboard >/dev/null 2>&1; then
@@ -419,7 +423,24 @@ done'
         container_command=(bash -lc "$container_script" bash "$@")
         ;;
     lidar)
-        container_command=(bash -lc 'mkdir -p /ws/real_logs; ros2 launch abot_driver_ros2 rplidar_ros2_template.launch.py serial_port:=/dev/rplidar serial_baudrate:=115200 frame_id:=laser_link 2>&1 | tee -a /ws/real_logs/nav.log')
+        container_command=(bash -lc 'set -euo pipefail
+mkdir -p /ws/real_logs
+: > /ws/real_logs/nav.log
+lidar_pid=
+cleanup() {
+    status=$?
+    trap - EXIT INT TERM
+    if [[ -n "$lidar_pid" ]]; then
+        kill -INT -- "-$lidar_pid" 2>/dev/null || true
+        wait "$lidar_pid" 2>/dev/null || true
+    fi
+    exit "$status"
+}
+trap cleanup EXIT
+trap "exit 130" INT TERM
+setsid ros2 launch abot_driver_ros2 rplidar_ros2_template.launch.py serial_port:=/dev/rplidar serial_baudrate:=115200 frame_id:=laser_link > >(tee -a /ws/real_logs/nav.log) 2>&1 &
+lidar_pid=$!
+wait "$lidar_pid"')
         ;;
     shell)
         container_command=(bash "$@")
@@ -466,11 +487,13 @@ if [[ "${SHOOT_MOUNT_SRC:-1}" != 0 ]]; then
     host_paths=(
         "$ROOT/ros2_ws/src/shoot_bringup/config/nav2_params_real.yaml"
         "$ROOT/ros2_ws/src/shoot_bringup/config/slam_toolbox.yaml"
+        "$ROOT/ros2_ws/src/shoot_bringup/config/real_car.rviz"
         "$ROOT/ros2_ws/src/shoot_bringup/launch/real_car.launch.py"
         "$ROOT/ros2_ws/src/shoot_bringup/scripts/scan_box_filter.py"
         "$ROOT/ros2_ws/src/abot_driver_ros2/config/driver.yaml"
         "$ROOT/ros2_ws/src/abot_driver_ros2/config/hardware_ekf.yaml"
         "$ROOT/ros2_ws/src/abot_driver_ros2/launch/hardware.launch.py"
+        "$ROOT/ros2_ws/src/abot_driver_ros2/launch/rplidar_ros2_template.launch.py"
         "$ROOT/ros2_ws/src/shoot_control_ros2/shoot_control_ros2/competition_node.py"
         "$ROOT/ros2_ws/src/shoot_control_ros2/launch/shoot_control.launch.py"
         "$ROOT/ros2_ws/src/shoot_vision_ros2/scripts/target_detector_node.py"
@@ -480,11 +503,13 @@ if [[ "${SHOOT_MOUNT_SRC:-1}" != 0 ]]; then
     container_paths=(
         "/ws/ros2_ws/install/shoot_bringup/share/shoot_bringup/config/nav2_params_real.yaml"
         "/ws/ros2_ws/install/shoot_bringup/share/shoot_bringup/config/slam_toolbox.yaml"
+        "/ws/ros2_ws/install/shoot_bringup/share/shoot_bringup/config/real_car.rviz"
         "/ws/ros2_ws/install/shoot_bringup/share/shoot_bringup/launch/real_car.launch.py"
         "/ws/ros2_ws/install/shoot_bringup/lib/shoot_bringup/scan_box_filter.py"
         "/ws/ros2_ws/install/abot_driver_ros2/share/abot_driver_ros2/config/driver.yaml"
         "/ws/ros2_ws/install/abot_driver_ros2/share/abot_driver_ros2/config/hardware_ekf.yaml"
         "/ws/ros2_ws/install/abot_driver_ros2/share/abot_driver_ros2/launch/hardware.launch.py"
+        "/ws/ros2_ws/install/abot_driver_ros2/share/abot_driver_ros2/launch/rplidar_ros2_template.launch.py"
         "/ws/ros2_ws/install/shoot_control_ros2/lib/python3.12/site-packages/shoot_control_ros2/competition_node.py"
         "/ws/ros2_ws/install/shoot_control_ros2/share/shoot_control_ros2/launch/shoot_control.launch.py"
         "/ws/ros2_ws/install/shoot_vision_ros2/lib/shoot_vision_ros2/target_detector_node.py"
@@ -499,9 +524,23 @@ if [[ "${SHOOT_MOUNT_SRC:-1}" != 0 ]]; then
         fi
     done
 fi
+if [[ -z "${DISPLAY+x}" && -S /tmp/.X11-unix/X0 ]]; then
+    DISPLAY=":0"
+fi
 if [[ -n "${DISPLAY:-}" && -d /tmp/.X11-unix ]]; then
-    xhost +local:docker >/dev/null 2>&1 || true
+    if [[ -z "${XAUTHORITY:-}" || ! -r "${XAUTHORITY:-}" ]]; then
+        gdm_xauth="/run/user/$HOST_UID/gdm/Xauthority"
+        if [[ -r "$gdm_xauth" ]]; then
+            export XAUTHORITY="$gdm_xauth"
+        elif [[ -r "$HOME/.Xauthority" ]]; then
+            export XAUTHORITY="$HOME/.Xauthority"
+        fi
+    fi
+    DISPLAY="$DISPLAY" xhost +local:docker >/dev/null 2>&1 || true
     docker_args+=(-e "DISPLAY=$DISPLAY" -v /tmp/.X11-unix:/tmp/.X11-unix)
+    if [[ -n "${XAUTHORITY:-}" && -r "$XAUTHORITY" ]]; then
+        docker_args+=(-v "$XAUTHORITY:/tmp/.X11-Xauthority:ro" -e "XAUTHORITY=/tmp/.X11-Xauthority")
+    fi
 fi
 pulse_socket="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 pulse_socket="$pulse_socket/pulse/native"

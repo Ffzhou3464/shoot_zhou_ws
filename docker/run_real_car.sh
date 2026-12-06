@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-IMAGE="${SHOOT_ZHOU_IMAGE:-shoot_zhou_real:jazzy}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+if [[ -f "$ROOT/real_maps/car_env.sh" ]]; then
+    source "$ROOT/real_maps/car_env.sh"
+fi
+IMAGE="${SHOOT_ZHOU_IMAGE:-shoot_zhou_real:jazzy}"
 DEFAULT_MAP="/ws/ros2_ws/install/shoot_bringup/share/shoot_bringup/maps/shoot.yaml"
 HOST_UID="$(id -u)"
 HOST_GID="$(id -g)"
@@ -459,6 +462,43 @@ docker_args=(
     -e "CAMERA_EXPOSURE_AUTO=${CAMERA_EXPOSURE_AUTO:-}"
     -e "CAMERA_EXPOSURE_ABSOLUTE=${CAMERA_EXPOSURE_ABSOLUTE:-}"
 )
+if [[ "${SHOOT_MOUNT_SRC:-1}" != 0 ]]; then
+    host_paths=(
+        "$ROOT/ros2_ws/src/shoot_bringup/config/nav2_params_real.yaml"
+        "$ROOT/ros2_ws/src/shoot_bringup/config/slam_toolbox.yaml"
+        "$ROOT/ros2_ws/src/shoot_bringup/launch/real_car.launch.py"
+        "$ROOT/ros2_ws/src/shoot_bringup/scripts/scan_box_filter.py"
+        "$ROOT/ros2_ws/src/abot_driver_ros2/config/driver.yaml"
+        "$ROOT/ros2_ws/src/abot_driver_ros2/config/hardware_ekf.yaml"
+        "$ROOT/ros2_ws/src/abot_driver_ros2/launch/hardware.launch.py"
+        "$ROOT/ros2_ws/src/shoot_control_ros2/shoot_control_ros2/competition_node.py"
+        "$ROOT/ros2_ws/src/shoot_control_ros2/launch/shoot_control.launch.py"
+        "$ROOT/ros2_ws/src/shoot_vision_ros2/scripts/target_detector_node.py"
+        "$ROOT/ros2_ws/src/shoot_vision_ros2/scripts/clue_detection_node.py"
+        "$ROOT/ros2_ws/src/shoot_vision_ros2/config/camera_calibration.yaml"
+    )
+    container_paths=(
+        "/ws/ros2_ws/install/shoot_bringup/share/shoot_bringup/config/nav2_params_real.yaml"
+        "/ws/ros2_ws/install/shoot_bringup/share/shoot_bringup/config/slam_toolbox.yaml"
+        "/ws/ros2_ws/install/shoot_bringup/share/shoot_bringup/launch/real_car.launch.py"
+        "/ws/ros2_ws/install/shoot_bringup/lib/shoot_bringup/scan_box_filter.py"
+        "/ws/ros2_ws/install/abot_driver_ros2/share/abot_driver_ros2/config/driver.yaml"
+        "/ws/ros2_ws/install/abot_driver_ros2/share/abot_driver_ros2/config/hardware_ekf.yaml"
+        "/ws/ros2_ws/install/abot_driver_ros2/share/abot_driver_ros2/launch/hardware.launch.py"
+        "/ws/ros2_ws/install/shoot_control_ros2/lib/python3.12/site-packages/shoot_control_ros2/competition_node.py"
+        "/ws/ros2_ws/install/shoot_control_ros2/share/shoot_control_ros2/launch/shoot_control.launch.py"
+        "/ws/ros2_ws/install/shoot_vision_ros2/lib/shoot_vision_ros2/target_detector_node.py"
+        "/ws/ros2_ws/install/shoot_vision_ros2/lib/shoot_vision_ros2/clue_detection_node.py"
+        "/ws/ros2_ws/install/shoot_vision_ros2/share/shoot_vision_ros2/config/camera_calibration.yaml"
+    )
+    for i in "${!host_paths[@]}"; do
+        host_path="${host_paths[$i]}"
+        container_path="${container_paths[$i]}"
+        if [[ -f "$host_path" ]]; then
+            docker_args+=(-v "$host_path:$container_path:ro")
+        fi
+    done
+fi
 if [[ -n "${DISPLAY:-}" && -d /tmp/.X11-unix ]]; then
     xhost +local:docker >/dev/null 2>&1 || true
     docker_args+=(-e "DISPLAY=$DISPLAY" -v /tmp/.X11-unix:/tmp/.X11-unix)

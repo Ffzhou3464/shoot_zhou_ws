@@ -47,6 +47,8 @@ exit
 ./docker/run_real_car.sh imu-cal   # IMU 静止校准
 ```
 
+无需重建镜像即可覆盖实车仓库中的 YAML、Launch 和指定 Python 核心文件：脚本默认只读挂载这些源文件到镜像安装路径，源文件缺失时跳过；设置 `SHOOT_MOUNT_SRC=0` 可关闭覆盖。可选的 `real_maps/car_env.sh` 会在脚本启动时自动 source，可用 `export NAME=value` 固定 `SHOOT_PULSE_MS`、`TAG_SIZE`、`SHOOT_CONTROL_ARGS` 等现场参数；修改后重新运行对应子命令即可生效。
+
 运行 `./docker/run_real_car.sh slam` 即可启动建图流程；等待 `/slam_toolbox` active 后，有 `DISPLAY` 时自动启动容器内 RViz2，交互终端中以前台启动 `teleop_twist_keyboard`。退出键盘遥控或按 Ctrl+C 后会进入 cleanup，保存 `field_map.yaml` 与 `field_map.pgm` 并停止后台进程。宿主机同时存在 `DISPLAY` 和 `/tmp/.X11-unix` 时，脚本会尝试 `xhost +local:docker` 并向容器透传显示变量和 socket。主容器运行后，也可在另一终端检查并运行 RViz2：
 
 ```bash

@@ -34,13 +34,13 @@
 在实车仓库根目录使用命令行运行各模式：
 
 ```bash
-./docker/run_real_car.sh slam      # 在线建图
+./docker/run_real_car.sh slam      # 在线建图；交互终端中自动启用键盘遥控
 ./docker/run_real_car.sh start     # 完整实车流程
 ./docker/run_real_car.sh shoot     # 射击驱动测试
 ./docker/run_real_car.sh imu-cal   # IMU 静止校准
 ```
 
-在存在图形会话的宿主机上启动 `start` 或 `slam` 时，若 `DISPLAY` 已设置且 `/tmp/.X11-unix` 存在，脚本会自动向容器传递 `DISPLAY` 并挂载 X11 socket。主容器启动后，可在另一终端检查并运行 RViz2：
+只需运行 `./docker/run_real_car.sh slam`：等待 `/slam_toolbox` active 后，若宿主机有 `DISPLAY` 和 `/tmp/.X11-unix`，流程会启动容器内 RViz2；交互终端会以前台启动 `teleop_twist_keyboard`。退出键盘遥控或按 Ctrl+C 会进入统一清理并保存 `field_map.yaml` 与 `field_map.pgm`。若宿主机有图形会话，脚本会自动运行 `xhost +local:docker` 并透传 `DISPLAY` 与 X11 socket。主容器运行后，也可在另一终端检查并运行 RViz2：
 
 ```bash
 docker exec -it shoot_zhou_real_active bash -lc 'command -v rviz2 || echo NO_RVIZ2'

@@ -72,6 +72,11 @@ RUN source /opt/ros/jazzy/setup.bash && python3 -c "import cv2, cv_bridge, onnxr
 RUN source /opt/ros/jazzy/setup.bash \
  && colcon build --base-paths src --build-base build --install-base install
 
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ros-jazzy-rviz2 \
+    ros-jazzy-teleop-twist-keyboard \
+ && rm -rf /var/lib/apt/lists/*
+
 COPY docker/entrypoint.sh /usr/local/bin/shoot-zhou-entrypoint
 RUN chmod +x /usr/local/bin/shoot-zhou-entrypoint
 

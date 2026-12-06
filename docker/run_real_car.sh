@@ -201,8 +201,15 @@ launch_logged bridge ros2 run shoot_bringup web_telemetry_bridge.py
 if [[ "$mode" == slam ]]; then
     wait_for_active /slam_toolbox
     save_map_on_exit=true
-    echo "SLAM is active. Press Ctrl+C to save the map and stop all processes."
-    wait "$nav_pid"
+    if [[ -n "${DISPLAY:-}" ]] && command -v rviz2 >/dev/null 2>&1; then
+        launch_logged rviz rviz2
+    fi
+    echo "SLAM is active. Keyboard teleop runs in this terminal when available; exit it or press Ctrl+C to save the map."
+    if [[ -t 0 ]] && ros2 pkg prefix teleop_twist_keyboard >/dev/null 2>&1; then
+        ros2 run teleop_twist_keyboard teleop_twist_keyboard || true
+    else
+        wait "$nav_pid"
+    fi
 elif [[ "$mode" == start ]]; then
     wait_for_active /bt_navigator
     echo "All modules are running. Enter 1 in the foreground to start the match."
@@ -453,6 +460,7 @@ docker_args=(
     -e "CAMERA_EXPOSURE_ABSOLUTE=${CAMERA_EXPOSURE_ABSOLUTE:-}"
 )
 if [[ -n "${DISPLAY:-}" && -d /tmp/.X11-unix ]]; then
+    xhost +local:docker >/dev/null 2>&1 || true
     docker_args+=(-e "DISPLAY=$DISPLAY" -v /tmp/.X11-unix:/tmp/.X11-unix)
 fi
 pulse_socket="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"

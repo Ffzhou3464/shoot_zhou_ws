@@ -18,19 +18,19 @@ mkdir -p real_maps
 
 IMU 首次启动会在底盘静止、水平放置时自动进行 60 秒校准并持久化到 `./real_maps/imu_calibration.yaml`；后续启动读取该文件。需要重新校准时运行 `./docker/run_real_car.sh imu-cal`。各模块日志分别写到 `./real_logs/{hardware,nav,vision,control,bridge}.log`。
 
-启动前在容器 shell 内确认相机支持并选择 `640x480 MJPEG`，再锁定手动曝光：
+默认使用普通 USB 相机 V4L2 的 `640x480 YUYV @ 30fps`。实车测试中当前镜像的 `v4l2_camera` 对 MJPG 报不支持并异常退出；切回 Orbbec 可设置 `CAMERA_BACKEND=orbbec`、`CAMERA_FPS=60`。需要检查或调整 USB 相机时：
 
 ```bash
 ./docker/run_real_car.sh shell
 v4l2-ctl -d /dev/video0 --list-formats-ext
 v4l2-ctl -d /dev/video0 --list-ctrls
-v4l2-ctl -d /dev/video0 --set-fmt-video=width=640,height=480,pixelformat=MJPG
+v4l2-ctl -d /dev/video0 --set-fmt-video=width=640,height=480,pixelformat=YUYV
 exit
 ```
 
-上述 `v4l2-ctl` 曝光设置仅在 `CAMERA_BACKEND=v4l2` 且 `CAMERA_APPLY_V4L2=1` 时生效；`docker/run_real_car.sh` 会先读取 `--list-ctrls`，兼容 `auto_exposure` / `exposure_auto`、`exposure_time_absolute` / `exposure_absolute` 两组名称。当前默认相机后端为 Orbbec（`CAMERA_BACKEND=orbbec`，`ORBBEC_LAUNCH_FILE=gemini2.launch.py`，`CAMERA_FPS=60`）。控件不支持或设置失败时启动脚本会记录 `WARNING` 并继续启动视觉节点。实车地图默认保存并读取 `./real_maps/field_map.yaml`（配套 `field_map.pgm`），并确认雷达软链接 `/dev/rplidar`、底盘 `/dev/abot` 和射击器 `/dev/shoot` 存在且容器映射可见。
+上述 `v4l2-ctl` 格式与曝光设置仅在 `CAMERA_BACKEND=v4l2` 且 `CAMERA_APPLY_V4L2=1` 时由启动脚本应用；`docker/run_real_car.sh` 会先读取 `--list-ctrls`，兼容 `auto_exposure` / `exposure_auto`、`exposure_time_absolute` / `exposure_absolute` 两组名称。默认相机后端为 V4L2（`CAMERA_BACKEND=v4l2`、`CAMERA_PIXEL_FORMAT=YUYV`、`CAMERA_FPS=30`）；需要 Orbbec 时显式设置 `CAMERA_BACKEND=orbbec`、`ORBBEC_LAUNCH_FILE=gemini2.launch.py`、`CAMERA_FPS=60`。控件不支持或设置失败时启动脚本会记录 `WARNING` 并继续启动视觉节点。实车地图默认保存并读取 `./real_maps/field_map.yaml`（配套 `field_map.pgm`），并确认雷达软链接 `/dev/rplidar`、底盘 `/dev/abot` 和射击器 `/dev/shoot` 存在且容器映射可见。
 
-完整实车入口会在同一容器中启动底盘/IMU/EKF、A1 雷达、相机（默认 Orbbec，可选 V4L2）、Nav2、默认 50Hz 的视觉目标检测以及 `8766` 遥测桥；等待 `/bt_navigator` 进入 active 后，前台启动比赛控制并停在“输入 1 起跑”。在仓库根目录运行：
+完整实车入口会在同一容器中启动底盘/IMU/EKF、A1 雷达、相机（默认 V4L2 640×480 YUYV 30fps；可显式切回 Orbbec）、Nav2、默认 50Hz 的视觉目标检测以及 `8766` 遥测桥；等待 `/bt_navigator` 进入 active 后，前台启动比赛控制并停在“输入 1 起跑”。在仓库根目录运行：
 
 ```bash
 ./docker/run_real_car.sh start

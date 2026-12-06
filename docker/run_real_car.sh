@@ -452,6 +452,9 @@ docker_args=(
     -e "CAMERA_EXPOSURE_AUTO=${CAMERA_EXPOSURE_AUTO:-}"
     -e "CAMERA_EXPOSURE_ABSOLUTE=${CAMERA_EXPOSURE_ABSOLUTE:-}"
 )
+if [[ -n "${DISPLAY:-}" && -d /tmp/.X11-unix ]]; then
+    docker_args+=(-e "DISPLAY=$DISPLAY" -v /tmp/.X11-unix:/tmp/.X11-unix)
+fi
 pulse_socket="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 pulse_socket="$pulse_socket/pulse/native"
 if [[ -S "$pulse_socket" ]]; then

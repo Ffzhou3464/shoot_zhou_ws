@@ -36,7 +36,25 @@ exit
 ./docker/run_real_car.sh start
 ```
 
-宿主机安装系统包 `sudo apt-get install -y python3-pyqt5 python3-numpy`（兼容 Ubuntu 18.04 系统 Python 3.6），再运行 `./install_desktop_shortcut.sh`。桌面端已统一为单窗四页签工作台（一键跑全程 / 一键建图 / IMU 校准 / 射击测试），同时保留四个快捷入口与 `./启动实车控制台.sh [race|slam|shoot|imu]` CLI 参数。建图页内置全向遥控与 50 Hz PID/斜坡 CSV 录制下载，射击页提供 Orbbec 视觉设置与中心准星，IMU 页提供 60 秒进度与实时波形。程序启动时会检查 `docker info` 权限；无权限时顶部显示红色提示。各按钮仍调用现有 `docker/run_real_car.sh`，遥测桥监听 `8766`。桌面控制台 `--mode shoot` 提供“视觉设置”面板，保存到 `real_maps/vision_settings.json`，并供 race/slam 模式使用。射击界面当前控件值用于本次启动；其他相机模式使用保存值，显式环境变量优先于保存值。`real_maps/` 内运行时文件不进入 Git。
+## 实车命令行运行与 RViz2
+
+实车仅通过命令行脚本启动各模式：
+
+```bash
+./docker/run_real_car.sh slam      # 在线建图
+./docker/run_real_car.sh start     # 完整实车流程
+./docker/run_real_car.sh shoot     # 射击驱动测试
+./docker/run_real_car.sh imu-cal   # IMU 静止校准
+```
+
+当宿主机有图形会话且同时满足 `DISPLAY` 已设置、`/tmp/.X11-unix` 存在时，启动脚本会自动将 `DISPLAY` 和 X11 socket 透传给容器。主容器运行后，在另一终端检查并运行 RViz2：
+
+```bash
+docker exec -it shoot_zhou_real_active bash -lc 'command -v rviz2 || echo NO_RVIZ2'
+docker exec -it shoot_zhou_real_active bash -lc 'rviz2'
+```
+
+若检查为 `NO_RVIZ2`，当前镜像没有 RViz2 可执行文件；本说明不要求在实车宿主机安装桌面依赖。地图和 IMU 标定保存在 `real_maps/`，日志保存在 `real_logs/`。
 
 FastDDS 配置 `ros2_ws/src/shoot_bringup/config/fastdds_local_shm.xml` 将 UDP 接口白名单限制到 `127.0.0.1`，节点间通信使用本机共享内存；此配置不用于跨主机 ROS 2 DDS 通信。`slam` 模式直接启动 `slam_toolbox/launch/online_async_launch.py`，不启动 Nav2 规划与控制器。
 

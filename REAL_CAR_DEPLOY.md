@@ -21,26 +21,33 @@
 
 
 
-## 热点、SSH/VNC 与无显示器部署
+## 网络与无显示器部署
 
-- 远程操作统一使用有线网或同一稳定热点入口；SSH 和 VNC 使用同一台机器人地址，先确认 SSH 链路，再启动长时间建图或遥测。
-- 无显示器部署不需要启动 RViz；保持 VNC 虚拟桌面分辨率固定，网络切换后先确认 SSH 仍连通，再刷新 VNC。遥测桥仅在活跃图像源上编码 JPEG，地图通过 map_version 协商减少重复传输。
+- 远程命令行操作统一使用有线网或同一稳定热点入口；先确认 SSH 链路，再启动长时间建图或遥测。
+- 无显示器部署可不启动 RViz；遥测桥仅在活跃图像源上编码 JPEG，地图通过 map_version 协商减少重复传输。
 - fastdds_local_shm.xml 的 UDP 白名单限制为 loopback，ROS 2 节点间数据应走本机共享内存；不要把此配置用于跨主机 ROS 2 通信。
 - 默认摄像头处理频率为 50 Hz（`TARGET_RATE=50.0`）；相机默认使用普通 USB 相机 V4L2（`CAMERA_BACKEND=v4l2`、`CAMERA_PIXEL_FORMAT=YUYV`、`CAMERA_FPS=30`）。实测 640×480 YUYV 约 29.5–29.9 Hz；当前镜像的 `v4l2_camera` 对 MJPG 报不支持并异常退出。切回 Orbbec 时设置 `CAMERA_BACKEND=orbbec`、`ORBBEC_LAUNCH_FILE=gemini2.launch.py`、`CAMERA_FPS=60`。其他参数可设置 `VIDEO_DEVICE`、`TARGET_RATE`、`TAG_SIZE` 后由 `docker/run_real_car.sh` 透传。
 - 可选 `CAMERA_APPLY_V4L2=1` 会用 v4l2-ctl 设置 640×480，像素格式跟随 `CAMERA_PIXEL_FORMAT`（默认 YUYV）。曝光自动模式与绝对曝光值需按摄像头实际支持的 controls 显式设置 CAMERA_EXPOSURE_AUTO / CAMERA_EXPOSURE_ABSOLUTE；未设置时保留摄像头当前曝光。启动脚本会先读取 controls，兼容 auto_exposure / exposure_auto 与 exposure_time_absolute / exposure_absolute；设备不支持或设置失败时记录 WARNING 并继续启动视觉栈。
-- 统一工作台的射击测试页（`real_car_desktop_ui.py --mode shoot`）保留 Orbbec 精简视觉设置（`TAG_SIZE`、`TARGET_RATE`、准星偏移）并原子保存到 `real_maps/vision_settings.json`，供 race/slam 模式复用。race/slam 启动时显式环境变量优先于 JSON，再回退到代码默认值；shoot 启动时当前面板值优先，面板初值按显式环境变量、JSON、代码默认值的顺序读取。
 
-## Windows 远程直控（Ubuntu 18.04/Melodic 实车主机）
+## 命令行运行与容器内 RViz2
 
-ROS 2 Jazzy 与视觉依赖运行在 `shoot_zhou_real:jazzy` Docker 镜像内。Ubuntu 实车主机只需可用的 SSH 服务、Docker、仓库脚本及现有设备权限，不安装 Python 3、PyQt5 或 `v4l-utils`。Windows 11 桌面端使用 OpenSSH 密钥连接：先把 Windows 公钥加入远端 `~/.ssh/authorized_keys`，并确认 `ssh -o BatchMode=yes <用户>@<实车IP> hostname` 成功。
+在实车仓库根目录使用命令行运行各模式：
 
-在 Windows 仓库目录用 Python 3.9+ 执行：
-
-```powershell
-.\install_windows_shortcuts.ps1 -Remote abot@192.168.137.50
+```bash
+./docker/run_real_car.sh slam      # 在线建图
+./docker/run_real_car.sh start     # 完整实车流程
+./docker/run_real_car.sh shoot     # 射击驱动测试
+./docker/run_real_car.sh imu-cal   # IMU 静止校准
 ```
 
-脚本创建 `.win_ui_venv`、写入被 Git 忽略的 `remote_car.json`，并在桌面生成全程、建图、射击和 IMU 校准快捷方式。默认远端目录为 `~/shoot_zhou_ws_ros2`；仓库路径不同时传 `-RemoteDir`，端口和私钥可传 `-SshPort`、`-SshKey`。窗口通过单条持久 SSH 状态流读取设备状态和 `real_logs/` 增量日志，视频及遥测使用本机回环端口转发。修改 `remote_car.json` 中的远端 IP 后，快捷方式会直接读取新配置。
+在存在图形会话的宿主机上启动 `start` 或 `slam` 时，若 `DISPLAY` 已设置且 `/tmp/.X11-unix` 存在，脚本会自动向容器传递 `DISPLAY` 并挂载 X11 socket。主容器启动后，可在另一终端检查并运行 RViz2：
+
+```bash
+docker exec -it shoot_zhou_real_active bash -lc 'command -v rviz2 || echo NO_RVIZ2'
+docker exec -it shoot_zhou_real_active bash -lc 'rviz2'
+```
+
+若镜像内没有 `rviz2`，检查命令会输出 `NO_RVIZ2`；X11 透传本身不负责安装 RViz2。
 
 ## ArUco 尺度与地图原点参数
 

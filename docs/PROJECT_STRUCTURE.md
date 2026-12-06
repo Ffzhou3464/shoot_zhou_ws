@@ -12,14 +12,6 @@ shoot_zhou_ws/
 ├── .gitignore
 ├── .dockerignore
 ├── run_sim.sh
-├── real_car_desktop_ui.py
-├── remote_car_control.py
-├── install_desktop_shortcut.sh
-├── install_windows_shortcuts.ps1
-├── 启动实车控制台.sh
-├── icons/
-│   ├── shootcar-console.svg
-│   └── shootcar-console.ico
 ├── docs/
 │   ├── PROJECT_STRUCTURE.md
 │   ├── SIMULATION_JAZZY.md
@@ -39,7 +31,7 @@ shoot_zhou_ws/
     └── src/  # ROS 2 Jazzy packages; existing source layout is unchanged
 ```
 
-`real_maps/.gitkeep` 让空目录随仓库克隆。现场生成的地图、标定文件与 `vision_settings.json` 均由 `.gitignore` 排除；离线镜像包也不纳入 Git。
+`real_maps/.gitkeep` 让空目录随仓库克隆。现场生成的地图与标定文件由 `.gitignore` 排除；离线镜像包也不纳入 Git。
 
 ## ROS 2 包职责
 
@@ -66,12 +58,10 @@ shoot_zhou_ws/
 
 - `docker/Dockerfile.real`：目标平台 `linux/amd64`；安装 ROS Jazzy 导航、驱动、视觉依赖，优先安装 apt 的 `ros-jazzy-rplidar-ros`（ROS 包名 `rplidar_ros`），若不可用则构建 Slamtec 官方 `sllidar_ros2`；复制 `ros2_ws/src` 并执行非软链全量 `colcon build`，预缓存 RapidOCR 模型。
 - `docker/entrypoint.sh`：source ROS Jazzy 与 overlay，并设置 `FASTRTPS_DEFAULT_PROFILES_FILE`。
-- `docker/run_real_car.sh`：host 网络/IPC、设备访问、地图和日志挂载；`start` 启动实车导航/视觉并等待比赛输入，目标视觉默认 `15Hz`；`slam` 在线建图并在 Ctrl+C 保存地图，`imu-cal` 执行强制校准，`shoot` 独立测试射击串口；日志按模块存于 `real_logs/`。启动曝光前读取 V4L2 controls，兼容 `auto_exposure` / `exposure_auto` 与 `exposure_time_absolute` / `exposure_absolute`，不支持或设置失败时记录告警并继续启动。
-- `shoot_bringup/scripts/web_telemetry_bridge.py`：8766 端口提供地图、扫描、路径、TF 位姿 JSON 和优先目标检测图像的 MJPEG 流。`real_car_desktop_ui.py` 是 PyQt5 原生桌面控制台，使用 `--mode race|slam|shoot|imu` 展示比赛、建图、射击或 IMU 校准界面；`shoot` 模式提供相机设备、TAG_SIZE、TARGET_RATE、V4L2 曝光和准星设置，保存到 `real_maps/vision_settings.json`，供 race/slam 模式复用。
+- `docker/run_real_car.sh`：host 网络/IPC、设备访问、地图和日志挂载；支持 `slam`、`start`、`shoot`、`imu-cal` 等命令行子命令。宿主机存在 `DISPLAY` 与 `/tmp/.X11-unix` 时自动透传 X11；默认相机为 V4L2、YUYV、30fps；日志按模块存于 `real_logs/`。
+- `shoot_bringup/scripts/web_telemetry_bridge.py`：8766 端口提供地图、扫描、路径、TF 位姿 JSON 和优先目标检测图像的 MJPEG 遥测流。
 - `run_sim.sh`：本地一键仿真，默认无头，传入 `gui` 显示 Gazebo；等待 Nav2 active 后前台等待比赛输入，Ctrl+C 清理启动进程。
-- `启动实车控制台.sh`：使用系统 `/usr/bin/python3` 启动默认 race 原生 Qt 界面，也可追加 `slam`、`shoot` 或 `imu`。首次运行 `./install_desktop_shortcut.sh` 会在 Linux 桌面和应用菜单创建四种模式快捷方式；本机 Linux 模式依赖 apt 包 `python3-pyqt5`，各模式按钮通过 PTY 调用现有 `docker/run_real_car.sh`。
-- `remote_car_control.py`：Windows/跨平台 OpenSSH 参数、远端 Bash 路径引用、状态与日志流、隧道和视觉设置读写线程；远端命令只依赖 Bash、GNU coreutils 与 Docker。`install_windows_shortcuts.ps1` 为 Windows Python 3.9+ 创建桌面虚拟环境、`remote_car.json` 和四个 `.lnk`；实车主机无需 Python 3、PyQt5 或 `v4l-utils`。`icons/shootcar-console.ico` 为 Windows 快捷方式图标。
-- `docker/README_DOCKER.md`：镜像构建、相机固定曝光、Docker 子命令及原生桌面控制台安装/运行说明。
+- `docker/README_DOCKER.md`：镜像构建、相机参数、命令行子命令及容器内 RViz2 的 X11 透传说明。
 
 离线镜像包导入与运行（假设仓库和镜像包已复制到实车主机）：
 
@@ -87,7 +77,7 @@ v4l2-ctl -d /dev/video0 --set-fmt-video=width=640,height=480,pixelformat=MJPG
 v4l2-ctl -d /dev/video0 --list-ctrls
 ```
 
-查看相机实际曝光控件名；启动脚本和射击 UI 会自动兼容新旧别名。UI“实时应用曝光”或命令行设置时应使用 `--list-ctrls` 输出的控件名。若 `real_maps/field_map.yaml` 存在则自动加载，否则提示并回退包内默认地图：
+查看相机实际曝光控件名；启动脚本会兼容新旧控件别名；命令行设置时应使用 `--list-ctrls` 输出的控件名。若 `real_maps/field_map.yaml` 存在则自动加载，否则提示并回退包内默认地图：
 
 ```bash
 ./docker/run_real_car.sh start
@@ -106,7 +96,7 @@ v4l2-ctl -d /dev/video0 --list-ctrls
 ./docker/run_real_car.sh shoot /dev/ttyUSB1 9600
 ```
 
-IMU 首次自动静止校准 60 秒并保存到 `real_maps/imu_calibration.yaml`；强制重新校准使用 `./docker/run_real_car.sh imu-cal`。实车原生桌面控制台安装系统 `python3-pyqt5` 后运行 `./install_desktop_shortcut.sh`，可从桌面选择比赛、建图、射击或 IMU 校准专用入口；遥测/视频接口使用 `8766` 端口。
+IMU 首次自动静止校准 60 秒并保存到 `real_maps/imu_calibration.yaml`；强制重新校准使用 `./docker/run_real_car.sh imu-cal`。实车模式通过 `./docker/run_real_car.sh slam|start|shoot|imu-cal` 命令行运行。容器启动时自动透传可用的 X11 显示；在主容器内可检查并运行 `rviz2`。
 
 驱动就绪后按回车或输入 `1` 发射，输入 `q` 退出。
 

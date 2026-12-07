@@ -308,6 +308,8 @@ class TargetDetector(Node):
         self.ring_template = cv2.imread(str(share / "templates" / "52.png"), cv2.IMREAD_GRAYSCALE)
         if self.ring_template is None:
             raise FileNotFoundError("Installed grayscale ring target template 52.png is missing")
+        if not self.simulation_mode and self.ring_template.shape == (133, 141):
+            self.ring_template = self.ring_template[24:104, 33:113].copy()
         texture_path = Path(get_package_share_directory("shoot_bringup")) / "models/shoot_ring_target/materials/textures/ring_target.png"
         simulated = cv2.imread(str(texture_path), cv2.IMREAD_GRAYSCALE)
         if simulated is None:
@@ -569,6 +571,7 @@ class TargetDetector(Node):
         return marker
 
     def _ring_detection(self, gray, image):
+        aim_u, aim_v = self._aim_center()
         match_scale = 0.5
         search_image = cv2.resize(
             gray,
@@ -626,12 +629,11 @@ class TargetDetector(Node):
                     reason = "distance>max"
                 else:
                     reason = "accepted"
-                    hough_valid.append((yellow_count, -abs(px-self.cx), px, py, radius, distance))
+                    hough_valid.append((yellow_count, -abs(px - aim_u), px, py, radius, distance))
                 hough_details.append(
                     "r={:.1f}:yellow={}:d={:.2f}:{}".format(radius, yellow_count, distance, reason)
                 )
 
-        aim_u, aim_v = self._aim_center()
         result = None
         method = "none"
         if use_template:

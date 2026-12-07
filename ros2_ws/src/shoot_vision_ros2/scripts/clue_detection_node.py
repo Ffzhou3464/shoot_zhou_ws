@@ -44,7 +44,11 @@ class ClueDetectionNode(Node):
         share = Path(get_package_share_directory("shoot_vision_ros2"))
         self.declare_parameter("image_topic", "/camera/image_raw")
         self.declare_parameter("camera_info_topic", "/camera/camera_info")
-        self.declare_parameter("undistort_image", True)
+        use_sim_time = bool(self.get_parameter("use_sim_time").value)
+        env_undistort = os.environ.get("CAMERA_UNDISTORT", "0").strip().lower() in (
+            "1", "true", "yes", "on"
+        )
+        self.declare_parameter("undistort_image", True if use_sim_time else env_undistort)
         self.declare_parameter("fruit_model_path", str(share / "models" / "fruit_cls.onnx"))
         self.declare_parameter("confidence_threshold", 0.90)
         self.declare_parameter("api_timeout", 3.0)

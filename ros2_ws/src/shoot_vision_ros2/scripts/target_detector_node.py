@@ -137,7 +137,11 @@ class TargetDetector(Node):
         self.declare_parameter("illumination_grid_size", 8)
         self.declare_parameter("illumination_target_luma", 128.0)
         self.declare_parameter("simulation_mode", False)
-        self.declare_parameter("undistort_image", True)
+        self.simulation_mode = bool(self.get_parameter("simulation_mode").value)
+        env_undistort = os.environ.get("CAMERA_UNDISTORT", "0").strip().lower() in (
+            "1", "true", "yes", "on"
+        )
+        self.declare_parameter("undistort_image", True if self.simulation_mode else env_undistort)
         self.declare_parameter(
             "aruco_dict_mode",
             os.environ.get("ARUCO_DICT_MODE", "alvar_5x5").strip().lower(),
@@ -212,7 +216,6 @@ class TargetDetector(Node):
         self.camera_frame = str(self.get_parameter("camera_frame").value)
         self.camera_info_topic = str(self.get_parameter("camera_info_topic").value)
         self.camera_info_received = False
-        self.simulation_mode = bool(self.get_parameter("simulation_mode").value)
         raw_dict_mode = str(self.get_parameter("aruco_dict_mode").value).strip().lower()
         if raw_dict_mode not in ("alvar_5x5", "aruco_4x4"):
             raise ValueError("aruco_dict_mode must be 'alvar_5x5' or 'aruco_4x4'")
@@ -284,9 +287,9 @@ class TargetDetector(Node):
         )
         self.create_subscription(UInt8, "/shoot_sim/target_id", self.target_callback, 10)
         self.get_logger().info(
-            "Target detector ready: dict_mode={}, IDs 1..8, tag_size={:.8f}m, "
+            "Target detector ready: dict_mode={}, undistort={}, IDs 1..8, tag_size={:.8f}m, "
             "pose_mode={} fixed_target_distance={:.3f}m, and 52.png ring template".format(
-                self.aruco_dict_mode, self.tag_size, self.aruco_pose_mode, self.fixed_target_distance
+                self.aruco_dict_mode, self.undistort_image, self.tag_size, self.aruco_pose_mode, self.fixed_target_distance
             )
         )
 

@@ -134,6 +134,12 @@ def generate_launch_description():
                     "max_x": 0.29,
                     "min_y": -0.285,
                     "max_y": 0.252,
+                    "min_cluster_size": 5,
+                    # Narrow rear-center wire strip so global max_x does not clip starting-zone back wall.
+                    "extra_min_x": 0.28,
+                    "extra_max_x": 0.49,
+                    "extra_min_y": -0.065,
+                    "extra_max_y": 0.045,
                 }],
             ),
         ]

@@ -80,6 +80,7 @@ def filter_scan(
     filter_speckles=True,
     speckle_max_gap=0.05,
     min_cluster_size=2,
+    extra_boxes=None,
 ):
     """Return a copy with robot-body returns and small isolated edge burrs removed."""
     ranges = np.asarray(scan.ranges, dtype=np.float64)
@@ -104,6 +105,13 @@ def filter_scan(
         & (y >= min_y)
         & (y <= max_y)
     )
+    for box_min_x, box_max_x, box_min_y, box_max_y in (extra_boxes or ()):
+        inside |= (
+            (x >= box_min_x)
+            & (x <= box_max_x)
+            & (y >= box_min_y)
+            & (y <= box_max_y)
+        )
     filtered_ranges[indices[inside]] = float('nan')
 
     if filter_speckles and filtered_ranges.size >= 3 and speckle_max_gap > 0.0:
@@ -135,6 +143,15 @@ class ScanBoxFilter(Node):
         self.filter_speckles = bool(self.declare_parameter('filter_speckles', True).value)
         self.speckle_max_gap = float(self.declare_parameter('speckle_max_gap', 0.05).value)
         self.min_cluster_size = int(self.declare_parameter('min_cluster_size', 2).value)
+        extra_min_x = float(self.declare_parameter('extra_min_x', 1.0).value)
+        extra_max_x = float(self.declare_parameter('extra_max_x', -1.0).value)
+        extra_min_y = float(self.declare_parameter('extra_min_y', 1.0).value)
+        extra_max_y = float(self.declare_parameter('extra_max_y', -1.0).value)
+        self.extra_boxes = (
+            [(extra_min_x, extra_max_x, extra_min_y, extra_max_y)]
+            if extra_min_x <= extra_max_x and extra_min_y <= extra_max_y
+            else []
+        )
         # RELIABLE serves all BEST_EFFORT SLAM/Nav2 subscribers and default RELIABLE tools over local SHM.
         output_qos = QoSProfile(
             depth=10,
@@ -164,6 +181,7 @@ class ScanBoxFilter(Node):
                 filter_speckles=self.filter_speckles,
                 speckle_max_gap=self.speckle_max_gap,
                 min_cluster_size=self.min_cluster_size,
+                extra_boxes=self.extra_boxes,
             )
         )
 

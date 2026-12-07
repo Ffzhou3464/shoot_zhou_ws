@@ -84,6 +84,7 @@ class OpenCVUVCCameraNode(Node):
         self.declare_parameter("width", 640)
         self.declare_parameter("height", 480)
         self.declare_parameter("fps", 60)
+        self.declare_parameter("buffer_size", 4)
         self.declare_parameter("frame_id", "camera_optical_frame")
         self.declare_parameter("camera_info_file", "")
         self.declare_parameter("image_topic", "/camera/image_raw")
@@ -96,8 +97,9 @@ class OpenCVUVCCameraNode(Node):
         self.width = int(self.get_parameter("width").value)
         self.height = int(self.get_parameter("height").value)
         self.fps = int(self.get_parameter("fps").value)
-        if self.width <= 0 or self.height <= 0 or self.fps <= 0:
-            raise ValueError("width, height, and fps must be positive")
+        self.buffer_size = int(self.get_parameter("buffer_size").value)
+        if self.width <= 0 or self.height <= 0 or self.fps <= 0 or self.buffer_size <= 0:
+            raise ValueError("width, height, fps, and buffer_size must be positive")
         self.frame_id = str(self.get_parameter("frame_id").value).strip() or "camera_optical_frame"
         camera_info_file = str(self.get_parameter("camera_info_file").value).strip()
         image_topic = str(self.get_parameter("image_topic").value).strip() or "/camera/image_raw"
@@ -113,7 +115,7 @@ class OpenCVUVCCameraNode(Node):
         self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, float(self.width))
         self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, float(self.height))
         self.cap.set(cv2.CAP_PROP_FPS, float(self.fps))
-        self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1.0)
+        self.cap.set(cv2.CAP_PROP_BUFFERSIZE, float(self.buffer_size))
 
         actual_fourcc = decode_fourcc(self.cap.get(cv2.CAP_PROP_FOURCC))
         actual_width = int(round(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH))) or self.width

@@ -20,7 +20,63 @@ from visualization_msgs.msg import Marker, MarkerArray
 from illumination import preprocess_illumination
 
 
-def make_aruco_parameters(fast=False):
+def _hamming_enc_block_8(data4):
+    block = [False] * 8
+    data_idx = 0
+    for pos in range(1, 9):
+        if pos in (1, 2, 4, 8):
+            continue
+        bit = bool(data4[data_idx])
+        data_idx += 1
+        block[pos - 1] = bit
+        if bit:
+            for parity in (1, 2, 4):
+                if pos & parity:
+                    block[parity - 1] = not block[parity - 1]
+    overall = False
+    for pos in range(7):
+        if block[pos]:
+            overall = not overall
+    block[7] = overall
+    return block
+
+
+def alvar_encode_5x5(marker_id):
+    marker_id = int(marker_id)
+    if not 0 <= marker_id <= 255:
+        raise ValueError("alvar 5x5 numeric marker_id must be in 0..255")
+    data8 = [bool((marker_id >> shift) & 1) for shift in range(7, -1, -1)]
+    encoded = _hamming_enc_block_8(data8[:4]) + _hamming_enc_block_8(data8[4:])
+    bits = np.ones((5, 5), dtype=np.uint8)
+    bit_idx = 0
+    for j in range(5):
+        for i in range(5):
+            if j == 2:
+                if i % 2:
+                    bits[j, i] = 0
+            elif i == 2 and j < 2:
+                bits[j, i] = 0
+            elif i == 2 and j > 2:
+                bits[j, i] = 1
+            else:
+                if encoded[bit_idx]:
+                    bits[j, i] = 0
+                bit_idx += 1
+    return bits
+
+
+def make_alvar_5x5_dictionary(num_ids=16):
+    if int(num_ids) <= 0 or int(num_ids) > 256:
+        raise ValueError("num_ids must be in 1..256")
+    byte_rows = [
+        cv2.aruco.Dictionary.getByteListFromBits(alvar_encode_5x5(marker_id))
+        for marker_id in range(int(num_ids))
+    ]
+    bytes_list = np.vstack(byte_rows)
+    return cv2.aruco.Dictionary(bytes_list, 5, 1)
+
+
+def make_aruco_parameters(fast=False, border_bits=1):
     parameters = cv2.aruco.DetectorParameters()
     parameters.adaptiveThreshWinSizeMin = 5
     parameters.adaptiveThreshWinSizeMax = 21 if fast else 31
@@ -32,6 +88,7 @@ def make_aruco_parameters(fast=False):
     parameters.cornerRefinementWinSize = 3 if fast else 5
     parameters.cornerRefinementMaxIterations = 15 if fast else 30
     parameters.cornerRefinementMinAccuracy = 0.1
+    parameters.markerBorderBits = int(border_bits)
     return parameters
 
 
@@ -81,6 +138,10 @@ class TargetDetector(Node):
         self.declare_parameter("illumination_target_luma", 128.0)
         self.declare_parameter("simulation_mode", False)
         self.declare_parameter("undistort_image", True)
+        self.declare_parameter(
+            "aruco_dict_mode",
+            os.environ.get("ARUCO_DICT_MODE", "alvar_5x5").strip().lower(),
+        )
         self.declare_parameter(
             "aruco_pose_mode",
             os.environ.get("ARUCO_POSE_MODE", "fixed_distance").strip().lower(),
@@ -152,6 +213,10 @@ class TargetDetector(Node):
         self.camera_info_topic = str(self.get_parameter("camera_info_topic").value)
         self.camera_info_received = False
         self.simulation_mode = bool(self.get_parameter("simulation_mode").value)
+        raw_dict_mode = str(self.get_parameter("aruco_dict_mode").value).strip().lower()
+        if raw_dict_mode not in ("alvar_5x5", "aruco_4x4"):
+            raise ValueError("aruco_dict_mode must be 'alvar_5x5' or 'aruco_4x4'")
+        self.aruco_dict_mode = "aruco_4x4" if self.simulation_mode else raw_dict_mode
         self.undistort_image = bool(self.get_parameter("undistort_image").value)
         self.raw_camera_matrix = self.camera_matrix.copy()
         self.raw_distortion = self.distortion.copy()
@@ -159,8 +224,14 @@ class TargetDetector(Node):
         self.undistort_map1 = None
         self.undistort_map2 = None
         self.active_target_id = 255 if self.simulation_mode else None
-        self.dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
-        self.detector_parameters = make_aruco_parameters(fast=not self.simulation_mode)
+        if self.aruco_dict_mode == "alvar_5x5":
+            self.dictionary = make_alvar_5x5_dictionary(16)
+            self.detector_parameters = make_aruco_parameters(fast=True, border_bits=2)
+        else:
+            self.dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
+            self.detector_parameters = make_aruco_parameters(
+                fast=not self.simulation_mode, border_bits=1
+            )
         self.aruco_detector = cv2.aruco.ArucoDetector(
             self.dictionary, self.detector_parameters
         )
@@ -213,9 +284,9 @@ class TargetDetector(Node):
         )
         self.create_subscription(UInt8, "/shoot_sim/target_id", self.target_callback, 10)
         self.get_logger().info(
-            "Target detector ready: ArUco 4x4 IDs 1..8, tag_size={:.8f}m, "
+            "Target detector ready: dict_mode={}, IDs 1..8, tag_size={:.8f}m, "
             "pose_mode={} fixed_target_distance={:.3f}m, and 52.png ring template".format(
-                self.tag_size, self.aruco_pose_mode, self.fixed_target_distance
+                self.aruco_dict_mode, self.tag_size, self.aruco_pose_mode, self.fixed_target_distance
             )
         )
 

@@ -174,6 +174,25 @@ def generate_launch_description():
                     }.items(),
                 ),
             ])]
+        if backend == "opencv_uvc":
+            pixel_format = (
+                LaunchConfiguration("camera_pixel_format").perform(context).strip().upper()
+                or "MJPG"
+            )
+            return [Node(
+                package="shoot_vision_ros2",
+                executable="opencv_uvc_camera_node.py",
+                name="opencv_uvc_camera",
+                output="screen",
+                parameters=[{
+                    "video_device": LaunchConfiguration("video_device").perform(context),
+                    "pixel_format": pixel_format,
+                    "width": 640,
+                    "height": 480,
+                    "fps": fps if fps > 0 else 60,
+                    "camera_info_file": str(camera_calibration_path),
+                }],
+            )]
         params = {
             "video_device": LaunchConfiguration("video_device").perform(context),
             "image_size": [640, 480],
@@ -227,9 +246,9 @@ def generate_launch_description():
         DeclareLaunchArgument("lidar_frame", default_value="laser_link"),
         DeclareLaunchArgument("use_camera", default_value="true"),
         DeclareLaunchArgument("video_device", default_value="/dev/video0"),
-        DeclareLaunchArgument("camera_backend", default_value="orbbec"),
+        DeclareLaunchArgument("camera_backend", default_value="opencv_uvc"),
         DeclareLaunchArgument("orbbec_launch_file", default_value="gemini2.launch.py"),
-        DeclareLaunchArgument("camera_pixel_format", default_value="YUYV"),
+        DeclareLaunchArgument("camera_pixel_format", default_value="MJPG"),
         DeclareLaunchArgument("camera_fps", default_value="60"),
         DeclareLaunchArgument("use_slam", default_value="false"),
         DeclareLaunchArgument("target_processing_rate", default_value="50.0"),

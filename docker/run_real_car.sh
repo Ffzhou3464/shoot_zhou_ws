@@ -86,8 +86,8 @@ configure_camera() {
     [[ "${CAMERA_APPLY_V4L2:-0}" == 1 ]] || return 0
     local device="${VIDEO_DEVICE:-/dev/video0}"
     [[ -e "$device" ]] || { echo "WARNING: camera device $device is unavailable; skipping V4L2 setup."; return 0; }
-    if ! v4l2-ctl -d "$device" --set-fmt-video=width=640,height=480,pixelformat=${CAMERA_PIXEL_FORMAT:-YUYV}; then
-        echo "WARNING: could not set 640x480 ${CAMERA_PIXEL_FORMAT:-YUYV} on $device; continuing camera startup."
+    if ! v4l2-ctl -d "$device" --set-fmt-video=width=640,height=480,pixelformat=${CAMERA_PIXEL_FORMAT:-MJPG}; then
+        echo "WARNING: could not set 640x480 ${CAMERA_PIXEL_FORMAT:-MJPG} on $device; continuing camera startup."
     fi
     local control_listing auto_control="" absolute_control=""
     if ! control_listing="$(v4l2-ctl -d "$device" --list-ctrls 2>&1)"; then
@@ -182,9 +182,9 @@ nav_args=(ros2 launch shoot_bringup real_car.launch.py \
     "serial_baudrate:=${LIDAR_BAUDRATE:-1000000}" \
     "scan_mode:=${LIDAR_SCAN_MODE-DenseBoost}" \
     "scan_frequency:=${LIDAR_SCAN_FREQUENCY:-10.0}" \
-    "camera_backend:=${CAMERA_BACKEND:-orbbec}" \
+    "camera_backend:=${CAMERA_BACKEND:-opencv_uvc}" \
     "orbbec_launch_file:=${ORBBEC_LAUNCH_FILE:-gemini2.launch.py}" \
-    "camera_pixel_format:=${CAMERA_PIXEL_FORMAT:-YUYV}" \
+    "camera_pixel_format:=${CAMERA_PIXEL_FORMAT:-MJPG}" \
     "camera_fps:=${CAMERA_FPS:-60}" \
     "target_tag_size:=${TAG_SIZE:-0.07}" \
     "target_processing_rate:=${TARGET_RATE:-60.0}")
@@ -197,9 +197,9 @@ launch_logged vision ros2 launch shoot_bringup real_car.launch.py \
     use_hardware:=false use_navigation:=false use_lidar:=false \
     use_camera:=true use_vision:=true use_slam:=false \
     "video_device:=${VIDEO_DEVICE:-/dev/video0}" \
-    "camera_backend:=${CAMERA_BACKEND:-orbbec}" \
+    "camera_backend:=${CAMERA_BACKEND:-opencv_uvc}" \
     "orbbec_launch_file:=${ORBBEC_LAUNCH_FILE:-gemini2.launch.py}" \
-    "camera_pixel_format:=${CAMERA_PIXEL_FORMAT:-YUYV}" \
+    "camera_pixel_format:=${CAMERA_PIXEL_FORMAT:-MJPG}" \
     "camera_fps:=${CAMERA_FPS:-60}" \
     "target_tag_size:=${TAG_SIZE:-0.07}" \
     "target_processing_rate:=${TARGET_RATE:-60.0}"
@@ -350,8 +350,8 @@ configure_camera() {
     [[ "${CAMERA_APPLY_V4L2:-0}" == 1 ]] || return 0
     local device="${VIDEO_DEVICE:-/dev/video0}"
     [[ -e "$device" ]] || { echo "WARNING: camera device $device is unavailable; skipping V4L2 setup."; return 0; }
-    if ! v4l2-ctl -d "$device" --set-fmt-video=width=640,height=480,pixelformat=${CAMERA_PIXEL_FORMAT:-YUYV}; then
-        echo "WARNING: could not set 640x480 ${CAMERA_PIXEL_FORMAT:-YUYV} on $device; continuing camera startup."
+    if ! v4l2-ctl -d "$device" --set-fmt-video=width=640,height=480,pixelformat=${CAMERA_PIXEL_FORMAT:-MJPG}; then
+        echo "WARNING: could not set 640x480 ${CAMERA_PIXEL_FORMAT:-MJPG} on $device; continuing camera startup."
     fi
     local control_listing auto_control="" absolute_control=""
     if ! control_listing="$(v4l2-ctl -d "$device" --list-ctrls 2>&1)"; then
@@ -389,9 +389,9 @@ configure_camera() {
         fi
     fi
 }
-if [[ "${CAMERA_BACKEND:-orbbec}" == "orbbec" || -e "${VIDEO_DEVICE:-/dev/video0}" ]]; then
-  if [[ "${CAMERA_BACKEND:-orbbec}" != "orbbec" ]]; then configure_camera; fi
-  setsid ros2 launch shoot_bringup real_car.launch.py use_hardware:=false use_navigation:=false use_lidar:=false use_camera:=true use_vision:=true use_slam:=false video_device:="${VIDEO_DEVICE:-/dev/video0}" camera_backend:="${CAMERA_BACKEND:-orbbec}" orbbec_launch_file:="${ORBBEC_LAUNCH_FILE:-gemini2.launch.py}" camera_pixel_format:="${CAMERA_PIXEL_FORMAT:-YUYV}" camera_fps:="${CAMERA_FPS:-60}" target_tag_size:="${TAG_SIZE:-0.07}" target_processing_rate:="${TARGET_RATE:-60.0}" >>/ws/real_logs/vision.log 2>&1 &
+if [[ "${CAMERA_BACKEND:-opencv_uvc}" == "orbbec" || -e "${VIDEO_DEVICE:-/dev/video0}" ]]; then
+  if [[ "${CAMERA_BACKEND:-opencv_uvc}" != "orbbec" ]]; then configure_camera; fi
+  setsid ros2 launch shoot_bringup real_car.launch.py use_hardware:=false use_navigation:=false use_lidar:=false use_camera:=true use_vision:=true use_slam:=false video_device:="${VIDEO_DEVICE:-/dev/video0}" camera_backend:="${CAMERA_BACKEND:-opencv_uvc}" orbbec_launch_file:="${ORBBEC_LAUNCH_FILE:-gemini2.launch.py}" camera_pixel_format:="${CAMERA_PIXEL_FORMAT:-MJPG}" camera_fps:="${CAMERA_FPS:-60}" target_tag_size:="${TAG_SIZE:-0.07}" target_processing_rate:="${TARGET_RATE:-60.0}" >>/ws/real_logs/vision.log 2>&1 &
   pids+=("$!")
   setsid ros2 run shoot_bringup web_telemetry_bridge.py >>/ws/real_logs/bridge.log 2>&1 &
   pids+=("$!")
@@ -483,9 +483,9 @@ docker_args=(
     -e "FIXED_TARGET_DISTANCE=${FIXED_TARGET_DISTANCE:-1.50}"
     -e "ARUCO_MIN_SIDE_PX=${ARUCO_MIN_SIDE_PX:-12.0}"
     -e "ARUCO_MAX_SIDE_PX=${ARUCO_MAX_SIDE_PX:-140.0}"
-    -e "CAMERA_BACKEND=${CAMERA_BACKEND:-orbbec}"
+    -e "CAMERA_BACKEND=${CAMERA_BACKEND:-opencv_uvc}"
     -e "ORBBEC_LAUNCH_FILE=${ORBBEC_LAUNCH_FILE:-gemini2.launch.py}"
-    -e "CAMERA_PIXEL_FORMAT=${CAMERA_PIXEL_FORMAT:-YUYV}"
+    -e "CAMERA_PIXEL_FORMAT=${CAMERA_PIXEL_FORMAT:-MJPG}"
     -e "CAMERA_FPS=${CAMERA_FPS:-60}"
     -e "SHOOT_CONTROL_ARGS=${SHOOT_CONTROL_ARGS:-}"
     -e "DOUBAO_API_KEY=${DOUBAO_API_KEY:-}"
@@ -513,6 +513,7 @@ if [[ "${SHOOT_MOUNT_SRC:-1}" != 0 ]]; then
         "$ROOT/ros2_ws/src/abot_driver_ros2/launch/rplidar_ros2_template.launch.py"
         "$ROOT/ros2_ws/src/shoot_control_ros2/shoot_control_ros2/competition_node.py"
         "$ROOT/ros2_ws/src/shoot_control_ros2/launch/shoot_control.launch.py"
+        "$ROOT/ros2_ws/src/shoot_vision_ros2/scripts/opencv_uvc_camera_node.py"
         "$ROOT/ros2_ws/src/shoot_vision_ros2/scripts/target_detector_node.py"
         "$ROOT/ros2_ws/src/shoot_vision_ros2/scripts/clue_detection_node.py"
         "$ROOT/ros2_ws/src/shoot_vision_ros2/config/camera_calibration.yaml"
@@ -531,6 +532,7 @@ if [[ "${SHOOT_MOUNT_SRC:-1}" != 0 ]]; then
         "/ws/ros2_ws/install/abot_driver_ros2/share/abot_driver_ros2/launch/rplidar_ros2_template.launch.py"
         "/ws/ros2_ws/install/shoot_control_ros2/lib/python3.12/site-packages/shoot_control_ros2/competition_node.py"
         "/ws/ros2_ws/install/shoot_control_ros2/share/shoot_control_ros2/launch/shoot_control.launch.py"
+        "/ws/ros2_ws/install/shoot_vision_ros2/lib/shoot_vision_ros2/opencv_uvc_camera_node.py"
         "/ws/ros2_ws/install/shoot_vision_ros2/lib/shoot_vision_ros2/target_detector_node.py"
         "/ws/ros2_ws/install/shoot_vision_ros2/lib/shoot_vision_ros2/clue_detection_node.py"
         "/ws/ros2_ws/install/shoot_vision_ros2/share/shoot_vision_ros2/config/camera_calibration.yaml"

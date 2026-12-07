@@ -2,6 +2,7 @@
 """ArUco and ring-target detector publishing camera-frame target poses."""
 
 from pathlib import Path
+import os
 import time
 
 import cv2
@@ -80,11 +81,39 @@ class TargetDetector(Node):
         self.declare_parameter("illumination_target_luma", 128.0)
         self.declare_parameter("simulation_mode", False)
         self.declare_parameter("undistort_image", True)
+        self.declare_parameter(
+            "aruco_pose_mode",
+            os.environ.get("ARUCO_POSE_MODE", "fixed_distance").strip().lower(),
+        )
+        self.declare_parameter(
+            "fixed_target_distance",
+            float(os.environ.get("FIXED_TARGET_DISTANCE", "1.50")),
+        )
+        self.declare_parameter(
+            "aruco_min_side_px",
+            float(os.environ.get("ARUCO_MIN_SIDE_PX", "12.0")),
+        )
+        self.declare_parameter(
+            "aruco_max_side_px",
+            float(os.environ.get("ARUCO_MAX_SIDE_PX", "140.0")),
+        )
         self.bridge = CvBridge()
         self.fx, self.fy, self.cx, self.cy = 671.38664, 668.23485, 332.71825, 274.53603
         self.distortion = np.asarray([-0.496545, 0.234349, -0.012381, -0.004793, 0.0], dtype=np.float64)
         self.camera_matrix = self._make_camera_matrix()
         self.tag_size = float(self.get_parameter("tag_size").value)
+        self.aruco_pose_mode = str(
+            self.get_parameter("aruco_pose_mode").value
+        ).strip().lower()
+        if self.aruco_pose_mode not in ("fixed_distance", "pnp"):
+            raise ValueError("aruco_pose_mode must be 'fixed_distance' or 'pnp'")
+        self.fixed_target_distance = float(
+            self.get_parameter("fixed_target_distance").value
+        )
+        if self.fixed_target_distance <= 0.1:
+            raise ValueError("fixed_target_distance must be greater than 0.1 m")
+        self.aruco_min_side_px = float(self.get_parameter("aruco_min_side_px").value)
+        self.aruco_max_side_px = float(self.get_parameter("aruco_max_side_px").value)
         self.ring_diameter = float(self.get_parameter("ring_diameter").value)
         self.ring_min_score = float(self.get_parameter("ring_min_score").value)
         self.ring_max_distance = float(self.get_parameter("ring_max_distance").value)
@@ -185,7 +214,9 @@ class TargetDetector(Node):
         self.create_subscription(UInt8, "/shoot_sim/target_id", self.target_callback, 10)
         self.get_logger().info(
             "Target detector ready: ArUco 4x4 IDs 1..8, tag_size={:.8f}m, "
-            "and 52.png ring template".format(self.tag_size)
+            "pose_mode={} fixed_target_distance={:.3f}m, and 52.png ring template".format(
+                self.tag_size, self.aruco_pose_mode, self.fixed_target_distance
+            )
         )
 
     def target_callback(self, message):
@@ -336,6 +367,22 @@ class TargetDetector(Node):
         if reprojection_rms > 4.0 or not 0.4 <= tz <= 3.0:
             return None
         return rvec, tvec, float(tx), float(ty), float(tz), reprojection_rms
+
+    def _solve_real_marker_pose_fixed_distance(self, image_points):
+        pts = np.asarray(image_points, dtype=np.float64).reshape(4, 2)
+        sides = np.linalg.norm(np.roll(pts, -1, axis=0) - pts, axis=1)
+        avg_side = float(np.mean(sides))
+        if (avg_side < self.aruco_min_side_px
+                or avg_side > self.aruco_max_side_px
+                or float(np.min(sides)) <= 0.0
+                or float(np.max(sides) / np.min(sides)) > 2.5):
+            return None
+        u = float(np.mean(pts[:, 0]))
+        v = float(np.mean(pts[:, 1]))
+        tz = self.fixed_target_distance
+        tx = (u - self.cx) * tz / self.fx
+        ty = (v - self.cy) * tz / self.fy
+        return None, None, float(tx), float(ty), float(tz), 0.0
 
     def _marker(self, marker_id, stamp, x, y, z, size, color):
         marker = Marker()
@@ -567,7 +614,10 @@ class TargetDetector(Node):
         if valid_aruco:
             for index, raw_id in enumerate(ids.flatten()):
                 target_id = int(raw_id)
-                pose = self._solve_real_marker_pose(corners[index])
+                if self.aruco_pose_mode == "fixed_distance":
+                    pose = self._solve_real_marker_pose_fixed_distance(corners[index])
+                else:
+                    pose = self._solve_real_marker_pose(corners[index])
                 if pose is None:
                     continue
                 rvec, tvec, tx, ty, tz, _reprojection_rms = pose

@@ -6,7 +6,7 @@ import os
 import time
 
 import cv2
-cv2.setNumThreads(2)
+cv2.setNumThreads(4)
 import numpy as np
 import rclpy
 from ament_index_python.packages import get_package_share_directory
@@ -92,7 +92,7 @@ def make_aruco_parameters(fast=False, border_bits=1):
     if int(border_bits) >= 2:
         parameters.adaptiveThreshWinSizeMin = 11
         parameters.adaptiveThreshWinSizeMax = 23
-        parameters.adaptiveThreshWinSizeStep = 12
+        parameters.adaptiveThreshWinSizeStep = 6
         parameters.minMarkerPerimeterRate = 0.035
         parameters.maxMarkerPerimeterRate = 1.5
         parameters.polygonalApproxAccuracyRate = 0.05
@@ -300,6 +300,11 @@ class TargetDetector(Node):
         self._roi_streak = 0
         self._roi_refresh_interval = 0
         self._roi_margin = 100
+        if not self.simulation_mode:
+            self._y_band = None
+            self._y_band_streak = 0
+            self._y_band_refresh = 15
+            self._y_band_margin = 55
         self._last_preview_wall = 0.0
         self._preview_period = 1.0 / 15.0
         self.detections_pub = self.create_publisher(MarkerArray, "/target/detections", 10)
@@ -381,7 +386,7 @@ class TargetDetector(Node):
         return cv2.remap(image, self.undistort_map1, self.undistort_map2, cv2.INTER_LINEAR)
 
     def _prepare_gray_undistort(self, gray):
-        height, width = gray.shape[:2]
+        height = gray.shape[0]
         if (not self.undistort_image or not self.camera_info_received
                 or not np.any(self.raw_distortion)):
             return gray
@@ -414,22 +419,54 @@ class TargetDetector(Node):
         self._last_aruco_roi = (x0, y0, x1, y1)
 
     def _detect_real_markers(self, gray):
-        sharp = cv2.addWeighted(gray, 1.6, cv2.GaussianBlur(gray, (0, 0), 1.0), -0.6, 0)
-        upscaled = cv2.resize(sharp, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
-        full_corners, full_ids, _ = self.aruco_detector.detectMarkers(upscaled)
-        corners, ids = self._valid_marker_detections(full_corners, full_ids)
+        def _run_upscaled_detect(sub_gray, y_offset=0):
+            sharp = cv2.addWeighted(
+                sub_gray, 1.25,
+                cv2.GaussianBlur(sub_gray, (0, 0), 1.0),
+                -0.25, 0,
+            )
+            upscaled = cv2.resize(
+                sharp, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC
+            )
+            full_corners, full_ids, _ = self.aruco_detector.detectMarkers(upscaled)
+            corners, ids = self._valid_marker_detections(full_corners, full_ids)
+            y_translation = np.array([[[0.0, float(y_offset)]]], dtype=np.float32)
+            corners = [np.asarray(corner, dtype=np.float32) * 0.5 + y_translation for corner in corners]
+            return corners, ids
+
+        height, width = gray.shape[:2]
+        use_y_band = (
+            self._y_band is not None
+            and self._y_band_streak < self._y_band_refresh
+            and (self._y_band[1] - self._y_band[0]) < height * 0.75
+        )
+        if use_y_band:
+            y0, y1 = self._y_band
+            corners, ids = _run_upscaled_detect(gray[y0:y1, :], y0)
+            if corners:
+                self._y_band_streak += 1
+            else:
+                corners, ids = _run_upscaled_detect(gray, 0)
+                self._y_band_streak = 0
+        else:
+            corners, ids = _run_upscaled_detect(gray, 0)
+            self._y_band_streak = 0
         if not corners and self.illumination_enabled:
-            eq = self.illumination_clahe.apply(gray)
-            sharp = cv2.addWeighted(eq, 1.5, cv2.GaussianBlur(eq, (0, 0), 1.0), -0.5, 0)
-            upscaled = cv2.resize(sharp, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
-            enh_corners, enh_ids, _ = self.aruco_detector.detectMarkers(upscaled)
-            corners, ids = self._valid_marker_detections(enh_corners, enh_ids)
+            corners, ids = _run_upscaled_detect(self.illumination_clahe.apply(gray), 0)
 
         if corners:
-            corners = [np.asarray(corner, dtype=np.float32) * 0.5 for corner in corners]
+            points = np.concatenate([corner.reshape(-1, 2) for corner in corners], axis=0)
+            y_min = int(np.floor(points[:, 1].min()))
+            y_max = int(np.ceil(points[:, 1].max()))
+            self._y_band = (
+                max(0, y_min - self._y_band_margin),
+                min(height, y_max + self._y_band_margin),
+            )
             self._update_aruco_roi(corners, gray.shape)
         else:
+            self._y_band = None
             self._last_aruco_roi = None
+            self._y_band_streak = 0
         self._roi_streak = 0
         return corners, ids
 

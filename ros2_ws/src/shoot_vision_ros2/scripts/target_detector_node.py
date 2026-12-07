@@ -247,7 +247,7 @@ class TargetDetector(Node):
         self.active_target_id = 255 if self.simulation_mode else None
         if self.aruco_dict_mode == "alvar_5x5":
             self.dictionary = make_alvar_5x5_dictionary(16)
-            self.detector_parameters = make_aruco_parameters(fast=True, border_bits=2)
+            self.detector_parameters = make_aruco_parameters(fast=False, border_bits=2)
         else:
             self.dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
             self.detector_parameters = make_aruco_parameters(

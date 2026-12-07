@@ -136,6 +136,13 @@ configure_camera() {
             echo "WARNING: $device supports neither exposure_time_absolute nor exposure_absolute; skipping exposure value."
         fi
     fi
+    if [[ -n "${CAMERA_GAIN:-}" ]]; then
+        if grep -Eq "^[[:space:]]*gain([[:space:]]|$)" <<< "$control_listing"; then
+            exposure_controls+=("gain=${CAMERA_GAIN}")
+        else
+            echo "WARNING: $device does not support gain control; skipping gain value."
+        fi
+    fi
     if ((${#exposure_controls[@]})); then
         if ! v4l2-ctl -d "$device" --set-ctrl="$(IFS=,; echo "${exposure_controls[*]}")"; then
             echo "WARNING: could not set exposure controls on $device; continuing camera startup."
@@ -401,6 +408,13 @@ configure_camera() {
             echo "WARNING: $device supports neither exposure_time_absolute nor exposure_absolute; skipping exposure value."
         fi
     fi
+    if [[ -n "${CAMERA_GAIN:-}" ]]; then
+        if grep -Eq "^[[:space:]]*gain([[:space:]]|$)" <<< "$control_listing"; then
+            exposure_controls+=("gain=${CAMERA_GAIN}")
+        else
+            echo "WARNING: $device does not support gain control; skipping gain value."
+        fi
+    fi
     if ((${#exposure_controls[@]})); then
         if ! v4l2-ctl -d "$device" --set-ctrl="$(IFS=,; echo "${exposure_controls[*]}")"; then
             echo "WARNING: could not set exposure controls on $device; continuing camera startup."
@@ -520,6 +534,7 @@ docker_args=(
     -e "CAMERA_APPLY_V4L2=${CAMERA_APPLY_V4L2:-0}"
     -e "CAMERA_EXPOSURE_AUTO=${CAMERA_EXPOSURE_AUTO:-}"
     -e "CAMERA_EXPOSURE_ABSOLUTE=${CAMERA_EXPOSURE_ABSOLUTE:-}"
+    -e "CAMERA_GAIN=${CAMERA_GAIN:-}"
 )
 if [[ "${SHOOT_MOUNT_SRC:-1}" != 0 ]]; then
     host_paths=(

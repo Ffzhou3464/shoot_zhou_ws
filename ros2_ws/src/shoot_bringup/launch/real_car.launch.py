@@ -129,10 +129,11 @@ def generate_launch_description():
                     "use_sim_time": False,
                     "input_topic": "/scan_raw",
                     "output_topic": "/scan",
-                    "min_x": -0.25,
-                    "max_x": 0.125,
-                    "min_y": -0.165,
-                    "max_y": 0.165,
+                    # scan_box_filter clips in raw laser_link, mounted 180 deg yawed on real car.
+                    "min_x": -0.145,
+                    "max_x": 0.205,
+                    "min_y": -0.175,
+                    "max_y": 0.175,
                 }],
             ),
         ]

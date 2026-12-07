@@ -1,12 +1,30 @@
 from pathlib import Path
+import xml.etree.ElementTree as ET
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument
+from launch.actions import DeclareLaunchArgument, OpaqueFunction
 from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
+
+
+def _real_car_robot_description(urdf_path, laser_yaw):
+    """Apply real-car laser_joint yaw without altering shared simulation URDF."""
+    yaw_val = float(laser_yaw)
+    root = ET.fromstring(urdf_path.read_text(encoding="utf-8-sig"))
+    for joint in root.findall("joint"):
+        if joint.get("name") == "laser_joint":
+            origin = joint.find("origin")
+            if origin is None:
+                origin = ET.SubElement(joint, "origin")
+            origin.set("xyz", origin.get("xyz", "0.06 0 0.19"))
+            origin.set("rpy", f"0 0 {yaw_val:.11f}")
+            break
+    else:
+        raise RuntimeError(f"laser_joint not found in {urdf_path}")
+    return ET.tostring(root, encoding="unicode")
 
 
 def generate_launch_description():
@@ -18,16 +36,21 @@ def generate_launch_description():
     )
     model_share = Path(get_package_share_directory("abot_model"))
     urdf_file = model_share / "urdf" / "abot_model.urdf"
-    robot_state_publisher = Node(
-        package="robot_state_publisher",
-        executable="robot_state_publisher",
-        name="robot_state_publisher",
-        parameters=[{
-            "robot_description": urdf_file.read_text(encoding="utf-8-sig"),
-            "use_sim_time": False,
-        }],
-        output="screen",
-    )
+
+    def build_robot_state_publisher(context, *args, **kwargs):
+        laser_yaw = LaunchConfiguration("laser_yaw").perform(context).strip()
+        return [Node(
+            package="robot_state_publisher",
+            executable="robot_state_publisher",
+            name="robot_state_publisher",
+            parameters=[{
+                "robot_description": _real_car_robot_description(urdf_file, laser_yaw),
+                "use_sim_time": False,
+            }],
+            output="screen",
+        )]
+
+    robot_state_publisher = OpaqueFunction(function=build_robot_state_publisher)
     joint_state_publisher = Node(
         package="joint_state_publisher",
         executable="joint_state_publisher",
@@ -55,6 +78,7 @@ def generate_launch_description():
         DeclareLaunchArgument("imu_calibration_file", default_value=calibration_file),
         DeclareLaunchArgument("use_shooter", default_value="true"),
         DeclareLaunchArgument("use_ekf", default_value="true"),
+        DeclareLaunchArgument("laser_yaw", default_value="3.14159265359"),
         robot_state_publisher,
         joint_state_publisher,
         camera_optical_tf,

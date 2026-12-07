@@ -430,9 +430,11 @@ class ShootControlNode(Node):
                         pose = self._lookup_pose()
                         if pose is None:
                             return False
-                        expected_x, expected_y, _ = self._field_pose(
-                            -1.10, 0.50 + BASE_LINK_OFFSET_X, -90.0
-                        )
+                        if self.use_sim_time:
+                            ring_pose = (-1.10, 0.50 + BASE_LINK_OFFSET_X, -90.0)
+                        else:
+                            ring_pose = tuple(self.real_waypoints["ring"])
+                        expected_x, expected_y, _ = self._field_pose(*ring_pose)
                         center_error = math.hypot(expected_x - pose[0], expected_y - pose[1])
                         self.get_logger().info(
                             "RESULT stage=target_alignment target_id={} status=SUCCEEDED "
@@ -802,10 +804,10 @@ class ShootControlNode(Node):
         )
         return False
 
-    def _task_pose_trim(self, label, x, y):
+    def _task_pose_trim(self, label, x, y, yaw_deg=-90.0):
         # base_link is 4 cm ahead of base_footprint in the ROS 1 URDF.
-        target_y = y + BASE_LINK_OFFSET_X
-        expected_x, expected_y, expected_yaw_deg = self._field_pose(x, target_y, -90.0)
+        target_y = y + BASE_LINK_OFFSET_X if self.use_sim_time else y
+        expected_x, expected_y, expected_yaw_deg = self._field_pose(x, target_y, yaw_deg)
         pose = self._lookup_pose()
         if pose is None:
             return False
@@ -813,9 +815,9 @@ class ShootControlNode(Node):
         yaw_error = abs(self._wrap_angle(math.radians(expected_yaw_deg) - pose[2]))
         trim_threshold = 0.15 if not self.use_sim_time else 0.035
         if center_error > trim_threshold or yaw_error > math.radians(1.5):
-            if not self._navigate(label + "_precision_approach", x, target_y, -90.0):
+            if not self._navigate(label + "_precision_approach", x, target_y, yaw_deg):
                 return False
-        return self._trim_pose(label, x, target_y, -90.0)
+        return self._trim_pose(label, x, target_y, yaw_deg)
 
     def _reset_aim_history(self, target_id=None):
         self.rotating_history.clear()
@@ -1906,7 +1908,7 @@ class ShootControlNode(Node):
             if not self._navigate_route(route_name, fast_waypoints, nav2_poses):
                 self.get_logger().error("Competition aborted while navigating {}".format(name))
                 return False
-            if not self._task_pose_trim(name, x, y):
+            if not self._task_pose_trim(name, x, y, yaw_deg):
                 self.get_logger().error("Competition aborted while centering at {} station".format(name))
                 return False
             if name == "ring":
@@ -1925,7 +1927,7 @@ class ShootControlNode(Node):
                 if pose is None:
                     return False
                 expected_x, expected_y, _ = self._field_pose(
-                    x, y + BASE_LINK_OFFSET_X, yaw_deg
+                    x, station_y, yaw_deg
                 )
                 pose_error = math.hypot(expected_x - pose[0], expected_y - pose[1])
                 self.get_logger().info(
@@ -1935,7 +1937,7 @@ class ShootControlNode(Node):
                     )
                 )
                 if pose_error > 0.08:
-                    if not self._task_pose_trim(name, x, y):
+                    if not self._task_pose_trim(name, x, y, yaw_deg):
                         return False
                     alignment = self._align_to_target(0, allow_motion=True)
                     if alignment is not True:
@@ -1947,12 +1949,12 @@ class ShootControlNode(Node):
                         )
                     pose = self._lookup_pose()
                     expected_x, expected_y, _ = self._field_pose(
-                        x, y + BASE_LINK_OFFSET_X, yaw_deg
+                        x, station_y, yaw_deg
                     )
                     if pose is None or math.hypot(
                         expected_x - pose[0], expected_y - pose[1]
-                    ) > 0.03:
-                        self.get_logger().error("Ring shot position exceeded the 3 cm task-center tolerance after re-trim")
+                    ) > (0.03 if self.use_sim_time else 0.06):
+                        self.get_logger().error("Ring shot position exceeded the task-center tolerance after re-trim")
                         return False
             elif name == "rotating":
                 if not self._center_rotating_hub(target_id):

@@ -226,7 +226,7 @@ elif [[ "$mode" == start ]]; then
     fi
     ros2 launch shoot_control_ros2 shoot_control.launch.py \
         use_sim_time:=false auto_start:=false mock_clue:=false fast_omni_executor:=true \
-        "${control_args[@]}" > >(tee -a /ws/real_logs/control.log) 2>&1
+        skip_moving_center_align:=true "${control_args[@]}" > >(tee -a /ws/real_logs/control.log) 2>&1
 else
     wait_for_active /bt_navigator
     echo "Navigation is active. Press Ctrl+C to stop all modules."
@@ -478,6 +478,11 @@ docker_args=(
     -e "CAMERA_PIXEL_FORMAT=${CAMERA_PIXEL_FORMAT:-YUYV}"
     -e "CAMERA_FPS=${CAMERA_FPS:-30}"
     -e "SHOOT_CONTROL_ARGS=${SHOOT_CONTROL_ARGS:-}"
+    -e "DOUBAO_API_KEY=${DOUBAO_API_KEY:-}"
+    -e "ARK_API_KEY=${ARK_API_KEY:-}"
+    -e "DOUBAO_MODEL=${DOUBAO_MODEL:-}"
+    -e "DOUBAO_ENDPOINT_ID=${DOUBAO_ENDPOINT_ID:-}"
+    -e "DOUBAO_BASE_URL=${DOUBAO_BASE_URL:-}"
     -e "SHOOT_PULSE_MS=${SHOOT_PULSE_MS:-180}"
     -e "CAMERA_APPLY_V4L2=${CAMERA_APPLY_V4L2:-0}"
     -e "CAMERA_EXPOSURE_AUTO=${CAMERA_EXPOSURE_AUTO:-}"
@@ -486,6 +491,7 @@ docker_args=(
 if [[ "${SHOOT_MOUNT_SRC:-1}" != 0 ]]; then
     host_paths=(
         "$ROOT/ros2_ws/src/shoot_bringup/config/nav2_params_real.yaml"
+        "$ROOT/ros2_ws/src/shoot_bringup/config/real_waypoints.yaml"
         "$ROOT/ros2_ws/src/shoot_bringup/config/slam_toolbox.yaml"
         "$ROOT/ros2_ws/src/shoot_bringup/config/real_car.rviz"
         "$ROOT/ros2_ws/src/shoot_bringup/launch/real_car.launch.py"
@@ -502,6 +508,7 @@ if [[ "${SHOOT_MOUNT_SRC:-1}" != 0 ]]; then
     )
     container_paths=(
         "/ws/ros2_ws/install/shoot_bringup/share/shoot_bringup/config/nav2_params_real.yaml"
+        "/ws/ros2_ws/install/shoot_bringup/share/shoot_bringup/config/real_waypoints.yaml"
         "/ws/ros2_ws/install/shoot_bringup/share/shoot_bringup/config/slam_toolbox.yaml"
         "/ws/ros2_ws/install/shoot_bringup/share/shoot_bringup/config/real_car.rviz"
         "/ws/ros2_ws/install/shoot_bringup/share/shoot_bringup/launch/real_car.launch.py"

@@ -26,7 +26,7 @@ def make_aruco_parameters():
     parameters.adaptiveThreshWinSizeStep = 6
     parameters.minMarkerPerimeterRate = 0.01
     parameters.maxMarkerPerimeterRate = 4.0
-    parameters.maxErroneousBitsInBorderRate = 0.5
+    parameters.maxErroneousBitsInBorderRate = 0.35
     parameters.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
     parameters.cornerRefinementWinSize = 5
     parameters.cornerRefinementMaxIterations = 30
@@ -352,6 +352,8 @@ class TargetDetector(Node):
                 if target_id not in range(1, 9):
                     continue
                 tx, ty, tz = tvecs[index][0]
+                if not self.simulation_mode and not 0.4 <= tz <= 3.0:
+                    continue
                 output.markers.append(self._marker(target_id, message.header.stamp, tx, ty, tz, self.tag_size, (0.15, 0.85, 0.25)))
                 if annotated is not None:
                     aruco_items.append((corners[index], target_id, tx, tz))

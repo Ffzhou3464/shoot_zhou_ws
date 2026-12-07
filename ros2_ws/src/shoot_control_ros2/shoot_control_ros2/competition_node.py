@@ -8,6 +8,8 @@ import signal
 import subprocess
 import sys
 import time
+
+import yaml
 from collections import deque
 from statistics import median
 from pathlib import Path
@@ -94,6 +96,9 @@ class ShootControlNode(Node):
         self.declare_parameter("rotating_y_high", ROTATING_Y_HIGH)
         self.declare_parameter("rotating_stable_frames", 1)
         self.declare_parameter("moving_stable_frames", 2)
+        self.declare_parameter("skip_moving_center_align", False)
+        self.declare_parameter("align_clue_board", True)
+        self.declare_parameter("real_waypoints_file", "/ws/real_maps/real_waypoints.yaml")
         self.declare_parameter("moving_min_samples", 4)
         self.declare_parameter("fast_omni_executor", True)
         self.declare_parameter("omni_cruise_speed", 0.68)
@@ -129,6 +134,15 @@ class ShootControlNode(Node):
         self.rotating_y_high = float(self.get_parameter("rotating_y_high").value)
         self.rotating_stable_frames = int(self.get_parameter("rotating_stable_frames").value)
         self.moving_stable_frames = int(self.get_parameter("moving_stable_frames").value)
+        self.skip_moving_center_align = bool(self.get_parameter("skip_moving_center_align").value)
+        self.align_clue_board = bool(self.get_parameter("align_clue_board").value)
+        self.real_waypoints = None
+        if not self.use_sim_time:
+            waypoint_path = Path(str(self.get_parameter("real_waypoints_file").value))
+            if not waypoint_path.is_file():
+                waypoint_path = Path(__file__).parents[1].parent / "shoot_bringup" / "config" / "real_waypoints.yaml"
+            with waypoint_path.open(encoding="utf-8") as stream:
+                self.real_waypoints = yaml.safe_load(stream)["waypoints"]
         self.moving_min_samples = int(self.get_parameter("moving_min_samples").value)
         self.fast_omni_executor = bool(self.get_parameter("fast_omni_executor").value)
         self.omni_cruise_speed = float(self.get_parameter("omni_cruise_speed").value)
@@ -318,6 +332,8 @@ class ShootControlNode(Node):
         )
 
     def _align_clue_board(self):
+        if not self.align_clue_board:
+            return True
         started = self.get_clock().now()
         deadline = time.monotonic() + self.vision_timeout_sec
         last_stamp = None
@@ -330,7 +346,16 @@ class ShootControlNode(Node):
                 frame = self.bridge.imgmsg_to_cv2(msg, desired_encoding="bgr8")
                 height, width = frame.shape[:2]
                 gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-                mask = cv2.morphologyEx(cv2.threshold(gray, 180, 255, cv2.THRESH_BINARY)[1],
+                if self.use_sim_time:
+                    binary = cv2.threshold(gray, 180, 255, cv2.THRESH_BINARY)[1]
+                else:
+                    roi_y = int(height * 0.35)
+                    roi = gray[roi_y:, :]
+                    background = cv2.GaussianBlur(roi, (0, 0), 21)
+                    normalized = cv2.divide(roi, cv2.max(background, 1), scale=255)
+                    threshold = cv2.threshold(normalized, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)[1]
+                    binary = cv2.copyMakeBorder(threshold, roi_y, 0, 0, 0, cv2.BORDER_CONSTANT)
+                mask = cv2.morphologyEx(binary,
                                         cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (7, 7)))
                 contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
                 boxes = [cv2.boundingRect(c) for c in contours if cv2.contourArea(c) > 500]
@@ -504,6 +529,8 @@ class ShootControlNode(Node):
         return True
 
     def _align_moving_station(self):
+        if self.skip_moving_center_align:
+            return True
         quick_pull = self._pull_moving_center()
         if quick_pull is not None:
             return quick_pull
@@ -705,7 +732,9 @@ class ShootControlNode(Node):
                             self._elapsed_sim(started),
                         )
                     )
-                    return ok
+                    if self.use_sim_time or ok:
+                        return ok
+                    stable = 0
             else:
                 stable = 0
                 cosine = math.cos(yaw)
@@ -777,7 +806,8 @@ class ShootControlNode(Node):
             return False
         center_error = math.hypot(expected_x - pose[0], expected_y - pose[1])
         yaw_error = abs(self._wrap_angle(math.radians(expected_yaw_deg) - pose[2]))
-        if center_error > 0.035 or yaw_error > math.radians(1.5):
+        trim_threshold = 0.15 if not self.use_sim_time else 0.035
+        if center_error > trim_threshold or yaw_error > math.radians(1.5):
             if not self._navigate(label + "_precision_approach", x, target_y, -90.0):
                 return False
         return self._trim_pose(label, x, target_y, -90.0)
@@ -1071,6 +1101,10 @@ class ShootControlNode(Node):
                     history = self.moving_center_history
                     if len(history) >= self.moving_min_samples:
                         velocity_x, _velocity_y = self._recent_robust_velocity(history)
+                        if not self.use_sim_time and abs(velocity_x) > 0.8:
+                            stable = 0
+                            last_stamp = stamp_ns
+                            continue
                         flight_time = self._flight_time(distance)
                         lead = age_ns / 1e9 + flight_time + self.moving_fire_lead
                         predicted = lateral + velocity_x * lead
@@ -1194,6 +1228,14 @@ class ShootControlNode(Node):
         except OSError as exc:
             self.get_logger().warning("Audio playback unavailable; continuing: {}".format(exc))
             return False
+        if not self.use_sim_time:
+            try:
+                self.audio_process.wait(timeout=8.0)
+            except subprocess.TimeoutExpired:
+                self.get_logger().error("Audio playback exceeded 8.0 s")
+                self._stop_audio_process()
+                return False
+            self.audio_process = None
         return True
 
     def _stop_audio_process(self):
@@ -1655,6 +1697,15 @@ class ShootControlNode(Node):
         return True
 
     def _call_clue_service(self):
+        for attempt in range(3):
+            result = self._call_clue_service_once()
+            if result is not None:
+                return result
+            if attempt < 2 and rclpy.ok():
+                time.sleep(0.25)
+        return None
+
+    def _call_clue_service_once(self):
         deadline = time.monotonic() + 15.0
         while rclpy.ok() and time.monotonic() < deadline:
             if self.clue_client.wait_for_service(timeout_sec=0.2):
@@ -1741,24 +1792,28 @@ class ShootControlNode(Node):
             return False
 
         if self.use_sim_time:
+            clue = GOALS[0][1:]
+            clue_route = [(-1.45, 1.35, -90.0), clue]
+            clue_nav2 = [(-1.25, 1.35, -90.0), clue]
+        else:
+            clue = tuple(self.real_waypoints["clue"])
+            clue_route = [clue]
+            clue_nav2 = [clue]
+        if self.use_sim_time:
             # input() blocks the executor; refresh the queued /clock before timing the match.
             self._spin_once(0.1)
         total_started = self.get_clock().now()
         self.get_logger().info("RESULT competition status=STARTED")
         self._play_mp3(self.mp3_dir / "start.mp3")
 
-        if not self._navigate_route(
-            "start_to_clue",
-            [(-1.45, 1.35, -90.0), (-1.03, 1.15, 180.0)],
-            nav2_poses=[(-1.25, 1.35, -90.0), GOALS[0][1:]],
-        ):
+        if not self._navigate_route("start_to_clue", clue_route, nav2_poses=clue_nav2):
             self.get_logger().error("Competition aborted before reaching the clue point")
             return False
         clue_pose = self._lookup_pose()
         if clue_pose is None:
             self.get_logger().error("Competition aborted: map -> base_footprint TF is unavailable")
             return False
-        clue_x, clue_y, _ = self._field_pose(GOALS[0][1], GOALS[0][2], GOALS[0][3])
+        clue_x, clue_y, _ = self._field_pose(*clue)
         clue_error = math.hypot(clue_x - clue_pose[0], clue_y - clue_pose[1])
         if clue_error > 0.15:
             self.get_logger().error(
@@ -1791,23 +1846,37 @@ class ShootControlNode(Node):
         rotating_id, moving_id = target_ids
         self._announce_targets(("rotating", rotating_id), ("moving", moving_id))
 
-        routes = (
-            ("ring", -1.10, 0.50, -90.0, 0, None),
-            ("rotating", 0.0, 0.50, -90.0, rotating_id, -1.10),
-            ("moving", 1.10, 0.50, -90.0, moving_id, 0.0),
-        )
+        if self.use_sim_time:
+            routes = (
+                ("ring", -1.10, 0.50, -90.0, 0, None),
+                ("rotating", 0.0, 0.50, -90.0, rotating_id, -1.10),
+                ("moving", 1.10, 0.50, -90.0, moving_id, 0.0),
+            )
+            finish_goal = END_APPROACH_GOAL
+        else:
+            wp = self.real_waypoints
+            routes = tuple((name, *wp[name], tid, None) for name, tid in (("ring", 0), ("rotating", rotating_id), ("moving", moving_id)))
+            finish_goal = tuple(wp["finish"])
         for index, (name, x, y, yaw_deg, target_id, entry_x) in enumerate(routes):
-            station_y = y + BASE_LINK_OFFSET_X
+            station_y = y if not self.use_sim_time else y + BASE_LINK_OFFSET_X
             target_meta = UInt8()
             target_meta.data = int(target_id)
             self.sim_target_pub.publish(target_meta)
             if index == 0:
                 route_name = "clue_to_ring"
-                fast_waypoints = [(-1.10, 0.54, -90.0)]
+                fast_waypoints = [(x, station_y, yaw_deg)]
                 nav2_poses = [(x, station_y, yaw_deg)]
             else:
                 route_name = "ring_to_rotating" if name == "rotating" else "rotating_to_moving"
-                if name == "rotating":
+                if not self.use_sim_time and self.fast_omni_executor:
+                    corridor_x = float(self.real_waypoints["corridor_x"])
+                    corridor_y = (station_y + y) * 0.5
+                    fast_waypoints = [(corridor_x, corridor_y, yaw_deg), (x, station_y, yaw_deg)]
+                    nav2_poses = fast_waypoints
+                elif not self.use_sim_time and not self.fast_omni_executor:
+                    fast_waypoints = [(x, station_y, yaw_deg)]
+                    nav2_poses = [(x, station_y, yaw_deg)]
+                elif name == "rotating":
                     fast_waypoints = [
                         (-1.05, 1.44, -90.0),
                         (0.0, 1.44, -90.0),
@@ -1928,15 +1997,16 @@ class ShootControlNode(Node):
                 return False
 
         end_arrived = (
-            self._follow_omni_waypoints("end_translation", [(1.60, 1.64, -90.0)])
+            self._follow_omni_waypoints("end_translation", [tuple(finish_goal)])
             if self.fast_omni_executor
-            else self._navigate("end_translation", *END_APPROACH_GOAL)
+            else self._navigate("end_translation", *finish_goal)
         )
         if not end_arrived:
             self.get_logger().error("Competition aborted at end translation")
             self._publish_stop()
             return False
-        if not self._trim_pose("finish", 1.60, 1.64, -90.0):
+        finish_pose = (1.60, 1.64, -90.0) if self.use_sim_time else tuple(self.real_waypoints["finish"])
+        if not self._trim_pose("finish", *finish_pose):
             self.get_logger().error("Competition aborted: final vehicle projection is outside the finish tolerance")
             self._publish_stop()
             return False

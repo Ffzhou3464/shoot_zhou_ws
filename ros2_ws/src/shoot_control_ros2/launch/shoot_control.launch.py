@@ -37,6 +37,13 @@ def generate_launch_description():
             DeclareLaunchArgument("omni_corner_speed", default_value="0.34"),
             DeclareLaunchArgument("fast_omni_executor", default_value="true"),
             DeclareLaunchArgument("rotating_y_high", default_value="-0.28"),
+            DeclareLaunchArgument("rotating_y_low", default_value="-0.50"),
+            DeclareLaunchArgument("rotating_use_y", default_value="true"),
+            DeclareLaunchArgument("moving_stable_frames", default_value="2"),
+            DeclareLaunchArgument("skip_moving_center_align", default_value="false"),
+            DeclareLaunchArgument("align_clue_board", default_value="true"),
+            DeclareLaunchArgument("vision_lateral_tolerance", default_value="0.010"),
+            DeclareLaunchArgument("real_waypoints_file", default_value="/ws/real_maps/real_waypoints.yaml"),
             Node(
                 package="shoot_control_ros2",
                 executable="shoot_control_ros2",
@@ -95,6 +102,13 @@ def generate_launch_description():
                         "rotating_y_high": ParameterValue(
                             LaunchConfiguration("rotating_y_high"), value_type=float
                         ),
+                        "rotating_y_low": ParameterValue(LaunchConfiguration("rotating_y_low"), value_type=float),
+                        "rotating_use_y": ParameterValue(LaunchConfiguration("rotating_use_y"), value_type=bool),
+                        "moving_stable_frames": ParameterValue(LaunchConfiguration("moving_stable_frames"), value_type=int),
+                        "skip_moving_center_align": ParameterValue(LaunchConfiguration("skip_moving_center_align"), value_type=bool),
+                        "align_clue_board": ParameterValue(LaunchConfiguration("align_clue_board"), value_type=bool),
+                        "vision_lateral_tolerance": ParameterValue(LaunchConfiguration("vision_lateral_tolerance"), value_type=float),
+                        "real_waypoints_file": LaunchConfiguration("real_waypoints_file"),
                         "omni_cruise_speed": ParameterValue(
                             LaunchConfiguration("omni_cruise_speed"), value_type=float
                         ),

@@ -101,8 +101,8 @@ controller_server:
     general_goal_checker:
       stateful: True
       plugin: "nav2_controller::SimpleGoalChecker"
-      xy_goal_tolerance: 0.04
-      yaw_goal_tolerance: 0.06
+      xy_goal_tolerance: 0.08
+      yaw_goal_tolerance: 0.12
     FollowPath:
       plugin: "nav2_mppi_controller::MPPIController"
       time_steps: 56
@@ -193,7 +193,7 @@ local_costmap:
       rolling_window: true
       width: 3
       height: 3
-      resolution: 0.05
+      resolution: 0.03
       # ROS 1 footprint is centered on base_link; base_link is +0.04 m from base_footprint.
       footprint: "[[0.215, 0.15], [0.215, -0.15], [-0.135, -0.15], [-0.135, 0.15]]"
       plugins: ["obstacle_layer", "inflation_layer"]
@@ -229,7 +229,7 @@ global_costmap:
       global_frame: map
       robot_base_frame: base_footprint
       footprint: "[[0.215, 0.15], [0.215, -0.15], [-0.135, -0.15], [-0.135, 0.15]]"
-      resolution: 0.05
+      resolution: 0.03
       track_unknown_space: true
       plugins: ["static_layer", "obstacle_layer", "inflation_layer"]
       obstacle_layer:
@@ -282,7 +282,7 @@ planner_server:
       downsample_costmap: false
       allow_unknown: true
       max_iterations: 1000000
-      cost_travel_multiplier: 2.5
+      cost_travel_multiplier: 1.5
       use_final_approach_orientation: false
       smooth_path: true
       smoother:

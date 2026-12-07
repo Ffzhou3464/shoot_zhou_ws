@@ -17,14 +17,14 @@ slam_toolbox:
     resolution: 0.02
     min_laser_range: 0.15
     max_laser_range: 5.0
-    minimum_time_interval: 0.15
+    minimum_time_interval: 0.10
     transform_timeout: 0.2
     tf_buffer_duration: 30.0
     stack_size_to_use: 40000000
     use_scan_matching: true
     use_scan_barycenter: true
-    minimum_travel_distance: 0.10
-    minimum_travel_heading: 0.08
+    minimum_travel_distance: 0.06
+    minimum_travel_heading: 0.05
     scan_buffer_size: 30
     scan_buffer_maximum_scan_distance: 5.0
     link_scan_maximum_distance: 1.5

@@ -179,6 +179,9 @@ nav_args=(ros2 launch shoot_bringup real_car.launch.py \
     use_hardware:=false use_navigation:=true use_vision:=false \
     use_lidar:=true use_camera:=false "use_slam:=$slam_enabled" \
     "video_device:=${VIDEO_DEVICE:-/dev/video0}" \
+    "serial_baudrate:=${LIDAR_BAUDRATE:-1000000}" \
+    "scan_mode:=${LIDAR_SCAN_MODE-DenseBoost}" \
+    "scan_frequency:=${LIDAR_SCAN_FREQUENCY:-10.0}" \
     "camera_backend:=${CAMERA_BACKEND:-orbbec}" \
     "orbbec_launch_file:=${ORBBEC_LAUNCH_FILE:-gemini2.launch.py}" \
     "camera_pixel_format:=${CAMERA_PIXEL_FORMAT:-YUYV}" \
@@ -225,7 +228,7 @@ elif [[ "$mode" == start ]]; then
         read -r -a control_args <<< "$SHOOT_CONTROL_ARGS"
     fi
     ros2 launch shoot_control_ros2 shoot_control.launch.py \
-        use_sim_time:=false auto_start:=false mock_clue:=false fast_omni_executor:=true \
+        use_sim_time:=false auto_start:=false mock_clue:=false fast_omni_executor:=false \
         skip_moving_center_align:=true "${control_args[@]}" > >(tee -a /ws/real_logs/control.log) 2>&1
 else
     wait_for_active /bt_navigator
@@ -419,7 +422,7 @@ done'
         container_command=(bash -lc "$container_script" bash "$shoot_port" "$shoot_baud")
         ;;
     control)
-        container_script='mkdir -p /ws/real_logs; control_args=(); if [[ -n "$SHOOT_CONTROL_ARGS" ]]; then read -r -a control_args <<< "$SHOOT_CONTROL_ARGS"; fi; exec ros2 launch shoot_control_ros2 shoot_control.launch.py use_sim_time:=false auto_start:=true mock_clue:=false fast_omni_executor:=true "${control_args[@]}" 2>&1 | tee -a /ws/real_logs/control.log'
+        container_script='mkdir -p /ws/real_logs; control_args=(); if [[ -n "$SHOOT_CONTROL_ARGS" ]]; then read -r -a control_args <<< "$SHOOT_CONTROL_ARGS"; fi; exec ros2 launch shoot_control_ros2 shoot_control.launch.py use_sim_time:=false auto_start:=true mock_clue:=false fast_omni_executor:=false "${control_args[@]}" 2>&1 | tee -a /ws/real_logs/control.log'
         container_command=(bash -lc "$container_script" bash "$@")
         ;;
     lidar)
@@ -438,7 +441,7 @@ cleanup() {
 }
 trap cleanup EXIT
 trap "exit 130" INT TERM
-setsid ros2 launch abot_driver_ros2 rplidar_ros2_template.launch.py serial_port:=/dev/rplidar serial_baudrate:=115200 frame_id:=laser_link > >(tee -a /ws/real_logs/nav.log) 2>&1 &
+setsid ros2 launch abot_driver_ros2 rplidar_ros2_template.launch.py serial_port:=/dev/rplidar serial_baudrate:=${LIDAR_BAUDRATE:-1000000} scan_mode:=${LIDAR_SCAN_MODE-DenseBoost} scan_frequency:=${LIDAR_SCAN_FREQUENCY:-10.0} frame_id:=laser_link > >(tee -a /ws/real_logs/nav.log) 2>&1 &
 lidar_pid=$!
 wait "$lidar_pid"')
         ;;
@@ -471,6 +474,9 @@ docker_args=(
     -v "$ROOT/real_maps:/ws/real_maps"
     -v "$ROOT/real_logs:/ws/real_logs"
     -e "VIDEO_DEVICE=${VIDEO_DEVICE:-/dev/video0}"
+    -e "LIDAR_BAUDRATE=${LIDAR_BAUDRATE:-1000000}"
+    -e "LIDAR_SCAN_MODE=${LIDAR_SCAN_MODE-DenseBoost}"
+    -e "LIDAR_SCAN_FREQUENCY=${LIDAR_SCAN_FREQUENCY:-10.0}"
     -e "TAG_SIZE=${TAG_SIZE:-0.07}"
     -e "TARGET_RATE=${TARGET_RATE:-60.0}"
     -e "CAMERA_BACKEND=${CAMERA_BACKEND:-orbbec}"
@@ -495,6 +501,7 @@ if [[ "${SHOOT_MOUNT_SRC:-1}" != 0 ]]; then
         "$ROOT/ros2_ws/src/shoot_bringup/config/slam_toolbox.yaml"
         "$ROOT/ros2_ws/src/shoot_bringup/config/real_car.rviz"
         "$ROOT/ros2_ws/src/shoot_bringup/launch/real_car.launch.py"
+        "$ROOT/ros2_ws/src/abot_model/urdf/abot_model.urdf"
         "$ROOT/ros2_ws/src/shoot_bringup/scripts/scan_box_filter.py"
         "$ROOT/ros2_ws/src/abot_driver_ros2/config/driver.yaml"
         "$ROOT/ros2_ws/src/abot_driver_ros2/config/hardware_ekf.yaml"
@@ -512,6 +519,7 @@ if [[ "${SHOOT_MOUNT_SRC:-1}" != 0 ]]; then
         "/ws/ros2_ws/install/shoot_bringup/share/shoot_bringup/config/slam_toolbox.yaml"
         "/ws/ros2_ws/install/shoot_bringup/share/shoot_bringup/config/real_car.rviz"
         "/ws/ros2_ws/install/shoot_bringup/share/shoot_bringup/launch/real_car.launch.py"
+        "/ws/ros2_ws/install/abot_model/share/abot_model/urdf/abot_model.urdf"
         "/ws/ros2_ws/install/shoot_bringup/lib/shoot_bringup/scan_box_filter.py"
         "/ws/ros2_ws/install/abot_driver_ros2/share/abot_driver_ros2/config/driver.yaml"
         "/ws/ros2_ws/install/abot_driver_ros2/share/abot_driver_ros2/config/hardware_ekf.yaml"

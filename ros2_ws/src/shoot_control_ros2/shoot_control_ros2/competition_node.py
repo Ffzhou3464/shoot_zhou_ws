@@ -10,6 +10,7 @@ import sys
 import time
 
 import yaml
+from ament_index_python.packages import get_package_share_directory
 from collections import deque
 from statistics import median
 from pathlib import Path
@@ -140,7 +141,11 @@ class ShootControlNode(Node):
         if not self.use_sim_time:
             waypoint_path = Path(str(self.get_parameter("real_waypoints_file").value))
             if not waypoint_path.is_file():
-                waypoint_path = Path(__file__).parents[1].parent / "shoot_bringup" / "config" / "real_waypoints.yaml"
+                waypoint_path = (
+                    Path(get_package_share_directory("shoot_bringup"))
+                    / "config"
+                    / "real_waypoints.yaml"
+                )
             with waypoint_path.open(encoding="utf-8") as stream:
                 self.real_waypoints = yaml.safe_load(stream)["waypoints"]
         self.moving_min_samples = int(self.get_parameter("moving_min_samples").value)

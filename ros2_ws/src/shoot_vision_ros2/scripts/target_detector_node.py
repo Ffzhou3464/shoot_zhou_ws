@@ -20,7 +20,7 @@ from illumination import preprocess_illumination
 
 
 def make_aruco_parameters():
-    parameters = cv2.aruco.DetectorParameters_create()
+    parameters = cv2.aruco.DetectorParameters()
     parameters.adaptiveThreshWinSizeMin = 5
     parameters.adaptiveThreshWinSizeMax = 31
     parameters.adaptiveThreshWinSizeStep = 6
@@ -35,7 +35,8 @@ def make_aruco_parameters():
 
 
 def detect_aruco(gray, dictionary, parameters):
-    return cv2.aruco.detectMarkers(gray, dictionary, parameters=parameters)
+    detector = cv2.aruco.ArucoDetector(dictionary, parameters)
+    return detector.detectMarkers(gray)
 
 
 def draw_detection_overlay(image, cx, cy, aruco_items, ring=None):
@@ -386,20 +387,36 @@ class TargetDetector(Node):
         )
         aruco_items = []
         if ids is not None and len(ids):
-            rvecs, tvecs, _ = cv2.aruco.estimatePoseSingleMarkers(
-                corners, self.tag_size, self.camera_matrix, self.distortion
+            half = self.tag_size * 0.5
+            object_points = np.asarray(
+                [
+                    [-half, half, 0.0],
+                    [half, half, 0.0],
+                    [half, -half, 0.0],
+                    [-half, -half, 0.0],
+                ],
+                dtype=np.float64,
             )
             for index, raw_id in enumerate(ids.flatten()):
                 target_id = int(raw_id)
                 if target_id not in range(1, 9):
                     continue
-                tx, ty, tz = tvecs[index][0]
+                ok, rvec, tvec = cv2.solvePnP(
+                    object_points,
+                    np.asarray(corners[index], dtype=np.float64).reshape(4, 2),
+                    self.camera_matrix,
+                    self.distortion,
+                    flags=cv2.SOLVEPNP_IPPE_SQUARE,
+                )
+                if not ok:
+                    continue
+                tx, ty, tz = tvec.reshape(3)
                 if not self.simulation_mode and not 0.4 <= tz <= 3.0:
                     continue
                 output.markers.append(self._marker(target_id, message.header.stamp, tx, ty, tz, self.tag_size, (0.15, 0.85, 0.25)))
                 if annotated is not None:
                     aruco_items.append((corners[index], target_id, tx, tz))
-                    cv2.drawFrameAxes(annotated, self.camera_matrix, self.distortion, rvecs[index], tvecs[index], self.tag_size * 0.45)
+                    cv2.drawFrameAxes(annotated, self.camera_matrix, self.distortion, rvec, tvec, self.tag_size * 0.45)
 
         ring = None
         now_wall = time.monotonic()

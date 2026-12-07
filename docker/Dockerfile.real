@@ -30,15 +30,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
  && rm -rf /var/lib/apt/lists/*
 
 COPY ros2_ws/src/ ./src/
-
-# Prefer the Jazzy binary when available; otherwise build Slamtec's official ROS 2 driver.
-RUN apt-get update \
- && if apt-cache show ros-jazzy-rplidar-ros >/dev/null 2>&1; then \
-      apt-get install -y --no-install-recommends ros-jazzy-rplidar-ros; \
-    else \
-      git clone --depth 1 https://github.com/Slamtec/sllidar_ros2.git src/sllidar_ros2; \
-    fi \
- && rm -rf /var/lib/apt/lists/*
+# ros2_ws/src/rplidar_ros (Slamtec ros2 branch) is vendored locally for offline S2 builds.
 
 RUN install_python_dependencies() { \
       local package_index="$1"; shift; \
@@ -70,7 +62,8 @@ RUN install_python_dependencies() { \
 RUN source /opt/ros/jazzy/setup.bash && python3 -c "import cv2, cv_bridge, onnxruntime; from rapidocr_onnxruntime import RapidOCR; assert hasattr(cv2, 'aruco'); RapidOCR(use_cls=False)"
 
 RUN source /opt/ros/jazzy/setup.bash \
- && colcon build --base-paths src --build-base build --install-base install
+ && colcon build --base-paths src --build-base build --install-base install \
+      --cmake-args -DCMAKE_CXX_STANDARD=17
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ros-jazzy-rviz2 \

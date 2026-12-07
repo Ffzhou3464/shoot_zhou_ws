@@ -19,23 +19,24 @@ from visualization_msgs.msg import Marker, MarkerArray
 from illumination import preprocess_illumination
 
 
-def make_aruco_parameters():
+def make_aruco_parameters(fast=False):
     parameters = cv2.aruco.DetectorParameters()
     parameters.adaptiveThreshWinSizeMin = 5
-    parameters.adaptiveThreshWinSizeMax = 31
-    parameters.adaptiveThreshWinSizeStep = 6
-    parameters.minMarkerPerimeterRate = 0.01
-    parameters.maxMarkerPerimeterRate = 4.0
+    parameters.adaptiveThreshWinSizeMax = 21 if fast else 31
+    parameters.adaptiveThreshWinSizeStep = 8 if fast else 6
+    parameters.minMarkerPerimeterRate = 0.02 if fast else 0.01
+    parameters.maxMarkerPerimeterRate = 1.5 if fast else 4.0
     parameters.maxErroneousBitsInBorderRate = 0.35
     parameters.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
-    parameters.cornerRefinementWinSize = 5
-    parameters.cornerRefinementMaxIterations = 30
+    parameters.cornerRefinementWinSize = 3 if fast else 5
+    parameters.cornerRefinementMaxIterations = 15 if fast else 30
     parameters.cornerRefinementMinAccuracy = 0.1
     return parameters
 
 
-def detect_aruco(gray, dictionary, parameters):
-    detector = cv2.aruco.ArucoDetector(dictionary, parameters)
+def detect_aruco(gray, dictionary, parameters, detector=None):
+    if detector is None:
+        detector = cv2.aruco.ArucoDetector(dictionary, parameters)
     return detector.detectMarkers(gray)
 
 
@@ -130,7 +131,20 @@ class TargetDetector(Node):
         self.undistort_map2 = None
         self.active_target_id = 255 if self.simulation_mode else None
         self.dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
-        self.detector_parameters = make_aruco_parameters()
+        self.detector_parameters = make_aruco_parameters(fast=not self.simulation_mode)
+        self.aruco_detector = cv2.aruco.ArucoDetector(
+            self.dictionary, self.detector_parameters
+        )
+        half = self.tag_size * 0.5
+        self.tag_object_points = np.asarray(
+            [
+                [-half, half, 0.0],
+                [half, half, 0.0],
+                [half, -half, 0.0],
+                [-half, -half, 0.0],
+            ],
+            dtype=np.float64,
+        )
         self.ring_template = cv2.imread(str(share / "templates" / "52.png"), cv2.IMREAD_GRAYSCALE)
         if self.ring_template is None:
             raise FileNotFoundError("Installed grayscale ring target template 52.png is missing")
@@ -143,6 +157,22 @@ class TargetDetector(Node):
             if self.simulation_mode
             else [("real_52", self.ring_template)]
         )
+        self.ring_scaled_templates = []
+        match_scale = 0.5
+        for source_name, source in self.ring_templates:
+            for size in (24, 32, 42, 54, 70, 90, 115, 145, 180, 220, 270, 320):
+                width = int(size * match_scale)
+                height = max(8, int(width * source.shape[0] / source.shape[1]))
+                scaled = cv2.resize(source, (width, height), interpolation=cv2.INTER_AREA)
+                self.ring_scaled_templates.append(
+                    (source_name, scaled, width, height, width / match_scale, height / match_scale)
+                )
+        self._last_aruco_roi = None
+        self._roi_streak = 0
+        self._roi_refresh_interval = 6
+        self._roi_margin = 100
+        self._last_preview_wall = 0.0
+        self._preview_period = 1.0 / 15.0
         self.detections_pub = self.create_publisher(MarkerArray, "/target/detections", 10)
         self.image_pub = self.create_publisher(Image, "/target/detection_image", 10)
         self.create_subscription(CameraInfo, self.camera_info_topic, self.camera_info, 10)
@@ -216,6 +246,97 @@ class TargetDetector(Node):
             self._set_detection_calibration((width, height))
         return cv2.remap(image, self.undistort_map1, self.undistort_map2, cv2.INTER_LINEAR)
 
+    def _prepare_gray_undistort(self, gray):
+        height, width = gray.shape[:2]
+        if (not self.undistort_image or not self.camera_info_received
+                or not np.any(self.raw_distortion)):
+            return gray
+        if self.undistort_size != (width, height):
+            self._set_detection_calibration((width, height))
+        return cv2.remap(gray, self.undistort_map1, self.undistort_map2, cv2.INTER_LINEAR)
+
+    @staticmethod
+    def _valid_marker_detections(corners, ids):
+        if ids is None or len(ids) == 0:
+            return [], None
+        valid_indices = [
+            index for index, marker_id in enumerate(ids.flatten())
+            if int(marker_id) in range(1, 9)
+        ]
+        if not valid_indices:
+            return [], None
+        return [corners[index] for index in valid_indices], ids[valid_indices]
+
+    def _update_aruco_roi(self, corners, image_shape):
+        points = np.concatenate(
+            [np.asarray(corner, dtype=np.float32).reshape(4, 2) for corner in corners],
+            axis=0,
+        )
+        height, width = image_shape[:2]
+        x0 = max(0, int(np.floor(points[:, 0].min())) - self._roi_margin)
+        y0 = max(0, int(np.floor(points[:, 1].min())) - self._roi_margin)
+        x1 = min(width, int(np.ceil(points[:, 0].max())) + self._roi_margin + 1)
+        y1 = min(height, int(np.ceil(points[:, 1].max())) + self._roi_margin + 1)
+        self._last_aruco_roi = (x0, y0, x1, y1)
+
+    def _detect_real_markers(self, gray):
+        height, width = gray.shape[:2]
+        used_roi = (
+            self._last_aruco_roi is not None
+            and self._roi_streak < self._roi_refresh_interval
+        )
+        corners = []
+        ids = None
+        if used_roi:
+            x0, y0, x1, y1 = self._last_aruco_roi
+            roi_corners, roi_ids, _ = self.aruco_detector.detectMarkers(gray[y0:y1, x0:x1])
+            corners, ids = self._valid_marker_detections(roi_corners, roi_ids)
+            if corners:
+                offset = np.asarray([[[x0, y0]]], dtype=np.float32)
+                corners = [np.asarray(corner, dtype=np.float32) + offset for corner in corners]
+                self._roi_streak += 1
+            else:
+                used_roi = False
+                self._roi_streak = 0
+
+        if not used_roi:
+            full_corners, full_ids, _ = self.aruco_detector.detectMarkers(gray)
+            corners, ids = self._valid_marker_detections(full_corners, full_ids)
+            self._roi_streak = 0
+            if not corners and self.illumination_enabled:
+                enhanced = self.illumination_clahe.apply(gray)
+                enhanced_corners, enhanced_ids, _ = self.aruco_detector.detectMarkers(enhanced)
+                corners, ids = self._valid_marker_detections(enhanced_corners, enhanced_ids)
+            if not corners:
+                self._last_aruco_roi = None
+
+        if corners:
+            self._update_aruco_roi(corners, gray.shape)
+        return corners, ids
+
+    def _solve_real_marker_pose(self, image_points):
+        image_points = np.asarray(image_points, dtype=np.float64).reshape(4, 2)
+        ok, rvec, tvec = cv2.solvePnP(
+            self.tag_object_points,
+            image_points,
+            self.camera_matrix,
+            self.distortion,
+            flags=cv2.SOLVEPNP_IPPE_SQUARE,
+        )
+        if not ok:
+            return None
+        projected, _ = cv2.projectPoints(
+            self.tag_object_points, rvec, tvec,
+            self.camera_matrix, self.distortion,
+        )
+        reprojection_rms = float(np.sqrt(np.mean(np.sum(
+            (projected.reshape(4, 2) - image_points) ** 2, axis=1
+        ))))
+        tx, ty, tz = tvec.reshape(3)
+        if reprojection_rms > 4.0 or not 0.4 <= tz <= 3.0:
+            return None
+        return rvec, tvec, float(tx), float(ty), float(tz), reprojection_rms
+
     def _marker(self, marker_id, stamp, x, y, z, size, color):
         marker = Marker()
         marker.header.stamp = stamp
@@ -246,31 +367,25 @@ class TargetDetector(Node):
         best_any = None
         best_valid = None
         out_of_range = 0
-        for source_name, source in self.ring_templates:
-            for size in (24, 32, 42, 54, 70, 90, 115, 145, 180, 220, 270, 320):
-                width = int(size * match_scale)
-                height = max(8, int(width * source.shape[0] / source.shape[1]))
-                if width >= search_image.shape[1] or height >= search_image.shape[0]:
-                    continue
-                template = cv2.resize(source, (width, height), interpolation=cv2.INTER_AREA)
-                scores = cv2.matchTemplate(search_image, template, cv2.TM_CCOEFF_NORMED)
-                _, score, _, location = cv2.minMaxLoc(scores)
-                full_width = width / match_scale
-                full_height = height / match_scale
-                distance = self.fx * self.ring_diameter / max(full_width, full_height)
-                candidate = (
-                    float(score), source_name,
-                    (location[0] + width / 2.0) / match_scale,
-                    (location[1] + height / 2.0) / match_scale,
-                    full_width, full_height, distance,
-                )
-                if best_any is None or candidate[0] > best_any[0]:
-                    best_any = candidate
-                if distance > self.ring_max_distance:
-                    out_of_range += 1
-                    continue
-                if best_valid is None or candidate[0] > best_valid[0]:
-                    best_valid = candidate
+        for source_name, template, width, height, full_width, full_height in self.ring_scaled_templates:
+            if width >= search_image.shape[1] or height >= search_image.shape[0]:
+                continue
+            scores = cv2.matchTemplate(search_image, template, cv2.TM_CCOEFF_NORMED)
+            _, score, _, location = cv2.minMaxLoc(scores)
+            distance = self.fx * self.ring_diameter / max(full_width, full_height)
+            candidate = (
+                float(score), source_name,
+                (location[0] + width / 2.0) / match_scale,
+                (location[1] + height / 2.0) / match_scale,
+                full_width, full_height, distance,
+            )
+            if best_any is None or candidate[0] > best_any[0]:
+                best_any = candidate
+            if distance > self.ring_max_distance:
+                out_of_range += 1
+                continue
+            if best_valid is None or candidate[0] > best_valid[0]:
+                best_valid = candidate
 
         use_template = best_valid is not None and best_valid[0] >= self.ring_min_score
         hough_count = 0
@@ -278,6 +393,8 @@ class TargetDetector(Node):
         hough_valid = []
         circles = None
         if not use_template:
+            if not self.simulation_mode:
+                image = self._prepare_undistort(image)
             hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
             small = cv2.resize(gray, None, fx=.5, fy=.5, interpolation=cv2.INTER_AREA)
             circles = cv2.HoughCircles(
@@ -366,6 +483,9 @@ class TargetDetector(Node):
         except Exception as error:
             self.get_logger().error("cv_bridge image conversion failed: {}".format(error))
             return
+        if not self.simulation_mode:
+            self._image_callback_real(message, image)
+            return
         image = self._prepare_undistort(image)
         ring_active = not self.simulation_mode or self.active_target_id in (None, 0)
         raw_gray_std = float(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY).std()) if ring_active else 0.0
@@ -383,26 +503,16 @@ class TargetDetector(Node):
         annotated = None if self.simulation_mode else image.copy()
         output = MarkerArray()
         corners, ids, _rejected = detect_aruco(
-            gray, self.dictionary, self.detector_parameters
+            gray, self.dictionary, self.detector_parameters, self.aruco_detector
         )
         aruco_items = []
         if ids is not None and len(ids):
-            half = self.tag_size * 0.5
-            object_points = np.asarray(
-                [
-                    [-half, half, 0.0],
-                    [half, half, 0.0],
-                    [half, -half, 0.0],
-                    [-half, -half, 0.0],
-                ],
-                dtype=np.float64,
-            )
             for index, raw_id in enumerate(ids.flatten()):
                 target_id = int(raw_id)
                 if target_id not in range(1, 9):
                     continue
                 ok, rvec, tvec = cv2.solvePnP(
-                    object_points,
+                    self.tag_object_points,
                     np.asarray(corners[index], dtype=np.float64).reshape(4, 2),
                     self.camera_matrix,
                     self.distortion,
@@ -444,6 +554,54 @@ class TargetDetector(Node):
                 annotated_msg = self.bridge.cv2_to_imgmsg(annotated, encoding="bgr8")
                 annotated_msg.header = message.header
                 self.image_pub.publish(annotated_msg)
+            except Exception as error:
+                self.get_logger().warning("Could not publish detection preview: {}".format(error))
+
+    def _image_callback_real(self, message, raw_image):
+        gray = cv2.cvtColor(raw_image, cv2.COLOR_BGR2GRAY)
+        gray = self._prepare_gray_undistort(gray)
+        corners, ids = self._detect_real_markers(gray)
+        output = MarkerArray()
+        aruco_items = []
+        valid_aruco = ids is not None and len(ids) > 0
+        if valid_aruco:
+            for index, raw_id in enumerate(ids.flatten()):
+                target_id = int(raw_id)
+                pose = self._solve_real_marker_pose(corners[index])
+                if pose is None:
+                    continue
+                rvec, tvec, tx, ty, tz, _reprojection_rms = pose
+                output.markers.append(self._marker(
+                    target_id, message.header.stamp, tx, ty, tz,
+                    self.tag_size, (0.15, 0.85, 0.25),
+                ))
+                aruco_items.append((corners[index], target_id, tx, tz, rvec, tvec))
+
+        ring = None
+        now_wall = time.monotonic()
+        ring_allowed = self.active_target_id in (None, 0)
+        ring_rate_allowed = now_wall - self.last_real_ring_wall >= 0.2
+        if ring_allowed and ring_rate_allowed and not (valid_aruco and self.active_target_id != 0):
+            ring = self._ring_detection(gray, raw_image)
+            self.last_real_ring_wall = now_wall
+        if ring is not None:
+            _px, _py, lateral, vertical, distance, _score = ring
+            output.markers.append(self._marker(
+                0, message.header.stamp, lateral, vertical, distance,
+                0.45, (0.95, 0.35, 0.15),
+            ))
+        self.detections_pub.publish(output)
+
+        if (self.image_pub.get_subscription_count() > 0
+                and now_wall - self._last_preview_wall >= self._preview_period):
+            preview = self._prepare_undistort(raw_image).copy()
+            preview_items = [(c, marker_id, tx, tz) for c, marker_id, tx, tz, _r, _t in aruco_items]
+            draw_detection_overlay(preview, self.cx, self.cy, preview_items, ring)
+            try:
+                preview_msg = self.bridge.cv2_to_imgmsg(preview, encoding="bgr8")
+                preview_msg.header = message.header
+                self.image_pub.publish(preview_msg)
+                self._last_preview_wall = now_wall
             except Exception as error:
                 self.get_logger().warning("Could not publish detection preview: {}".format(error))
 

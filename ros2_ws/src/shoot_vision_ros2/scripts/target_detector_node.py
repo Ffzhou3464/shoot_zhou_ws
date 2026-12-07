@@ -407,32 +407,19 @@ class TargetDetector(Node):
         self._last_aruco_roi = (x0, y0, x1, y1)
 
     def _detect_real_markers(self, gray):
-        full_corners, full_ids, _ = self.aruco_detector.detectMarkers(gray)
+        upscaled = cv2.resize(gray, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+        full_corners, full_ids, _ = self.aruco_detector.detectMarkers(upscaled)
         corners, ids = self._valid_marker_detections(full_corners, full_ids)
-        merged = {}
-        if ids is not None:
-            for corner, raw_id in zip(corners, ids.flatten()):
-                marker_id = int(raw_id)
-                if marker_id not in merged:
-                    merged[marker_id] = corner
-
-        if self.illumination_enabled:
-            eq = self.illumination_clahe.apply(gray)
+        if not corners and self.illumination_enabled:
+            eq = self.illumination_clahe.apply(upscaled)
             sharp = cv2.addWeighted(eq, 1.5, cv2.GaussianBlur(eq, (0, 0), 1.0), -0.5, 0)
             enh_corners, enh_ids, _ = self.aruco_detector.detectMarkers(sharp)
-            enh_valid_corners, enh_valid_ids = self._valid_marker_detections(enh_corners, enh_ids)
-            if enh_valid_ids is not None:
-                for corner, raw_id in zip(enh_valid_corners, enh_valid_ids.flatten()):
-                    marker_id = int(raw_id)
-                    if marker_id not in merged:
-                        merged[marker_id] = corner
+            corners, ids = self._valid_marker_detections(enh_corners, enh_ids)
 
-        if merged:
-            corners = list(merged.values())
-            ids = np.asarray([[marker_id] for marker_id in merged.keys()], dtype=np.int32)
+        if corners:
+            corners = [np.asarray(corner, dtype=np.float32) * 0.5 for corner in corners]
             self._update_aruco_roi(corners, gray.shape)
         else:
-            corners, ids = [], None
             self._last_aruco_roi = None
         self._roi_streak = 0
         return corners, ids

@@ -5,6 +5,23 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 if [[ -f "$ROOT/real_maps/car_env.sh" ]]; then
     source "$ROOT/real_maps/car_env.sh"
 fi
+if [[ -z "${LIDAR_PORT:-}" ]]; then
+    if [[ -e /dev/rplidar ]]; then
+        LIDAR_PORT="/dev/rplidar"
+    else
+        shopt -s nullglob
+        for candidate in /dev/serial/by-id/*b400e7a8b66def119b9ce7c2c169b110*; do
+            if [[ -e "$candidate" ]]; then
+                LIDAR_PORT="$candidate"
+                break
+            fi
+        done
+        shopt -u nullglob
+        if [[ -z "${LIDAR_PORT:-}" ]]; then
+            LIDAR_PORT="/dev/rplidar"
+        fi
+    fi
+fi
 IMAGE="${SHOOT_ZHOU_IMAGE:-shoot_zhou_real:jazzy}"
 DEFAULT_MAP="/ws/ros2_ws/install/shoot_bringup/share/shoot_bringup/maps/shoot.yaml"
 HOST_UID="$(id -u)"
@@ -179,6 +196,7 @@ nav_args=(ros2 launch shoot_bringup real_car.launch.py \
     use_hardware:=false use_navigation:=true use_vision:=false \
     use_lidar:=true use_camera:=false "use_slam:=$slam_enabled" \
     "video_device:=${VIDEO_DEVICE:-/dev/video0}" \
+    "serial_port:=${LIDAR_PORT:-/dev/rplidar}" \
     "serial_baudrate:=${LIDAR_BAUDRATE:-1000000}" \
     "scan_mode:=${LIDAR_SCAN_MODE-DenseBoost}" \
     "scan_frequency:=${LIDAR_SCAN_FREQUENCY:-10.0}" \
@@ -441,7 +459,7 @@ cleanup() {
 }
 trap cleanup EXIT
 trap "exit 130" INT TERM
-setsid ros2 launch abot_driver_ros2 rplidar_ros2_template.launch.py serial_port:=/dev/rplidar serial_baudrate:=${LIDAR_BAUDRATE:-1000000} scan_mode:=${LIDAR_SCAN_MODE-DenseBoost} scan_frequency:=${LIDAR_SCAN_FREQUENCY:-10.0} frame_id:=laser_link > >(tee -a /ws/real_logs/nav.log) 2>&1 &
+setsid ros2 launch abot_driver_ros2 rplidar_ros2_template.launch.py "serial_port:=${LIDAR_PORT:-/dev/rplidar}" serial_baudrate:=${LIDAR_BAUDRATE:-1000000} scan_mode:=${LIDAR_SCAN_MODE-DenseBoost} scan_frequency:=${LIDAR_SCAN_FREQUENCY:-10.0} frame_id:=laser_link > >(tee -a /ws/real_logs/nav.log) 2>&1 &
 lidar_pid=$!
 wait "$lidar_pid"')
         ;;
@@ -474,6 +492,7 @@ docker_args=(
     -v "$ROOT/real_maps:/ws/real_maps"
     -v "$ROOT/real_logs:/ws/real_logs"
     -e "VIDEO_DEVICE=${VIDEO_DEVICE:-/dev/video0}"
+    -e "LIDAR_PORT=${LIDAR_PORT:-/dev/rplidar}"
     -e "LIDAR_BAUDRATE=${LIDAR_BAUDRATE:-1000000}"
     -e "LIDAR_SCAN_MODE=${LIDAR_SCAN_MODE-DenseBoost}"
     -e "LIDAR_SCAN_FREQUENCY=${LIDAR_SCAN_FREQUENCY:-10.0}"

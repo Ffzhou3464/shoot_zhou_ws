@@ -104,11 +104,18 @@ def detect_aruco(gray, dictionary, parameters, detector=None):
 def draw_detection_overlay(image, cx, cy, aruco_items, ring=None):
     center = (int(cx), int(cy))
     cv2.drawMarker(image, center, (255, 255, 0), cv2.MARKER_CROSS, 28, 2)
-    for marker_corners, target_id, tx, tz in aruco_items:
+    for item in aruco_items:
+        if len(item) == 4:
+            marker_corners, target_id, tx, tz = item
+            ty = 0.0
+        else:
+            marker_corners, target_id, tx, ty, tz = item[:5]
         polygon = np.asarray(marker_corners, dtype=np.int32).reshape((-1, 1, 2))
         cv2.polylines(image, [polygon], True, (0, 255, 0), 4, cv2.LINE_AA)
         x, y = polygon.reshape((-1, 2))[0]
-        label = "ID:{} dx:{:+.1f}cm z:{:.2f}m".format(target_id, tx * 100.0, tz)
+        label = "ID:{} dx:{:+.1f} dy:{:+.1f}cm z:{:.2f}m".format(
+            target_id, tx * 100.0, ty * 100.0, tz
+        )
         cv2.putText(
             image, label, (int(x), max(22, int(y) - 10)),
             cv2.FONT_HERSHEY_SIMPLEX, 0.58, (0, 255, 0), 2, cv2.LINE_AA,
@@ -117,7 +124,9 @@ def draw_detection_overlay(image, cx, cy, aruco_items, ring=None):
         px, py, lateral, _vertical, _distance, score = ring
         cv2.circle(image, (int(px), int(py)), 8, (0, 165, 255), 2)
         cv2.putText(
-            image, "RING dx:{:+.1f}cm {:.2f}".format(lateral * 100.0, score),
+            image, "RING dx:{:+.1f} dy:{:+.1f}cm {:.2f}".format(
+                lateral * 100.0, _vertical * 100.0, score
+            ),
             (int(px) + 8, int(py)), cv2.FONT_HERSHEY_SIMPLEX, 0.55,
             (0, 165, 255), 2, cv2.LINE_AA,
         )
@@ -667,7 +676,7 @@ class TargetDetector(Node):
                     continue
                 output.markers.append(self._marker(target_id, message.header.stamp, tx, ty, tz, self.tag_size, (0.15, 0.85, 0.25)))
                 if annotated is not None:
-                    aruco_items.append((corners[index], target_id, tx, tz))
+                    aruco_items.append((corners[index], target_id, tx, ty, tz))
                     cv2.drawFrameAxes(annotated, self.camera_matrix, self.distortion, rvec, tvec, self.tag_size * 0.45)
 
         ring = None
@@ -720,7 +729,7 @@ class TargetDetector(Node):
                     target_id, message.header.stamp, tx, ty, tz,
                     self.tag_size, (0.15, 0.85, 0.25),
                 ))
-                aruco_items.append((corners[index], target_id, tx, tz, rvec, tvec))
+                aruco_items.append((corners[index], target_id, tx, ty, tz, rvec, tvec))
 
         ring = None
         now_wall = time.monotonic()
@@ -741,7 +750,7 @@ class TargetDetector(Node):
                 and now_wall - self._last_preview_wall >= self._preview_period):
             preview = self._prepare_undistort(raw_image).copy()
             aim_u, aim_v = self._aim_center()
-            preview_items = [(c, marker_id, tx, tz) for c, marker_id, tx, tz, _r, _t in aruco_items]
+            preview_items = [(c, marker_id, tx, ty, tz) for c, marker_id, tx, ty, tz, _r, _t in aruco_items]
             draw_detection_overlay(preview, aim_u, aim_v, preview_items, ring)
             try:
                 preview_msg = self.bridge.cv2_to_imgmsg(preview, encoding="bgr8")

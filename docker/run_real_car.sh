@@ -515,7 +515,7 @@ docker_args=(
     -e "ARUCO_DICT_MODE=${ARUCO_DICT_MODE:-alvar_5x5}"
     -e "ARUCO_POSE_MODE=${ARUCO_POSE_MODE:-fixed_distance}"
     -e "FIXED_TARGET_DISTANCE=${FIXED_TARGET_DISTANCE:-1.50}"
-    -e "ARUCO_MIN_SIDE_PX=${ARUCO_MIN_SIDE_PX:-12.0}"
+    -e "ARUCO_MIN_SIDE_PX=${ARUCO_MIN_SIDE_PX:-9.0}"
     -e "ARUCO_MAX_SIDE_PX=${ARUCO_MAX_SIDE_PX:-140.0}"
     -e "CAMERA_BACKEND=${CAMERA_BACKEND:-opencv_uvc}"
     -e "ORBBEC_LAUNCH_FILE=${ORBBEC_LAUNCH_FILE:-gemini2.launch.py}"
@@ -610,6 +610,9 @@ fi
 pulse_cookie="$HOME/.config/pulse/cookie"
 if [[ -r "$pulse_cookie" ]]; then
     docker_args+=(-v "$pulse_cookie:/tmp/pulse-cookie:ro" -e "PULSE_COOKIE=/tmp/pulse-cookie")
+fi
+if [[ -d /dev/snd ]]; then
+    docker_args+=(--device /dev/snd:/dev/snd)
 fi
 
 active_containers="$(docker ps -q)"

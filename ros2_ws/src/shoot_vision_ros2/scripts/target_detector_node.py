@@ -110,34 +110,65 @@ def detect_aruco(gray, dictionary, parameters, detector=None):
 
 
 def draw_detection_overlay(image, cx, cy, aruco_items, ring=None):
+    height, width = image.shape[:2]
+    dark = (28, 28, 28)
+    green = (0, 255, 0)
+    font = cv2.FONT_HERSHEY_SIMPLEX
     center = (int(cx), int(cy))
-    cv2.drawMarker(image, center, (255, 255, 0), cv2.MARKER_CROSS, 28, 2)
+    cv2.polylines(image, [np.array([[center[0] - 14, center[1]], [center[0] + 14, center[1]]], dtype=np.int32)], False, (255, 255, 0), 2, cv2.LINE_AA)
+    cv2.polylines(image, [np.array([[center[0], center[1] - 14], [center[0], center[1] + 14]], dtype=np.int32)], False, (255, 255, 0), 2, cv2.LINE_AA)
+    hud_rows = []
     for item in aruco_items:
         if len(item) == 4:
             marker_corners, target_id, tx, tz = item
             ty = 0.0
         else:
             marker_corners, target_id, tx, ty, tz = item[:5]
-        polygon = np.asarray(marker_corners, dtype=np.int32).reshape((-1, 1, 2))
-        cv2.polylines(image, [polygon], True, (0, 255, 0), 4, cv2.LINE_AA)
-        x, y = polygon.reshape((-1, 2))[0]
-        label = "ID:{} dx:{:+.1f} dy:{:+.1f}cm z:{:.2f}m".format(
-            target_id, tx * 100.0, ty * 100.0, tz
-        )
-        cv2.putText(
-            image, label, (int(x), max(22, int(y) - 10)),
-            cv2.FONT_HERSHEY_SIMPLEX, 0.58, (0, 255, 0), 2, cv2.LINE_AA,
-        )
+        points = np.asarray(marker_corners, dtype=np.float32).reshape((-1, 2))
+        polygon = np.rint(points).astype(np.int32).reshape((-1, 1, 2))
+        cv2.polylines(image, [polygon], True, green, 2, cv2.LINE_AA)
+        min_x = int(np.floor(points[:, 0].min()))
+        min_y = int(np.floor(points[:, 1].min()))
+        max_x = int(np.ceil(points[:, 0].max()))
+        max_y = int(np.ceil(points[:, 1].max()))
+        label = str(target_id)
+        (text_width, text_height), baseline = cv2.getTextSize(label, font, 0.45, 1)
+        box_width = text_width + 8
+        box_height = text_height + baseline + 6
+        box_x = min(max(0, min_x), max(0, width - box_width))
+        above_y = min_y - box_height - 3
+        box_y = above_y if above_y >= 0 else max_y + 3
+        box_y = min(max(0, box_y), max(0, height - box_height))
+        cv2.rectangle(image, (box_x, box_y), (box_x + box_width, box_y + box_height), dark, -1)
+        cv2.putText(image, label, (box_x + 4, box_y + text_height + 3), font, 0.45, green, 1, cv2.LINE_AA)
+        hud_rows.append((int(target_id), "ID{} dx:{:+.1f} dy:{:+.1f}cm z:{:.2f}m".format(target_id, tx * 100.0, ty * 100.0, tz)))
+    if hud_rows:
+        hud_rows.sort(key=lambda row: row[0])
+        row_sizes = [cv2.getTextSize(text, font, 0.42, 1) for _, text in hud_rows]
+        padding, row_gap = 6, 5
+        hud_width = max(size[0][0] for size in row_sizes) + padding * 2
+        row_heights = [size[0][1] + size[1] for size in row_sizes]
+        hud_height = padding * 2 + sum(row_heights) + row_gap * (len(hud_rows) - 1)
+        hud_x = min(8, max(0, width - hud_width))
+        hud_y = min(8, max(0, height - hud_height))
+        cv2.rectangle(image, (hud_x, hud_y), (hud_x + hud_width, hud_y + hud_height), dark, -1)
+        text_y = hud_y + padding
+        for (_, text), ((text_width, text_height), baseline) in zip(hud_rows, row_sizes):
+            text_y += text_height
+            cv2.putText(image, text, (hud_x + padding, text_y), font, 0.42, green, 1, cv2.LINE_AA)
+            text_y += baseline + row_gap
     if ring is not None:
         px, py, lateral, _vertical, _distance, score = ring
-        cv2.circle(image, (int(px), int(py)), 8, (0, 165, 255), 2)
-        cv2.putText(
-            image, "RING dx:{:+.1f} dy:{:+.1f}cm {:.2f}".format(
-                lateral * 100.0, _vertical * 100.0, score
-            ),
-            (int(px) + 8, int(py)), cv2.FONT_HERSHEY_SIMPLEX, 0.55,
-            (0, 165, 255), 2, cv2.LINE_AA,
-        )
+        ring_points = np.array([[int(px + 8 * np.cos(angle)), int(py + 8 * np.sin(angle))] for angle in np.linspace(0.0, 2.0 * np.pi, 25, endpoint=False)], dtype=np.int32).reshape((-1, 1, 2))
+        cv2.polylines(image, [ring_points], True, (0, 165, 255), 2, cv2.LINE_AA)
+        ring_label = "RING dx:{:+.1f} dy:{:+.1f}cm {:.2f}".format(lateral * 100.0, _vertical * 100.0, score)
+        (text_width, text_height), baseline = cv2.getTextSize(ring_label, font, 0.45, 1)
+        box_width = text_width + 8
+        box_height = text_height + baseline + 6
+        box_x = min(max(0, int(px) + 10), max(0, width - box_width))
+        box_y = min(max(0, int(py) - box_height - 3), max(0, height - box_height))
+        cv2.rectangle(image, (box_x, box_y), (box_x + box_width, box_y + box_height), dark, -1)
+        cv2.putText(image, ring_label, (box_x + 4, box_y + text_height + 3), font, 0.45, (0, 165, 255), 1, cv2.LINE_AA)
 
 
 class TargetDetector(Node):
@@ -176,7 +207,7 @@ class TargetDetector(Node):
         )
         self.declare_parameter(
             "aruco_min_side_px",
-            float(os.environ.get("ARUCO_MIN_SIDE_PX", "12.0")),
+            float(os.environ.get("ARUCO_MIN_SIDE_PX", "9.0")),
         )
         self.declare_parameter(
             "aruco_max_side_px",
@@ -529,9 +560,9 @@ class TargetDetector(Node):
         marker.pose.position.y = float(y)
         marker.pose.position.z = float(z)
         marker.pose.orientation.w = 1.0
-        marker.scale.x = 0.012
+        marker.scale.x = float(size)
         marker.scale.y = float(size)
-        marker.scale.z = float(size)
+        marker.scale.z = 0.012
         marker.color.r, marker.color.g, marker.color.b, marker.color.a = color[0], color[1], color[2], 0.9
         marker.lifetime.sec = 0
         marker.lifetime.nanosec = 250_000_000

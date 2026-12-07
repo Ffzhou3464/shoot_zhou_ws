@@ -2,10 +2,14 @@
 """Lightweight OpenCV V4L2/UVC camera node publishing raw frames and CameraInfo."""
 
 from pathlib import Path
+import os
+import re
+import subprocess
 import threading
 import time
 
 import cv2
+import numpy as np
 import rclpy
 import yaml
 from ament_index_python.packages import get_package_share_directory
@@ -89,6 +93,14 @@ class OpenCVUVCCameraNode(Node):
         self.declare_parameter("camera_info_file", "")
         self.declare_parameter("image_topic", "/camera/image_raw")
         self.declare_parameter("camera_info_topic", "/camera/camera_info")
+        soft_ae_env = os.environ.get("CAMERA_SOFT_AE", "1").strip().lower()
+        self.declare_parameter("soft_ae_enabled", soft_ae_env in ("1", "true", "yes", "on"))
+        self.declare_parameter("soft_ae_interval_sec", 0.5)
+        self.declare_parameter("soft_ae_target_luma", 125.0)
+        self.declare_parameter("soft_ae_min_exposure", 10)
+        self.declare_parameter("soft_ae_max_exposure", 140)
+        self.declare_parameter("soft_ae_min_gain", 0)
+        self.declare_parameter("soft_ae_max_gain", 40)
 
         self.video_device = str(self.get_parameter("video_device").value).strip()
         self.pixel_format = str(self.get_parameter("pixel_format").value).strip().upper()
@@ -101,6 +113,15 @@ class OpenCVUVCCameraNode(Node):
         if self.width <= 0 or self.height <= 0 or self.fps <= 0 or self.buffer_size <= 0:
             raise ValueError("width, height, fps, and buffer_size must be positive")
         self.frame_id = str(self.get_parameter("frame_id").value).strip() or "camera_optical_frame"
+        self.soft_ae_enabled = bool(self.get_parameter("soft_ae_enabled").value)
+        self.soft_ae_interval_sec = float(self.get_parameter("soft_ae_interval_sec").value)
+        self.soft_ae_target_luma = float(self.get_parameter("soft_ae_target_luma").value)
+        self.soft_ae_min_exposure = max(1, int(self.get_parameter("soft_ae_min_exposure").value))
+        self.soft_ae_max_exposure = min(140, int(self.get_parameter("soft_ae_max_exposure").value))
+        self.soft_ae_min_gain = max(0, int(self.get_parameter("soft_ae_min_gain").value))
+        self.soft_ae_max_gain = min(40, int(self.get_parameter("soft_ae_max_gain").value))
+        if self.soft_ae_interval_sec <= 0 or self.soft_ae_min_exposure > self.soft_ae_max_exposure or self.soft_ae_min_gain > self.soft_ae_max_gain:
+            raise ValueError("invalid bounded soft AE interval or limits")
         camera_info_file = str(self.get_parameter("camera_info_file").value).strip()
         image_topic = str(self.get_parameter("image_topic").value).strip() or "/camera/image_raw"
         camera_info_topic = str(self.get_parameter("camera_info_topic").value).strip() or "/camera/camera_info"
@@ -143,10 +164,109 @@ class OpenCVUVCCameraNode(Node):
         self.camera_info_pub = self.create_publisher(CameraInfo, camera_info_topic, 10)
 
         self._stop_event = threading.Event()
+        self._latest_frame = None
+        self._last_soft_ae_warning = 0.0
+        self._last_soft_ae_status = 0.0
+        if self.soft_ae_enabled:
+            self._soft_ae_exposure, self._soft_ae_gain = self._initialize_soft_ae()
+            self._soft_ae_thread = threading.Thread(
+                target=self._soft_ae_loop, name="opencv_uvc_soft_ae", daemon=True
+            )
+            self._soft_ae_thread.start()
+        else:
+            self._soft_ae_thread = None
         self._capture_thread = threading.Thread(
             target=self._capture_loop, name="opencv_uvc_capture", daemon=True
         )
         self._capture_thread.start()
+
+    def _initialize_soft_ae(self):
+        defaults = (120, 10)
+        try:
+            subprocess.run(
+                ["v4l2-ctl", "-d", self.video_device, "--set-ctrl=exposure_auto=1"],
+                check=True, capture_output=True, text=True, timeout=0.3,
+            )
+            result = subprocess.run(
+                ["v4l2-ctl", "-d", self.video_device, "--get-ctrl=exposure_absolute,gain"],
+                check=True, capture_output=True, text=True, timeout=0.3,
+            )
+            exposure = re.search(r"exposure_absolute:\s*(\d+)", result.stdout)
+            gain = re.search(r"(?:^|\n)gain:\s*(\d+)", result.stdout)
+            if exposure is None or gain is None:
+                raise ValueError("v4l2-ctl did not return exposure_absolute and gain")
+            current = (int(exposure.group(1)), int(gain.group(1)))
+            bounded = (
+                min(self.soft_ae_max_exposure, max(self.soft_ae_min_exposure, current[0])),
+                min(self.soft_ae_max_gain, max(self.soft_ae_min_gain, current[1])),
+            )
+            if bounded != current:
+                self._set_soft_ae_controls(*bounded)
+            self.get_logger().info("Soft AE initialized: exposure={}, gain={}".format(*bounded))
+            return bounded
+        except Exception as error:
+            self.get_logger().warning(
+                "Soft AE initialization failed ({}); using exposure=120, gain=10".format(error)
+            )
+            return defaults
+
+    def _set_soft_ae_controls(self, exposure, gain):
+        subprocess.run(
+            [
+                "v4l2-ctl", "-d", self.video_device,
+                "--set-ctrl=exposure_absolute={},gain={}".format(exposure, gain),
+            ],
+            check=True, capture_output=True, text=True, timeout=0.3,
+        )
+
+    def _soft_ae_loop(self):
+        while not self._stop_event.wait(self.soft_ae_interval_sec):
+            frame = self._latest_frame
+            if frame is None:
+                continue
+            try:
+                height, width = frame.shape[:2]
+                sample = frame[height // 4:3 * height // 4:4, width // 4:3 * width // 4:4]
+                gray = cv2.cvtColor(sample, cv2.COLOR_BGR2GRAY)
+                mean_luma = float(gray.mean())
+                p98 = float(np.percentile(gray, 98))
+                exposure, gain = self._soft_ae_exposure, self._soft_ae_gain
+                new_exposure, new_gain = exposure, gain
+                deviation = mean_luma - self.soft_ae_target_luma
+
+                if p98 >= 248.0 or deviation > 17.0:
+                    if gain > self.soft_ae_min_gain:
+                        new_gain = max(self.soft_ae_min_gain, gain - 4)
+                    else:
+                        step = min(25, max(5, int(abs(deviation) * 0.5)))
+                        new_exposure = max(self.soft_ae_min_exposure, exposure - step)
+                elif deviation < -17.0:
+                    if exposure < self.soft_ae_max_exposure:
+                        step = min(20, max(5, int(abs(deviation) * 0.35)))
+                        new_exposure = min(self.soft_ae_max_exposure, exposure + step)
+                    elif mean_luma >= 8.0 or gain < self.soft_ae_max_gain:
+                        new_gain = min(self.soft_ae_max_gain, gain + 4)
+
+                if (new_exposure, new_gain) != (exposure, gain):
+                    self._set_soft_ae_controls(new_exposure, new_gain)
+                    self._soft_ae_exposure, self._soft_ae_gain = new_exposure, new_gain
+                    self.get_logger().info(
+                        "Soft AE mean_luma={:.1f} p98={:.1f} exposure={} gain={}".format(
+                            mean_luma, p98, new_exposure, new_gain
+                        )
+                    )
+                elif time.monotonic() - self._last_soft_ae_status >= 2.0:
+                    self._last_soft_ae_status = time.monotonic()
+                    self.get_logger().info(
+                        "Soft AE stable: mean_luma={:.1f} p98={:.1f} exposure={} gain={}".format(
+                            mean_luma, p98, exposure, gain
+                        )
+                    )
+            except Exception as error:
+                now = time.monotonic()
+                if now - self._last_soft_ae_warning >= 5.0:
+                    self.get_logger().warning("Soft AE update failed: {}".format(error))
+                    self._last_soft_ae_warning = now
 
     def _capture_loop(self):
         last_warn_wall = 0.0
@@ -162,6 +282,9 @@ class OpenCVUVCCameraNode(Node):
 
             if self._stop_event.is_set() or not rclpy.ok():
                 break
+
+            if self.soft_ae_enabled:
+                self._latest_frame = frame
 
             stamp = self.get_clock().now().to_msg()
             img_msg = self.bridge.cv2_to_imgmsg(frame, encoding="bgr8")
@@ -189,6 +312,8 @@ class OpenCVUVCCameraNode(Node):
 
     def close(self):
         self._stop_event.set()
+        if self._soft_ae_thread is not None and self._soft_ae_thread.is_alive():
+            self._soft_ae_thread.join(timeout=1.0)
         if self._capture_thread.is_alive():
             self._capture_thread.join(timeout=2.0)
         if self.cap is not None and self.cap.isOpened():

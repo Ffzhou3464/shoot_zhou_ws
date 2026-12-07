@@ -4,14 +4,14 @@ camera_name: usb_cam
 camera_matrix:
   rows: 3
   cols: 3
-  data: [ 671.38664,    0.     ,  332.71825,
-            0.     ,  668.23485,  274.53603,
+  data: [ 452.197601,    0.     ,  326.852966,
+            0.     ,  452.197601,  243.303162,
             0.     ,    0.     ,    1.     ]
 distortion_model: plumb_bob
 distortion_coefficients:
   rows: 1
   cols: 5
-  data: [-0.496545, 0.234349, -0.012381, -0.004793, 0.000000]
+  data: [0.04473345, -0.05844790, -0.00019419, 0.00020981, 0.000000]
 rectification_matrix:
   rows: 3
   cols: 3
@@ -21,6 +21,6 @@ rectification_matrix:
 projection_matrix:
   rows: 3
   cols: 4
-  data: [ 586.48724,    0.     ,  332.97878,    0.     ,
-            0.     ,  622.78094,  275.6531 ,    0.     ,
+  data: [ 455.727414,    0.     ,  327.087188,    0.     ,
+            0.     ,  456.133224,  243.221861,    0.     ,
             0.     ,    0.     ,    1.     ,    0.     ]

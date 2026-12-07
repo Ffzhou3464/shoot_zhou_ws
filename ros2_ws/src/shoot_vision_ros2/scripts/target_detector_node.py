@@ -165,6 +165,10 @@ class TargetDetector(Node):
             "aruco_max_side_px",
             float(os.environ.get("ARUCO_MAX_SIDE_PX", "140.0")),
         )
+        raw_aim_x = os.environ.get("AIM_PIXEL_X", "").strip()
+        raw_aim_y = os.environ.get("AIM_PIXEL_Y", "").strip()
+        self.declare_parameter("aim_pixel_x", float(raw_aim_x) if raw_aim_x else 0.0)
+        self.declare_parameter("aim_pixel_y", float(raw_aim_y) if raw_aim_y else 0.0)
         self.bridge = CvBridge()
         self.fx, self.fy, self.cx, self.cy = 671.38664, 668.23485, 332.71825, 274.53603
         self.distortion = np.asarray([-0.496545, 0.234349, -0.012381, -0.004793, 0.0], dtype=np.float64)
@@ -182,6 +186,8 @@ class TargetDetector(Node):
             raise ValueError("fixed_target_distance must be greater than 0.1 m")
         self.aruco_min_side_px = float(self.get_parameter("aruco_min_side_px").value)
         self.aruco_max_side_px = float(self.get_parameter("aruco_max_side_px").value)
+        self.aim_pixel_x = float(self.get_parameter("aim_pixel_x").value)
+        self.aim_pixel_y = float(self.get_parameter("aim_pixel_y").value)
         self.ring_diameter = float(self.get_parameter("ring_diameter").value)
         self.ring_min_score = float(self.get_parameter("ring_min_score").value)
         self.ring_max_distance = float(self.get_parameter("ring_max_distance").value)
@@ -289,10 +295,13 @@ class TargetDetector(Node):
             qos_profile_sensor_data,
         )
         self.create_subscription(UInt8, "/shoot_sim/target_id", self.target_callback, 10)
+        aim_u, aim_v = self._aim_center()
+        aim_source = "custom" if (not self.simulation_mode and (self.aim_pixel_x > 0.0 or self.aim_pixel_y > 0.0)) else "optical_center"
         self.get_logger().info(
             "Target detector ready: dict_mode={}, undistort={}, IDs 1..8, tag_size={:.8f}m, "
-            "pose_mode={} fixed_target_distance={:.3f}m, and 52.png ring template".format(
-                self.aruco_dict_mode, self.undistort_image, self.tag_size, self.aruco_pose_mode, self.fixed_target_distance
+            "pose_mode={} fixed_target_distance={:.3f}m, aim_center=({:.2f},{:.2f})[{}], and 52.png ring template".format(
+                self.aruco_dict_mode, self.undistort_image, self.tag_size,
+                self.aruco_pose_mode, self.fixed_target_distance, aim_u, aim_v, aim_source
             )
         )
 
@@ -457,9 +466,17 @@ class TargetDetector(Node):
         u = float(np.mean(pts[:, 0]))
         v = float(np.mean(pts[:, 1]))
         tz = self.fixed_target_distance
-        tx = (u - self.cx) * tz / self.fx
-        ty = (v - self.cy) * tz / self.fy
+        aim_u, aim_v = self._aim_center()
+        tx = (u - aim_u) * tz / self.fx
+        ty = (v - aim_v) * tz / self.fy
         return None, None, float(tx), float(ty), float(tz), 0.0
+
+    def _aim_center(self):
+        if self.simulation_mode:
+            return self.cx, self.cy
+        aim_u = self.aim_pixel_x if self.aim_pixel_x > 0.0 else self.cx
+        aim_v = self.aim_pixel_y if self.aim_pixel_y > 0.0 else self.cy
+        return aim_u, aim_v
 
     def _marker(self, marker_id, stamp, x, y, z, size, color):
         marker = Marker()
@@ -544,20 +561,21 @@ class TargetDetector(Node):
                     "r={:.1f}:yellow={}:d={:.2f}:{}".format(radius, yellow_count, distance, reason)
                 )
 
+        aim_u, aim_v = self._aim_center()
         result = None
         method = "none"
         if use_template:
             score, _source, px, py, width, height, distance = best_valid
-            lateral = (px - self.cx) * distance / self.fx
-            vertical = (py - self.cy) * distance / self.fy
+            lateral = (px - aim_u) * distance / self.fx
+            vertical = (py - aim_v) * distance / self.fy
             result = (px, py, lateral, vertical, distance, score)
             method = "template:{}".format(_source)
         elif hough_valid:
             yellow_count, _center_score, px, py, radius, distance = max(hough_valid)
             result = (
                 px, py,
-                (px-self.cx)*distance/self.fx,
-                (py-self.cy)*distance/self.fy,
+                (px - aim_u) * distance / self.fx,
+                (py - aim_v) * distance / self.fy,
                 distance, 0.0,
             )
             method = "hough:yellow={}".format(yellow_count)
@@ -722,8 +740,9 @@ class TargetDetector(Node):
         if (self.image_pub.get_subscription_count() > 0
                 and now_wall - self._last_preview_wall >= self._preview_period):
             preview = self._prepare_undistort(raw_image).copy()
+            aim_u, aim_v = self._aim_center()
             preview_items = [(c, marker_id, tx, tz) for c, marker_id, tx, tz, _r, _t in aruco_items]
-            draw_detection_overlay(preview, self.cx, self.cy, preview_items, ring)
+            draw_detection_overlay(preview, aim_u, aim_v, preview_items, ring)
             try:
                 preview_msg = self.bridge.cv2_to_imgmsg(preview, encoding="bgr8")
                 preview_msg.header = message.header

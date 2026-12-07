@@ -450,7 +450,10 @@ class ShootControlNode(Node):
                     stable_frames = 0
                     command = Twist()
                     if allow_motion:
-                        command.linear.y = max(-0.06, min(0.06, -1.2 * lateral))
+                        lateral_cmd = max(-0.06, min(0.06, -1.2 * lateral))
+                        if not self.use_sim_time and 0.0 < abs(lateral_cmd) < 0.035:
+                            lateral_cmd = math.copysign(0.035, lateral_cmd)
+                        command.linear.y = lateral_cmd
             else:
                 if stamp_ns is None or self.get_clock().now().nanoseconds - stamp_ns > 500_000_000:
                     stable_frames = 0
@@ -925,6 +928,8 @@ class ShootControlNode(Node):
 
             command = Twist()
             lateral_speed = self._clamp(-1.2 * hub_x, -0.06, 0.06)
+            if not self.use_sim_time and 0.0 < abs(lateral_speed) < 0.035:
+                lateral_speed = math.copysign(0.035, lateral_speed)
             remaining = 0.25 - moved
             command.linear.y = math.copysign(
                 min(abs(lateral_speed), remaining / 0.05), lateral_speed

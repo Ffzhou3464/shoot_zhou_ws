@@ -89,6 +89,9 @@ def make_aruco_parameters(fast=False, border_bits=1):
     parameters.cornerRefinementMaxIterations = 15 if fast else 30
     parameters.cornerRefinementMinAccuracy = 0.1
     parameters.markerBorderBits = int(border_bits)
+    if int(border_bits) >= 2:
+        parameters.perspectiveRemovePixelPerCell = 6
+        parameters.perspectiveRemoveIgnoredMarginPerCell = 0.22
     return parameters
 
 

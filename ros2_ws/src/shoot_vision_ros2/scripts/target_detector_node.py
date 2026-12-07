@@ -77,6 +77,7 @@ class TargetDetector(Node):
         self.declare_parameter("illumination_grid_size", 8)
         self.declare_parameter("illumination_target_luma", 128.0)
         self.declare_parameter("simulation_mode", False)
+        self.declare_parameter("undistort_image", True)
         self.bridge = CvBridge()
         self.fx, self.fy, self.cx, self.cy = 671.38664, 668.23485, 332.71825, 274.53603
         self.distortion = np.asarray([-0.496545, 0.234349, -0.012381, -0.004793, 0.0], dtype=np.float64)
@@ -120,6 +121,12 @@ class TargetDetector(Node):
         self.camera_info_topic = str(self.get_parameter("camera_info_topic").value)
         self.camera_info_received = False
         self.simulation_mode = bool(self.get_parameter("simulation_mode").value)
+        self.undistort_image = bool(self.get_parameter("undistort_image").value)
+        self.raw_camera_matrix = self.camera_matrix.copy()
+        self.raw_distortion = self.distortion.copy()
+        self.undistort_size = None
+        self.undistort_map1 = None
+        self.undistort_map2 = None
         self.active_target_id = 255 if self.simulation_mode else None
         self.dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
         self.detector_parameters = make_aruco_parameters()
@@ -158,11 +165,10 @@ class TargetDetector(Node):
 
     def camera_info(self, message):
         if len(message.k) == 9 and message.k[0] > 0.0:
-            self.fx, self.fy = float(message.k[0]), float(message.k[4])
-            self.cx, self.cy = float(message.k[2]), float(message.k[5])
+            self.raw_camera_matrix = np.asarray(message.k, dtype=np.float64).reshape(3, 3)
             if len(message.d) >= 4:
-                self.distortion = np.asarray(message.d, dtype=np.float64)
-            self.camera_matrix = self._make_camera_matrix()
+                self.raw_distortion = np.asarray(message.d, dtype=np.float64)
+            self._set_detection_calibration()
             if not self.camera_info_received:
                 self.get_logger().info(
                     "CameraInfo active topic={} frame={} size={}x{} fx={:.3f} fy={:.3f} "
@@ -173,6 +179,41 @@ class TargetDetector(Node):
                     )
                 )
                 self.camera_info_received = True
+
+    def _set_detection_calibration(self, image_size=None):
+        self.undistort_map1 = self.undistort_map2 = None
+        self.undistort_size = None
+        if self.simulation_mode:
+            self.fx, self.fy = float(self.raw_camera_matrix[0, 0]), float(self.raw_camera_matrix[1, 1])
+            self.cx, self.cy = float(self.raw_camera_matrix[0, 2]), float(self.raw_camera_matrix[1, 2])
+            self.camera_matrix = self._make_camera_matrix()
+            self.distortion = self.raw_distortion.copy()
+        elif not self.undistort_image or not np.any(self.raw_distortion):
+            self.camera_matrix = self.raw_camera_matrix.copy()
+            self.distortion = self.raw_distortion.copy()
+        else:
+            width, height = image_size or (640, 480)
+            self.camera_matrix, _roi = cv2.getOptimalNewCameraMatrix(
+                self.raw_camera_matrix, self.raw_distortion,
+                (width, height), 0, (width, height),
+            )
+            self.undistort_map1, self.undistort_map2 = cv2.initUndistortRectifyMap(
+                self.raw_camera_matrix, self.raw_distortion, None,
+                self.camera_matrix, (width, height), cv2.CV_16SC2,
+            )
+            self.undistort_size = (width, height)
+            self.distortion = np.zeros(5, dtype=np.float64)
+        self.fx, self.fy = float(self.camera_matrix[0, 0]), float(self.camera_matrix[1, 1])
+        self.cx, self.cy = float(self.camera_matrix[0, 2]), float(self.camera_matrix[1, 2])
+
+    def _prepare_undistort(self, image):
+        height, width = image.shape[:2]
+        if (self.simulation_mode or not self.undistort_image
+                or not self.camera_info_received or not np.any(self.raw_distortion)):
+            return image
+        if self.undistort_size != (width, height):
+            self._set_detection_calibration((width, height))
+        return cv2.remap(image, self.undistort_map1, self.undistort_map2, cv2.INTER_LINEAR)
 
     def _marker(self, marker_id, stamp, x, y, z, size, color):
         marker = Marker()
@@ -324,6 +365,7 @@ class TargetDetector(Node):
         except Exception as error:
             self.get_logger().error("cv_bridge image conversion failed: {}".format(error))
             return
+        image = self._prepare_undistort(image)
         ring_active = not self.simulation_mode or self.active_target_id in (None, 0)
         raw_gray_std = float(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY).std()) if ring_active else 0.0
         preprocess_started = time.perf_counter()

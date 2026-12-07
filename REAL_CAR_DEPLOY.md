@@ -6,7 +6,7 @@
 |---|---|---|
 | 底盘、IMU、里程计 | Gazebo、`truth_odom.py`、仿真 EKF | `abot_driver_ros2` 的真实串口底盘、IMU 与 `hardware_ekf.yaml` |
 | 激光与地图定位 | `map_scan.py`、仿真静态 `map -> odom`、仿真 AMCL | 实车 `/scan`、真实建图地图与 AMCL（`tf_broadcast: true`） |
-| 相机与视觉 | Gazebo 相机、仿真 CameraInfo、`simulation_mode:=true` | 实机相机（默认普通 USB 相机 V4L2 640×480 YUYV 30fps；Orbbec 可显式切回）、`simulation_mode:=false`、线索服务与目标检测默认 50Hz |
+| 相机与视觉 | Gazebo 相机、仿真 CameraInfo、`simulation_mode:=true` | 实机相机（默认 Orbbec 640×480@60fps；V4L2 可通过环境变量切换）、`simulation_mode:=false`、视觉目标处理默认 60Hz；检测与线索节点使用 CameraInfo 实时去畸变 |
 | 靶标与场地 | `shoot_sim.py`、`target_motion.py`、Gazebo 世界 | 实际靶标与比赛场地 |
 
 `real_car.launch.py` 只启动硬件驱动、Nav2 和视觉，不包含 Gazebo、仿真里程计/雷达、靶标仿真或静态 `map -> odom`。
@@ -14,7 +14,7 @@
 ## 上电前五项必检
 
 1. 确认当前用户可访问底盘与发射器串口（默认 `/dev/abot`、`/dev/shoot`），并确认设备节点对应正确。
-2. 默认相机为普通 USB 相机 V4L2（`CAMERA_BACKEND=v4l2`、`CAMERA_PIXEL_FORMAT=YUYV`、`CAMERA_FPS=30`、`TARGET_RATE=50.0`）。实车测试确认当前镜像内 `v4l2_camera` 不支持 MJPG 输入；MJPG 会导致图像编码异常且不发布图像。若切回 Orbbec，显式设置 `CAMERA_BACKEND=orbbec`、`ORBBEC_LAUNCH_FILE=gemini2.launch.py`、`CAMERA_FPS=60`。
+2. 默认相机为 Orbbec 640×480@60fps（`CAMERA_BACKEND=orbbec`、`ORBBEC_LAUNCH_FILE=gemini2.launch.py`、`CAMERA_FPS=60`、`TARGET_RATE=60.0`）。当前相机未插入，实际帧率与 CameraInfo 畸变值待现场确认。需要普通 USB V4L2 相机时设置 `CAMERA_BACKEND=v4l2`；V4L2 的 MJPG 兼容问题仍按既有实测说明处理。
 3. 在 **1.5m、1.9m** 两个距离做实弹两点外参/落点标定，记录相机到枪口偏移及 `rotating_fire_lead`、`moving_fire_lead`。
 4. 首跑限制全向巡航速度为 **0.40m/s**、拐角速度为 **0.20m/s**；确认里程计、急停和速度方向后再逐步提高。
 5. 用真实场地地图（`real_maps/field_map.yaml`）启动 AMCL（`nav2_params_real.yaml`，`real_car.launch.py` 检测到 `field_map.yaml` 时自动将 `initial_pose` 重置为 `0, 0, 0, 0`），并核对 `map -> odom -> base_footprint` 连通。
@@ -26,7 +26,7 @@
 - 远程命令行操作统一使用有线网或同一稳定热点入口；先确认 SSH 链路，再启动长时间建图或遥测。
 - 无显示器部署可不启动 RViz；遥测桥仅在活跃图像源上编码 JPEG，地图通过 map_version 协商减少重复传输。
 - fastdds_local_shm.xml 的 UDP 白名单限制为 loopback，ROS 2 节点间数据应走本机共享内存；不要把此配置用于跨主机 ROS 2 通信。
-- 默认摄像头处理频率为 50 Hz（`TARGET_RATE=50.0`）；相机默认使用普通 USB 相机 V4L2（`CAMERA_BACKEND=v4l2`、`CAMERA_PIXEL_FORMAT=YUYV`、`CAMERA_FPS=30`）。实测 640×480 YUYV 约 29.5–29.9 Hz；当前镜像的 `v4l2_camera` 对 MJPG 报不支持并异常退出。切回 Orbbec 时设置 `CAMERA_BACKEND=orbbec`、`ORBBEC_LAUNCH_FILE=gemini2.launch.py`、`CAMERA_FPS=60`。其他参数可设置 `VIDEO_DEVICE`、`TARGET_RATE`、`TAG_SIZE` 后由 `docker/run_real_car.sh` 透传。
+- 默认相机为 Orbbec 640×480@60fps（`CAMERA_BACKEND=orbbec`、`ORBBEC_LAUNCH_FILE=gemini2.launch.py`），视觉处理率默认 60 Hz。目标检测与线索识别节点读取 `/camera/camera_info` 并对非零畸变的图像实时去畸变；Gazebo simulation_mode 下自动跳过去畸变。相机当前未插入，实际帧率和出厂 CameraInfo 待现场验证。V4L2 可设置 `CAMERA_BACKEND=v4l2` 作为备选；其 MJPG 兼容限制仍按既有实测说明处理。其他参数可设置 `VIDEO_DEVICE`、`TARGET_RATE`、`TAG_SIZE` 后由 `docker/run_real_car.sh` 透传。
 - 可选 `CAMERA_APPLY_V4L2=1` 会用 v4l2-ctl 设置 640×480，像素格式跟随 `CAMERA_PIXEL_FORMAT`（默认 YUYV）。曝光自动模式与绝对曝光值需按摄像头实际支持的 controls 显式设置 CAMERA_EXPOSURE_AUTO / CAMERA_EXPOSURE_ABSOLUTE；未设置时保留摄像头当前曝光。启动脚本会先读取 controls，兼容 auto_exposure / exposure_auto 与 exposure_time_absolute / exposure_absolute；设备不支持或设置失败时记录 WARNING 并继续启动视觉栈。
 
 ## 命令行运行与容器内 RViz2

@@ -17,7 +17,7 @@ from ament_index_python.packages import get_package_share_directory
 from cv_bridge import CvBridge
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
-from sensor_msgs.msg import Image
+from sensor_msgs.msg import CameraInfo, Image
 from std_srvs.srv import Trigger
 
 from illumination import preprocess_illumination
@@ -43,6 +43,8 @@ class ClueDetectionNode(Node):
         super().__init__("shoot_clue_detection")
         share = Path(get_package_share_directory("shoot_vision_ros2"))
         self.declare_parameter("image_topic", "/camera/image_raw")
+        self.declare_parameter("camera_info_topic", "/camera/camera_info")
+        self.declare_parameter("undistort_image", True)
         self.declare_parameter("fruit_model_path", str(share / "models" / "fruit_cls.onnx"))
         self.declare_parameter("confidence_threshold", 0.90)
         self.declare_parameter("api_timeout", 3.0)
@@ -54,6 +56,12 @@ class ClueDetectionNode(Node):
         self.bridge = CvBridge()
         self.frame_message = None
         self.frame_lock = threading.Lock()
+        self.undistort_image = bool(self.get_parameter("undistort_image").value)
+        self.camera_matrix = None
+        self.distortion = None
+        self.undistort_size = None
+        self.undistort_map1 = None
+        self.undistort_map2 = None
         self.session = None
         self.ocr = None
         self.last_ocr_text = ""
@@ -78,6 +86,12 @@ class ClueDetectionNode(Node):
             self.image_callback,
             qos_profile_sensor_data,
         )
+        self.create_subscription(
+            CameraInfo,
+            str(self.get_parameter("camera_info_topic").value),
+            self.camera_info_callback,
+            qos_profile_sensor_data,
+        )
         self.service = self.create_service(Trigger, "/clue_detection", self.detect_clue)
         self._warmup()
         self.get_logger().info("/clue_detection ready; expecting a full 640x480 camera frame")
@@ -85,6 +99,40 @@ class ClueDetectionNode(Node):
     def image_callback(self, message):
         with self.frame_lock:
             self.frame_message = message
+
+    def camera_info_callback(self, message):
+        if len(message.k) != 9 or message.k[0] <= 0.0:
+            return
+        self.camera_matrix = np.asarray(message.k, dtype=np.float64).reshape(3, 3)
+        self.distortion = np.asarray(message.d, dtype=np.float64)
+        self.undistort_size = None
+        self.undistort_map1 = self.undistort_map2 = None
+        if self.undistort_image and np.any(self.distortion) and message.width > 0 and message.height > 0:
+            size = (int(message.width), int(message.height))
+            new_matrix, _roi = cv2.getOptimalNewCameraMatrix(
+                self.camera_matrix, self.distortion, size, 0, size,
+            )
+            self.undistort_map1, self.undistort_map2 = cv2.initUndistortRectifyMap(
+                self.camera_matrix, self.distortion, None, new_matrix,
+                size, cv2.CV_16SC2,
+            )
+            self.undistort_size = size
+
+    def _undistort(self, image):
+        height, width = image.shape[:2]
+        if not self.undistort_image or self.camera_matrix is None or self.distortion is None or not np.any(self.distortion):
+            return image
+        size = (width, height)
+        if self.undistort_size != size:
+            new_matrix, _roi = cv2.getOptimalNewCameraMatrix(
+                self.camera_matrix, self.distortion, size, 0, size,
+            )
+            self.undistort_map1, self.undistort_map2 = cv2.initUndistortRectifyMap(
+                self.camera_matrix, self.distortion, None, new_matrix,
+                size, cv2.CV_16SC2,
+            )
+            self.undistort_size = size
+        return cv2.remap(image, self.undistort_map1, self.undistort_map2, cv2.INTER_LINEAR)
 
     def _load_onnx(self):
         if self.session is None:
@@ -357,6 +405,7 @@ class ClueDetectionNode(Node):
             response.message = "Could not convert /camera/image_raw: {}".format(error)
             self.get_logger().error(response.message)
             return response
+        image = self._undistort(image)
         preprocess_started = time.perf_counter()
         image = preprocess_illumination(
             image,

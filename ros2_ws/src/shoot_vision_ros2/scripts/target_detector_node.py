@@ -90,6 +90,7 @@ def make_aruco_parameters(fast=False, border_bits=1):
     parameters.cornerRefinementMinAccuracy = 0.1
     parameters.markerBorderBits = int(border_bits)
     if int(border_bits) >= 2:
+        parameters.polygonalApproxAccuracyRate = 0.05
         parameters.perspectiveRemovePixelPerCell = 6
         parameters.perspectiveRemoveIgnoredMarginPerCell = 0.22
     return parameters
@@ -406,38 +407,34 @@ class TargetDetector(Node):
         self._last_aruco_roi = (x0, y0, x1, y1)
 
     def _detect_real_markers(self, gray):
-        height, width = gray.shape[:2]
-        used_roi = (
-            self._last_aruco_roi is not None
-            and self._roi_streak < self._roi_refresh_interval
-        )
-        corners = []
-        ids = None
-        if used_roi:
-            x0, y0, x1, y1 = self._last_aruco_roi
-            roi_corners, roi_ids, _ = self.aruco_detector.detectMarkers(gray[y0:y1, x0:x1])
-            corners, ids = self._valid_marker_detections(roi_corners, roi_ids)
-            if corners:
-                offset = np.asarray([[[x0, y0]]], dtype=np.float32)
-                corners = [np.asarray(corner, dtype=np.float32) + offset for corner in corners]
-                self._roi_streak += 1
-            else:
-                used_roi = False
-                self._roi_streak = 0
+        full_corners, full_ids, _ = self.aruco_detector.detectMarkers(gray)
+        corners, ids = self._valid_marker_detections(full_corners, full_ids)
+        merged = {}
+        if ids is not None:
+            for corner, raw_id in zip(corners, ids.flatten()):
+                marker_id = int(raw_id)
+                if marker_id not in merged:
+                    merged[marker_id] = corner
 
-        if not used_roi:
-            full_corners, full_ids, _ = self.aruco_detector.detectMarkers(gray)
-            corners, ids = self._valid_marker_detections(full_corners, full_ids)
-            self._roi_streak = 0
-            if not corners and self.illumination_enabled:
-                enhanced = self.illumination_clahe.apply(gray)
-                enhanced_corners, enhanced_ids, _ = self.aruco_detector.detectMarkers(enhanced)
-                corners, ids = self._valid_marker_detections(enhanced_corners, enhanced_ids)
-            if not corners:
-                self._last_aruco_roi = None
+        if self.illumination_enabled:
+            eq = self.illumination_clahe.apply(gray)
+            sharp = cv2.addWeighted(eq, 1.5, cv2.GaussianBlur(eq, (0, 0), 1.0), -0.5, 0)
+            enh_corners, enh_ids, _ = self.aruco_detector.detectMarkers(sharp)
+            enh_valid_corners, enh_valid_ids = self._valid_marker_detections(enh_corners, enh_ids)
+            if enh_valid_ids is not None:
+                for corner, raw_id in zip(enh_valid_corners, enh_valid_ids.flatten()):
+                    marker_id = int(raw_id)
+                    if marker_id not in merged:
+                        merged[marker_id] = corner
 
-        if corners:
+        if merged:
+            corners = list(merged.values())
+            ids = np.asarray([[marker_id] for marker_id in merged.keys()], dtype=np.int32)
             self._update_aruco_roi(corners, gray.shape)
+        else:
+            corners, ids = [], None
+            self._last_aruco_roi = None
+        self._roi_streak = 0
         return corners, ids
 
     def _solve_real_marker_pose(self, image_points):

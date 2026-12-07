@@ -290,7 +290,7 @@ class TargetDetector(Node):
                 )
         self._last_aruco_roi = None
         self._roi_streak = 0
-        self._roi_refresh_interval = 6
+        self._roi_refresh_interval = 0
         self._roi_margin = 100
         self._last_preview_wall = 0.0
         self._preview_period = 1.0 / 15.0

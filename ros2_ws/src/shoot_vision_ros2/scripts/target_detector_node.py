@@ -90,7 +90,14 @@ def make_aruco_parameters(fast=False, border_bits=1):
     parameters.cornerRefinementMinAccuracy = 0.1
     parameters.markerBorderBits = int(border_bits)
     if int(border_bits) >= 2:
+        parameters.adaptiveThreshWinSizeMin = 11
+        parameters.adaptiveThreshWinSizeMax = 23
+        parameters.adaptiveThreshWinSizeStep = 12
+        parameters.minMarkerPerimeterRate = 0.035
+        parameters.maxMarkerPerimeterRate = 1.5
         parameters.polygonalApproxAccuracyRate = 0.05
+        parameters.cornerRefinementWinSize = 3
+        parameters.cornerRefinementMaxIterations = 15
         parameters.perspectiveRemovePixelPerCell = 6
         parameters.perspectiveRemoveIgnoredMarginPerCell = 0.22
     return parameters
@@ -407,13 +414,15 @@ class TargetDetector(Node):
         self._last_aruco_roi = (x0, y0, x1, y1)
 
     def _detect_real_markers(self, gray):
-        upscaled = cv2.resize(gray, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+        sharp = cv2.addWeighted(gray, 1.6, cv2.GaussianBlur(gray, (0, 0), 1.0), -0.6, 0)
+        upscaled = cv2.resize(sharp, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
         full_corners, full_ids, _ = self.aruco_detector.detectMarkers(upscaled)
         corners, ids = self._valid_marker_detections(full_corners, full_ids)
         if not corners and self.illumination_enabled:
-            eq = self.illumination_clahe.apply(upscaled)
+            eq = self.illumination_clahe.apply(gray)
             sharp = cv2.addWeighted(eq, 1.5, cv2.GaussianBlur(eq, (0, 0), 1.0), -0.5, 0)
-            enh_corners, enh_ids, _ = self.aruco_detector.detectMarkers(sharp)
+            upscaled = cv2.resize(sharp, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+            enh_corners, enh_ids, _ = self.aruco_detector.detectMarkers(upscaled)
             corners, ids = self._valid_marker_detections(enh_corners, enh_ids)
 
         if corners:

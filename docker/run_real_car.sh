@@ -211,7 +211,7 @@ nav_args=(ros2 launch shoot_bringup real_car.launch.py \
     "orbbec_launch_file:=${ORBBEC_LAUNCH_FILE:-gemini2.launch.py}" \
     "camera_pixel_format:=${CAMERA_PIXEL_FORMAT:-MJPG}" \
     "camera_fps:=${CAMERA_FPS:-60}" \
-    "target_tag_size:=${TAG_SIZE:-0.07}" \
+    "target_tag_size:=${TAG_SIZE:-0.05}" \
     "target_processing_rate:=${TARGET_RATE:-120.0}")
 if [[ -n "$map_arg" ]]; then nav_args+=("$map_arg"); fi
 nav_args+=("$@")
@@ -226,7 +226,7 @@ launch_logged vision ros2 launch shoot_bringup real_car.launch.py \
     "orbbec_launch_file:=${ORBBEC_LAUNCH_FILE:-gemini2.launch.py}" \
     "camera_pixel_format:=${CAMERA_PIXEL_FORMAT:-MJPG}" \
     "camera_fps:=${CAMERA_FPS:-60}" \
-    "target_tag_size:=${TAG_SIZE:-0.07}" \
+    "target_tag_size:=${TAG_SIZE:-0.05}" \
     "target_processing_rate:=${TARGET_RATE:-120.0}"
 launch_logged bridge ros2 run shoot_bringup web_telemetry_bridge.py
 if [[ "$mode" == slam ]]; then
@@ -423,7 +423,7 @@ configure_camera() {
 }
 if [[ "${CAMERA_BACKEND:-opencv_uvc}" == "orbbec" || -e "${VIDEO_DEVICE:-/dev/video0}" ]]; then
   if [[ "${CAMERA_BACKEND:-opencv_uvc}" != "orbbec" ]]; then configure_camera; fi
-  setsid ros2 launch shoot_bringup real_car.launch.py use_hardware:=false use_navigation:=false use_lidar:=false use_camera:=true use_vision:=true use_slam:=false video_device:="${VIDEO_DEVICE:-/dev/video0}" camera_backend:="${CAMERA_BACKEND:-opencv_uvc}" orbbec_launch_file:="${ORBBEC_LAUNCH_FILE:-gemini2.launch.py}" camera_pixel_format:="${CAMERA_PIXEL_FORMAT:-MJPG}" camera_fps:="${CAMERA_FPS:-60}" target_tag_size:="${TAG_SIZE:-0.07}" target_processing_rate:="${TARGET_RATE:-120.0}" >>/ws/real_logs/vision.log 2>&1 &
+  setsid ros2 launch shoot_bringup real_car.launch.py use_hardware:=false use_navigation:=false use_lidar:=false use_camera:=true use_vision:=true use_slam:=false video_device:="${VIDEO_DEVICE:-/dev/video0}" camera_backend:="${CAMERA_BACKEND:-opencv_uvc}" orbbec_launch_file:="${ORBBEC_LAUNCH_FILE:-gemini2.launch.py}" camera_pixel_format:="${CAMERA_PIXEL_FORMAT:-MJPG}" camera_fps:="${CAMERA_FPS:-60}" target_tag_size:="${TAG_SIZE:-0.05}" target_processing_rate:="${TARGET_RATE:-120.0}" >>/ws/real_logs/vision.log 2>&1 &
   pids+=("$!")
   setsid ros2 run shoot_bringup web_telemetry_bridge.py >>/ws/real_logs/bridge.log 2>&1 &
   pids+=("$!")
@@ -510,7 +510,7 @@ docker_args=(
     -e "LIDAR_BAUDRATE=${LIDAR_BAUDRATE:-1000000}"
     -e "LIDAR_SCAN_MODE=${LIDAR_SCAN_MODE-DenseBoost}"
     -e "LIDAR_SCAN_FREQUENCY=${LIDAR_SCAN_FREQUENCY:-10.0}"
-    -e "TAG_SIZE=${TAG_SIZE:-0.07}"
+    -e "TAG_SIZE=${TAG_SIZE:-0.05}"
     -e "TARGET_RATE=${TARGET_RATE:-120.0}"
     -e "ARUCO_DICT_MODE=${ARUCO_DICT_MODE:-alvar_5x5}"
     -e "ARUCO_POSE_MODE=${ARUCO_POSE_MODE:-fixed_distance}"

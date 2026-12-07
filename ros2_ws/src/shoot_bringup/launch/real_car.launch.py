@@ -259,7 +259,7 @@ def generate_launch_description():
         DeclareLaunchArgument("camera_fps", default_value="60"),
         DeclareLaunchArgument("use_slam", default_value="false"),
         DeclareLaunchArgument("target_processing_rate", default_value="50.0"),
-        DeclareLaunchArgument("target_tag_size", default_value="0.07"),
+        DeclareLaunchArgument("target_tag_size", default_value="0.05"),
         hardware_launch,
         lidar,
         camera,

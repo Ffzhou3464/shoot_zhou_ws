@@ -78,7 +78,7 @@ def generate_launch_description():
         DeclareLaunchArgument("imu_calibration_file", default_value=calibration_file),
         DeclareLaunchArgument("use_shooter", default_value="true"),
         DeclareLaunchArgument("use_ekf", default_value="true"),
-        DeclareLaunchArgument("laser_yaw", default_value="3.14159265359"),
+        DeclareLaunchArgument("laser_yaw", default_value="3.08295"),
         robot_state_publisher,
         joint_state_publisher,
         camera_optical_tf,

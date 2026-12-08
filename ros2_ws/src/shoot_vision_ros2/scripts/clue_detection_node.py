@@ -196,7 +196,18 @@ class ClueDetectionNode(Node):
     def _load_ocr(self):
         if self.ocr is None:
             from rapidocr_onnxruntime import RapidOCR
-            self.ocr = RapidOCR(use_cls=False)
+            try:
+                self.ocr = RapidOCR(
+                    use_cls=False,
+                    text_score=0.5,
+                    det_limit_side_len=480,
+                    det_limit_type="max",
+                    rec_batch_num=8,
+                    intra_op_num_threads=2,
+                    inter_op_num_threads=1,
+                )
+            except TypeError:
+                self.ocr = RapidOCR(use_cls=False)
         return self.ocr
 
     def _api_key(self):
@@ -286,79 +297,141 @@ class ClueDetectionNode(Node):
         def local_answer(text):
             text = re.sub(r"\s+", "", text or "")
             chinese_digits = {
-                "零": 0, "一": 1, "二": 2, "两": 2, "三": 3,
-                "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9,
+                "零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "俩": 2,
+                "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9,
             }
 
             def replace_chinese_number(match):
                 number = match.group(0)
+                if number == "一" and match.string[match.end():].startswith(("共", "样")):
+                    return number
                 if "十" not in number:
-                    return str(chinese_digits[number])
+                    return str(chinese_digits[number]) if number in chinese_digits else number
                 tens, ones = number.split("十", 1)
-                return str((chinese_digits[tens] if tens else 1) * 10 + (chinese_digits[ones] if ones else 0))
+                if "十" in ones or (tens and tens not in chinese_digits) or (ones and ones not in chinese_digits):
+                    return number
+                tens_value = chinese_digits[tens] if tens else 1
+                ones_value = chinese_digits[ones] if ones else 0
+                return str(tens_value * 10 + ones_value)
 
-            text = re.sub(
-                r"[一二两三四五六七八九]?十[一二两三四五六七八九]?|[零一二两三四五六七八九]",
-                replace_chinese_number,
-                text,
-            )
-            expression = re.search(r"(?<!\d)(\d{1,2})([+-])(\d{1,2})(?!\d)", text)
+            text = re.sub(r"[零〇一二两俩三四五六七八九十]+", replace_chinese_number, text)
+            expression = re.search(r"(?<!\d)(\d{1,2})\s*([+\-*/×÷])\s*(\d{1,2})(?!\d)", text)
             if expression:
                 first_value = int(expression.group(1))
                 second_value = int(expression.group(3))
-                result = first_value + second_value if expression.group(2) == "+" else first_value - second_value
+                operator = expression.group(2)
+                if operator == "+":
+                    result = first_value + second_value
+                elif operator == "-":
+                    result = first_value - second_value
+                elif operator in ("*", "×"):
+                    result = first_value * second_value
+                elif second_value == 0 or first_value % second_value:
+                    return None
+                else:
+                    result = first_value // second_value
                 if result in range(1, 6):
                     return result
 
-            units = r"(?:个|只|支|辆|朵|颗|本|件|块|根|瓶|张|条|棵|把|枚|双|盒|头|匹|尾|粒|株|片)"
+            units = (
+                r"(?:厘米|个|只|支|枝|辆|朵|颗|本|件|块|根|瓶|张|条|棵|把|枚|双|盒|头|匹|尾|粒|株|片|"
+                r"盆|名|位|人|天|页|道|题|袋|箱|杯|盘|碗|元|角|分|米|斤|克|份)"
+            )
             counts = list(re.finditer(r"(?<!\d)(\d{1,2})" + units, text))
             if not counts:
                 return None
 
-            subtraction = r"(?:送给|送走|吃掉|吃了|拿走|取走|摘走|飞走|开走|用掉|用去|剪掉|减去|拿出|取出|带走)"
-            addition = r"(?:买来|买了|飞来|开来|增加|加上|又来|多了|放入|放进|收到)"
-            no_action = re.search(
-                r"(?:没有|没|未)(?:[\u4e00-\u9fff]{0,8})?(?:拿走|取走|吃掉|送走|送给|摘走|飞走|开走|用掉|带走)",
-                text,
+            subtraction_words = (
+                "送给", "送出", "送走", "送了", "借给", "借出", "借走", "吃掉", "吃了", "喝掉", "喝了",
+                "拿走", "拿了", "取走", "取出", "摘走", "摘了", "飞走", "飞了", "开走了", "开走", "跑走",
+                "跑了", "游走", "游了", "用掉", "用去", "用了", "剪掉", "剪去", "减去", "拿出", "带走",
+                "卖掉", "卖出", "丢了", "弄丢", "坏了", "破了", "少了", "去掉", "划掉", "删掉", "剩下", "还剩",
             )
+            addition_words = (
+                "又买来", "买来", "买了", "又飞来", "飞来", "又开来", "开来", "又来了", "来了", "又跑来",
+                "跑来", "增加了", "增加", "加上", "又来", "多了", "放入", "放进", "收到", "借来", "捡到",
+                "捡了", "合起来", "一共", "共有", "总共",
+            )
+            subtraction = r"(?:" + "|".join(sorted(subtraction_words, key=len, reverse=True)) + r")"
+            addition = r"(?:" + "|".join(sorted(addition_words, key=len, reverse=True)) + r")"
+            actions = r"(?:" + "|".join(sorted(
+                subtraction_words + addition_words, key=len, reverse=True
+            )) + r")"
+
+            no_action = re.search(r"(?:没有|没|未)(?:[\u4e00-\u9fff]{0,8})?" + actions, text)
             if no_action and no_action.start() >= counts[0].end():
                 value = int(counts[0].group(1))
                 return value if value in range(1, 6) else None
 
+            comparison = r"(?:多几个|少几个|多多少|少多少|相差|差多少|一样多)"
+            if re.search(comparison, text) and len(counts) == 2:
+                result = abs(int(counts[0].group(1)) - int(counts[1].group(1)))
+                return result if result in range(1, 6) else None
+
+            group_unit = r"(?:组|排|盒|袋)"
+            per_group = re.search(
+                r"(?<!\d)(\d{1,2})" + group_unit + r"[^0-9]{0,24}每[^0-9]{0,12}(\d{1,2})" + units,
+                text,
+            )
+            each_group = re.search(
+                r"每[^0-9]{0,16}(\d{1,2})" + units + r"[^0-9]{0,32}(\d{1,2})" + group_unit
+                + r"[^0-9]{0,12}(?:共|一共|总共)",
+                text,
+            )
+            each_then_group = re.search(
+                r"每[^0-9]{0,16}(\d{1,2})" + units + r"[^0-9]{0,16}(?:共|一共|总共)"
+                + r"[^0-9]{0,12}(\d{1,2})" + group_unit,
+                text,
+            )
+            multiplication = per_group or each_group or each_then_group
+            if multiplication:
+                result = int(multiplication.group(1)) * int(multiplication.group(2))
+                return result if result in range(1, 6) else None
+
+            average_division = re.search(r"(?:平均分给|平均分|分成\d{1,2}份|每[^0-9]{0,12}分)", text)
+            if average_division and len(counts) >= 2:
+                total = int(counts[0].group(1))
+                parts = int(counts[1].group(1))
+                if parts > 0 and total % parts == 0:
+                    result = total // parts
+                    return result if result in range(1, 6) else None
+                return None
+
+            if re.search(r"(?:一共|总共|合起来)", text) and not re.search(subtraction, text):
+                result = sum(int(match.group(1)) for match in counts)
+                return result if result in range(1, 6) else None
+
+            result = int(counts[0].group(1))
             for first, second in zip(counts, counts[1:]):
                 operation = text[first.end():second.start()]
-                if re.search(subtraction, operation):
-                    result = int(first.group(1)) - int(second.group(1))
-                    if result in range(1, 6):
-                        return result
-                elif re.search(addition, operation):
-                    result = int(first.group(1)) + int(second.group(1))
-                    if result in range(1, 6):
-                        return result
-            return None
+                is_subtraction = bool(re.search(subtraction, operation))
+                is_addition = bool(re.search(addition, operation))
+                if is_subtraction == is_addition:
+                    return None
+                if is_subtraction:
+                    result -= int(second.group(1))
+                else:
+                    result += int(second.group(1))
+            if len(counts) == 1:
+                return None
+            return result if result in range(1, 6) else None
 
-        text = read_text(image)
-        self.get_logger().info("RapidOCR full-frame text: {}".format(text[:180] or "<empty>"))
-        if len(text) < 4 or local_answer(text) is None:
-            gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-            board_thresh = max(135, min(200, int(np.percentile(gray, 80))))
-            mask = cv2.inRange(gray, board_thresh, 255)
-            mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
-            contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-            candidates = []
-            height, width = gray.shape
-            for contour in contours:
-                x, y, w, h = cv2.boundingRect(contour)
-                if w >= 60 and h >= 50 and w < width * .85 and h < height * .95:
-                    candidates.append((cv2.contourArea(contour), x, y, w, h))
-            if candidates:
-                _, x, y, w, h = max(candidates)
-                crop = image[max(0, y-8):min(height, y+h+8), max(0, x-8):min(width, x+w+8)]
-                board_text = read_text(cv2.resize(crop, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC))
-                self.get_logger().info("RapidOCR enlarged-board text: {}".format(board_text[:180] or "<empty>"))
-                if len(board_text) > len(text):
-                    text = board_text
-        doubao_answer = None
+        roi = image[:max(1, int(image.shape[0] * 0.82)), :]
+        text = read_text(roi)
+        self.get_logger().info("RapidOCR ROI text: {}".format(text[:180] or "<empty>"))
+        self.last_ocr_text = text
+        answer = local_answer(text)
+        if answer is not None:
+            self.get_logger().info("Local arithmetic parse returned {} from OCR".format(answer))
+            self.get_logger().info(
+                "TIMING rapidocr_ocr_ms={:.2f} doubao_text_ms={:.2f} total_math_ms={:.2f}".format(
+                    ocr_ms,
+                    doubao_text_ms,
+                    (time.perf_counter() - start) * 1000.0,
+                )
+            )
+            return answer
+
         if len(text) >= 4 and self._api_key() and (
             os.environ.get("DOUBAO_MODEL") or os.environ.get("DOUBAO_ENDPOINT_ID")
         ):
@@ -368,14 +441,9 @@ class ClueDetectionNode(Node):
                 "答案必须是 1 到 5 的整数；无法确定时输出 {\"math_ans\": 0}。题目：" + text
             )
             doubao_text_ms = (time.perf_counter() - doubao_start) * 1000.0
-            doubao_answer = self._math_answer(json.dumps(result, ensure_ascii=False)) if result else None
-        self.last_ocr_text = text
-        if doubao_answer is not None:
-            answer = doubao_answer
+            answer = self._math_answer(json.dumps(result, ensure_ascii=False)) if result else None
         else:
-            answer = local_answer(text)
-            if answer is not None:
-                self.get_logger().info("Local arithmetic parse returned {} from OCR".format(answer))
+            answer = None
         self.get_logger().info(
             "TIMING rapidocr_ocr_ms={:.2f} doubao_text_ms={:.2f} total_math_ms={:.2f}".format(
                 ocr_ms,

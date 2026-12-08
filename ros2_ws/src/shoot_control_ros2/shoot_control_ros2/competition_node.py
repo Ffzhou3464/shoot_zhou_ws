@@ -2113,13 +2113,14 @@ class ShootControlNode(Node):
                     x, station_y, yaw_deg
                 )
                 pose_error = math.hypot(expected_x - pose[0], expected_y - pose[1])
+                ring_pose_tolerance = 0.08 if self.use_sim_time else 0.15
                 self.get_logger().info(
                     "RESULT stage=ring_pose_check status={} tf=({:.3f},{:.3f}) center_error_cm={:.2f}".format(
-                        "SUCCEEDED" if pose_error <= 0.08 else "RETRIM",
+                        "SUCCEEDED" if pose_error <= ring_pose_tolerance else "RETRIM",
                         pose[0], pose[1], pose_error * 100.0,
                     )
                 )
-                if pose_error > 0.08:
+                if pose_error > ring_pose_tolerance:
                     if not self._task_pose_trim(name, x, y, yaw_deg):
                         return False
                     alignment = self._align_to_target(0, allow_motion=True)
@@ -2136,7 +2137,7 @@ class ShootControlNode(Node):
                     )
                     if pose is None or math.hypot(
                         expected_x - pose[0], expected_y - pose[1]
-                    ) > (0.03 if self.use_sim_time else 0.06):
+                    ) > (0.03 if self.use_sim_time else 0.20):
                         self.get_logger().error("Ring shot position exceeded the task-center tolerance after re-trim")
                         return False
             elif name == "rotating":

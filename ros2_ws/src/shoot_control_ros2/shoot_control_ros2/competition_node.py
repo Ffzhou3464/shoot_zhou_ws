@@ -1982,6 +1982,10 @@ class ShootControlNode(Node):
         self.get_logger().info("RESULT competition status=STARTED")
         self._play_mp3(self.mp3_dir / "start.mp3")
 
+        if not self.use_sim_time:
+            target_meta = UInt8()
+            target_meta.data = 255
+            self.sim_target_pub.publish(target_meta)
         if not self._navigate_route("start_to_clue", clue_route, nav2_poses=clue_nav2):
             self.get_logger().error("Competition aborted before reaching the clue point")
             return False
@@ -2043,7 +2047,7 @@ class ShootControlNode(Node):
         for index, (name, x, y, yaw_deg, target_id, entry_x) in enumerate(routes):
             station_y = y if not self.use_sim_time else y + BASE_LINK_OFFSET_X
             target_meta = UInt8()
-            target_meta.data = int(target_id)
+            target_meta.data = 255 if not self.use_sim_time else int(target_id)
             self.sim_target_pub.publish(target_meta)
             if index == 0:
                 route_name = "clue_to_ring"
@@ -2084,6 +2088,9 @@ class ShootControlNode(Node):
             if not self._navigate_route(route_name, fast_waypoints, nav2_poses):
                 self.get_logger().error("Competition aborted while navigating {}".format(name))
                 return False
+            if not self.use_sim_time:
+                target_meta.data = int(target_id)
+                self.sim_target_pub.publish(target_meta)
             if not self._task_pose_trim(name, x, y, yaw_deg):
                 self.get_logger().error("Competition aborted while centering at {} station".format(name))
                 return False
@@ -2179,6 +2186,10 @@ class ShootControlNode(Node):
             if not self._post_shot_dwell():
                 return False
 
+        if not self.use_sim_time:
+            target_meta = UInt8()
+            target_meta.data = 255
+            self.sim_target_pub.publish(target_meta)
         end_arrived = (
             self._follow_omni_waypoints("end_translation", [tuple(finish_goal)])
             if self.fast_omni_executor

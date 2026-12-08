@@ -239,7 +239,9 @@ launch_logged vision ros2 launch shoot_bringup real_car.launch.py \
     "camera_fps:=${CAMERA_FPS:-60}" \
     "target_tag_size:=${TAG_SIZE:-0.05}" \
     "target_processing_rate:=${TARGET_RATE:-120.0}"
-launch_logged bridge ros2 run shoot_bringup web_telemetry_bridge.py
+if [[ "$mode" != start || "${ENABLE_WEB_BRIDGE:-0}" == 1 ]]; then
+    launch_logged bridge ros2 run shoot_bringup web_telemetry_bridge.py
+fi
 if [[ "$mode" == slam ]]; then
     wait_for_active /slam_toolbox
     save_map_on_exit=true

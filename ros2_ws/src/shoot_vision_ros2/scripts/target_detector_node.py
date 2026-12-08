@@ -442,6 +442,12 @@ class TargetDetector(Node):
 
     def target_callback(self, message):
         self.active_target_id = int(message.data)
+        if self.active_target_id == 255 and not self.simulation_mode:
+            self._last_real_ring = None
+            self._last_real_ring_valid_wall = 0.0
+            self._last_real_ring_full_search_wall = 0.0
+            self._last_real_ring_matched_width = 0.0
+            self._tracked_markers.clear()
 
     def _make_camera_matrix(self):
         return np.asarray([[self.fx, 0.0, self.cx], [0.0, self.fy, self.cy], [0.0, 0.0, 1.0]], dtype=np.float64)
@@ -987,7 +993,7 @@ class TargetDetector(Node):
         return result
 
     def image_callback(self, message):
-        if self.simulation_mode and self.active_target_id == 255:
+        if self.active_target_id == 255:
             return
         if self.simulation_mode:
             stamp_ns = message.header.stamp.sec * 1_000_000_000 + message.header.stamp.nanosec

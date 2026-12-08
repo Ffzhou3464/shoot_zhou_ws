@@ -16,7 +16,7 @@ slam_toolbox:
     map_update_interval: 1.0
     resolution: 0.02
     min_laser_range: 0.15
-    max_laser_range: 5.0
+    max_laser_range: 6.0
     minimum_time_interval: 0.10
     transform_timeout: 0.2
     tf_buffer_duration: 30.0
@@ -26,7 +26,7 @@ slam_toolbox:
     minimum_travel_distance: 0.06
     minimum_travel_heading: 0.05
     scan_buffer_size: 30
-    scan_buffer_maximum_scan_distance: 5.0
+    scan_buffer_maximum_scan_distance: 6.0
     link_scan_maximum_distance: 1.5
     loop_search_maximum_distance: 3.0
     do_loop_closing: true

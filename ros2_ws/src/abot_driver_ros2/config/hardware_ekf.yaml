@@ -4,7 +4,9 @@ ekf_filter_node:
     sensor_timeout: 0.2
     two_d_mode: true
     publish_tf: true
-    print_diagnostics: true
+    print_diagnostics: false
+    smooth_lagged_data: true
+    history_length: 0.5
     map_frame: map
     odom_frame: odom
     base_link_frame: base_footprint

@@ -33,7 +33,7 @@ from rclpy.qos import qos_profile_sensor_data
 from rclpy.time import Time
 from sensor_msgs.msg import Image
 from std_msgs.msg import Bool, String, UInt8
-from std_srvs.srv import Trigger
+from std_srvs.srv import Empty, Trigger
 from tf2_ros import Buffer, TransformException, TransformListener
 from visualization_msgs.msg import MarkerArray
 
@@ -260,6 +260,9 @@ class ShootControlNode(Node):
             self, NavigateThroughPoses, "/navigate_through_poses"
         )
         self.nav_state_client = self.create_client(GetState, "/bt_navigator/get_state")
+        self.nomotion_update_client = self.create_client(
+            Empty, "/request_nomotion_update"
+        )
         self.tf_buffer = Buffer(node=self)
         self.tf_listener = TransformListener(self.tf_buffer, self, spin_thread=False)
         self.clue_client = self.create_client(Trigger, "/clue_detection")
@@ -280,6 +283,39 @@ class ShootControlNode(Node):
         response.message = "3,7"
         self.get_logger().info("Mock /clue_detection returned 3,7")
         return response
+
+    def _request_start_nomotion_updates(self):
+        client = self.nomotion_update_client
+        if not client.service_is_ready():
+            self.get_logger().warning(
+                "/request_nomotion_update is not ready; skipping start localization updates"
+            )
+            return
+
+        for index in range(5):
+            try:
+                future = client.call_async(Empty.Request())
+                deadline = time.monotonic() + 0.3
+                while rclpy.ok() and not future.done() and time.monotonic() < deadline:
+                    self._spin_once(min(0.02, max(0.0, deadline - time.monotonic())))
+                if not future.done():
+                    self.get_logger().warning(
+                        "Start localization update {}/5 timed out".format(index + 1)
+                    )
+                else:
+                    exception = future.exception()
+                    if exception is not None:
+                        self.get_logger().warning(
+                            "Start localization update {}/5 failed: {}".format(
+                                index + 1, exception
+                            )
+                        )
+            except Exception as exc:
+                self.get_logger().warning(
+                    "Start localization update {}/5 failed: {}".format(index + 1, exc)
+                )
+            if index < 4:
+                self._spin_once(0.04)
 
     def _target_callback(self, message):
         self.latest_detections = {marker.id: marker for marker in message.markers}
@@ -510,7 +546,13 @@ class ShootControlNode(Node):
                     stable_frames = 0
                     command = Twist()
                     if allow_motion:
-                        lateral_cmd = max(-0.06, min(0.06, -1.2 * lateral))
+                        if self.use_sim_time:
+                            lateral_cmd = max(-0.06, min(0.06, -1.2 * lateral))
+                        else:
+                            speed_limit = 0.09 if abs(lateral) > 0.05 else 0.05
+                            lateral_cmd = max(
+                                -speed_limit, min(speed_limit, -1.2 * lateral)
+                            )
                         if not self.use_sim_time and 0.0 < abs(lateral_cmd) < 0.035:
                             lateral_cmd = math.copysign(0.035, lateral_cmd)
                         command.linear.y = lateral_cmd
@@ -1105,7 +1147,13 @@ class ShootControlNode(Node):
                 break
 
             command = Twist()
-            lateral_speed = self._clamp(-1.2 * align_dx, -0.06, 0.06)
+            if self.use_sim_time:
+                lateral_speed = self._clamp(-1.2 * align_dx, -0.06, 0.06)
+            else:
+                speed_limit = 0.09 if abs(align_dx) > 0.05 else 0.05
+                lateral_speed = self._clamp(
+                    -1.2 * align_dx, -speed_limit, speed_limit
+                )
             if not self.use_sim_time and 0.0 < abs(lateral_speed) < 0.035:
                 lateral_speed = math.copysign(0.035, lateral_speed)
             remaining = 0.25 - moved
@@ -2159,6 +2207,7 @@ class ShootControlNode(Node):
         self._play_mp3(self.mp3_dir / "start.mp3")
 
         if not self.use_sim_time:
+            self._request_start_nomotion_updates()
             target_meta = UInt8()
             target_meta.data = 255
             self.sim_target_pub.publish(target_meta)

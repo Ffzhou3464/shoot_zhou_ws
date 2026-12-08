@@ -1031,7 +1031,10 @@ def run_ros_node(port):
                         if abs(dx) > tolerance:
                             self.auto_settled_since = None
                             command = Twist()
-                            speed = max(-0.06, min(0.06, -1.2 * dx))
+                            speed_limit = 0.09 if abs(dx) > 0.05 else 0.05
+                            speed = max(
+                                -speed_limit, min(speed_limit, -1.2 * dx)
+                            )
                             if 0.0 < abs(speed) < 0.035:
                                 speed = math.copysign(0.035, speed)
                             command.linear.y = speed

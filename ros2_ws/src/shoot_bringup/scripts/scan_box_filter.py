@@ -13,6 +13,31 @@ from rclpy.qos import (
 from sensor_msgs.msg import LaserScan
 
 
+def _filter_shadows(ranges, angle_increment, min_angle_deg, max_angle_deg, wrap_around):
+    """Remove the farther return at adjacent beams that form a shadow edge."""
+    n = ranges.size
+    if n < 2:
+        return
+
+    first = ranges
+    second = np.roll(ranges, -1)
+    valid = np.isfinite(ranges) & (ranges > 0.0)
+    pair_valid = valid & np.roll(valid, -1)
+    if not wrap_around:
+        pair_valid[-1] = False
+
+    d_theta = abs(float(angle_increment))
+    psi = np.abs(np.degrees(np.arctan2(
+        second * np.sin(d_theta),
+        first - second * np.cos(d_theta),
+    )))
+    shadow_edge = pair_valid & ((psi < min_angle_deg) | (psi > max_angle_deg))
+    farther_first = shadow_edge & (first > second)
+    farther_second = shadow_edge & (second > first)
+    ranges[farther_first] = float('nan')
+    ranges[np.roll(farther_second, 1)] = float('nan')
+
+
 def _filter_speckles(
     ranges,
     angles,
@@ -77,6 +102,9 @@ def filter_scan(
     speckle_max_gap=0.05,
     min_cluster_size=2,
     extra_boxes=None,
+    filter_shadows=True,
+    shadow_min_angle_deg=10.0,
+    shadow_max_angle_deg=170.0,
 ):
     """Return a copy with robot-body returns and small isolated edge burrs removed."""
     ranges = np.asarray(scan.ranges, dtype=np.float64)
@@ -109,6 +137,16 @@ def filter_scan(
             & (y <= box_max_y)
         )
     filtered_ranges[indices[inside]] = float('nan')
+
+    if filter_shadows and filtered_ranges.size >= 3:
+        wrap_around = abs(float(scan.angle_max) - float(scan.angle_min)) >= 6.0
+        _filter_shadows(
+            filtered_ranges,
+            float(scan.angle_increment),
+            float(shadow_min_angle_deg),
+            float(shadow_max_angle_deg),
+            wrap_around,
+        )
 
     if filter_speckles and filtered_ranges.size >= 3 and speckle_max_gap > 0.0:
         wrap_around = abs(float(scan.angle_max) - float(scan.angle_min)) >= 6.0
@@ -146,6 +184,13 @@ class ScanBoxFilter(Node):
         self.min_y = float(self.declare_parameter('min_y', -0.165).value)
         self.max_y = float(self.declare_parameter('max_y', 0.165).value)
         self.filter_speckles = bool(self.declare_parameter('filter_speckles', True).value)
+        self.filter_shadows = bool(self.declare_parameter('filter_shadows', True).value)
+        self.shadow_min_angle_deg = float(
+            self.declare_parameter('shadow_min_angle_deg', 10.0).value
+        )
+        self.shadow_max_angle_deg = float(
+            self.declare_parameter('shadow_max_angle_deg', 170.0).value
+        )
         self.speckle_max_gap = float(self.declare_parameter('speckle_max_gap', 0.05).value)
         self.min_cluster_size = int(self.declare_parameter('min_cluster_size', 2).value)
         extra_min_x = float(self.declare_parameter('extra_min_x', 1.0).value)
@@ -187,6 +232,9 @@ class ScanBoxFilter(Node):
                 speckle_max_gap=self.speckle_max_gap,
                 min_cluster_size=self.min_cluster_size,
                 extra_boxes=self.extra_boxes,
+                filter_shadows=self.filter_shadows,
+                shadow_min_angle_deg=self.shadow_min_angle_deg,
+                shadow_max_angle_deg=self.shadow_max_angle_deg,
             )
         )
 

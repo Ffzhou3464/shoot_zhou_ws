@@ -876,13 +876,24 @@ class ShootControlNode(Node):
                 angle = math.atan2(sine_sum, cosine_sum)
                 cosine = math.cos(angle)
                 sine = math.sin(angle)
-                hub_x = mean_observed_x - cosine * mean_local_x + sine * mean_local_y
-                hub_y = mean_observed_y - sine * mean_local_x - cosine * mean_local_y
+                scale = 1.0
+                if not self.use_sim_time:
+                    local_norm2 = sum(
+                        (local_x - mean_local_x) ** 2 + (local_y - mean_local_y) ** 2
+                        for _marker_id, local_x, local_y, _marker, _stamp_ns in visible
+                    )
+                    if local_norm2 > 1e-8:
+                        scale = max(
+                            0.4,
+                            min(1.5, math.hypot(cosine_sum, sine_sum) / local_norm2),
+                        )
+                hub_x = mean_observed_x - cosine * (scale * mean_local_x) + sine * (scale * mean_local_y)
+                hub_y = mean_observed_y - sine * (scale * mean_local_x) - cosine * (scale * mean_local_y)
                 local_x, local_y = ROTATING_TAG_LAYOUT[target_id]
                 return {
                     "stamp_ns": max(item[4] for item in visible),
-                    "x": hub_x + cosine * local_x - sine * local_y,
-                    "y": hub_y + sine * local_x + cosine * local_y,
+                    "x": hub_x + scale * (cosine * local_x - sine * local_y),
+                    "y": hub_y + scale * (sine * local_x + cosine * local_y),
                     "z": median(item[3].pose.position.z for item in visible),
                     "hub_x": hub_x,
                     "hub_y": hub_y,
@@ -890,6 +901,7 @@ class ShootControlNode(Node):
                     "visible_count": len(visible),
                     "source": "fit",
                     "inferred": True,
+                    "scale": scale,
                 }
 
         if direct is None:
@@ -1020,8 +1032,13 @@ class ShootControlNode(Node):
                         angular_velocity = self._robust_scalar_velocity(self.rotating_angle_history)
                         predicted_angle = self.rotating_angle_unwrapped + angular_velocity * lead
                         local_x, local_y = ROTATING_TAG_LAYOUT[target_id]
-                        predicted_x = observation["hub_x"] + math.cos(predicted_angle) * local_x - math.sin(predicted_angle) * local_y
-                        predicted_y = observation["hub_y"] + math.sin(predicted_angle) * local_x + math.cos(predicted_angle) * local_y
+                        scale = observation.get("scale", 1.0)
+                        predicted_x = observation["hub_x"] + scale * (
+                            math.cos(predicted_angle) * local_x - math.sin(predicted_angle) * local_y
+                        )
+                        predicted_y = observation["hub_y"] + scale * (
+                            math.sin(predicted_angle) * local_x + math.cos(predicted_angle) * local_y
+                        )
                         velocity_text = "omega={:.4f}".format(angular_velocity)
                     elif source == "direct":
                         vx, vy = self._regression_velocity(self.rotating_history)

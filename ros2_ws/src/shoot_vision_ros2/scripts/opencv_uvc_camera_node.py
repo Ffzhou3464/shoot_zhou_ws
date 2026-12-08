@@ -102,7 +102,12 @@ class OpenCVUVCCameraNode(Node):
         self.declare_parameter("soft_ae_min_exposure", 10)
         self.declare_parameter("soft_ae_max_exposure", 140)
         self.declare_parameter("soft_ae_min_gain", 0)
-        self.declare_parameter("soft_ae_max_gain", 40)
+        soft_ae_max_gain_env = int(os.environ.get("CAMERA_SOFT_AE_MAX_GAIN", "75") or 75)
+        self.declare_parameter("soft_ae_max_gain", soft_ae_max_gain_env)
+        preferred_exposure_env = int(
+            os.environ.get("CAMERA_SOFT_AE_PREFERRED_MAX_EXPOSURE", "70") or 70
+        )
+        self.declare_parameter("soft_ae_preferred_max_exposure", preferred_exposure_env)
 
         self.video_device = str(self.get_parameter("video_device").value).strip()
         self.pixel_format = str(self.get_parameter("pixel_format").value).strip().upper()
@@ -122,7 +127,11 @@ class OpenCVUVCCameraNode(Node):
         self.soft_ae_min_exposure = max(1, int(self.get_parameter("soft_ae_min_exposure").value))
         self.soft_ae_max_exposure = min(140, int(self.get_parameter("soft_ae_max_exposure").value))
         self.soft_ae_min_gain = max(0, int(self.get_parameter("soft_ae_min_gain").value))
-        self.soft_ae_max_gain = min(40, int(self.get_parameter("soft_ae_max_gain").value))
+        self.soft_ae_max_gain = min(100, max(0, int(self.get_parameter("soft_ae_max_gain").value)))
+        self.soft_ae_preferred_max_exposure = min(
+            self.soft_ae_max_exposure,
+            max(self.soft_ae_min_exposure, int(self.get_parameter("soft_ae_preferred_max_exposure").value)),
+        )
         if self.soft_ae_interval_sec <= 0 or self.soft_ae_min_exposure > self.soft_ae_max_exposure or self.soft_ae_min_gain > self.soft_ae_max_gain:
             raise ValueError("invalid bounded soft AE interval or limits")
         camera_info_file = str(self.get_parameter("camera_info_file").value).strip()
@@ -158,6 +167,7 @@ class OpenCVUVCCameraNode(Node):
                 actual_fps,
             )
         )
+        self._apply_hardware_image_controls()
 
         self.calibration = load_calibration(
             camera_info_file, actual_width, actual_height, self.get_logger()
@@ -182,6 +192,35 @@ class OpenCVUVCCameraNode(Node):
             target=self._capture_loop, name="opencv_uvc_capture", daemon=True
         )
         self._capture_thread.start()
+
+    def _apply_hardware_image_controls(self):
+        try:
+            result = subprocess.run(
+                ["v4l2-ctl", "-d", self.video_device, "--list-ctrls"],
+                check=True, capture_output=True, text=True, timeout=0.3,
+            )
+        except (OSError, subprocess.SubprocessError) as error:
+            self.get_logger().warning("Could not list V4L2 controls: {}".format(error))
+            return
+
+        settings = (
+            ("sharpness", "CAMERA_SHARPNESS", 5, 0, 6),
+            ("contrast", "CAMERA_CONTRAST", 38, 0, 64),
+        )
+        for control, env_name, default, minimum, maximum in settings:
+            if re.search(r"^\s{}\s".format(re.escape(control)), result.stdout, re.MULTILINE) is None:
+                continue
+            try:
+                value = int(os.environ.get(env_name, str(default)) or default)
+                value = max(minimum, min(maximum, value))
+                subprocess.run(
+                    ["v4l2-ctl", "-d", self.video_device, "--set-ctrl={}={}".format(control, value)],
+                    check=True, capture_output=True, text=True, timeout=0.3,
+                )
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                self.get_logger().warning(
+                    "Could not set V4L2 {} from {}: {}".format(control, env_name, error)
+                )
 
     def _initialize_soft_ae(self):
         defaults = (120, 10)
@@ -238,17 +277,21 @@ class OpenCVUVCCameraNode(Node):
                 deviation = mean_luma - self.soft_ae_target_luma
 
                 if p98 >= 248.0 or deviation > 17.0:
-                    if gain > self.soft_ae_min_gain:
+                    step = min(25, max(5, int(abs(deviation) * 0.5)))
+                    if exposure > self.soft_ae_preferred_max_exposure:
+                        new_exposure = max(self.soft_ae_preferred_max_exposure, exposure - step)
+                    elif gain > self.soft_ae_min_gain:
                         new_gain = max(self.soft_ae_min_gain, gain - 4)
                     else:
-                        step = min(25, max(5, int(abs(deviation) * 0.5)))
                         new_exposure = max(self.soft_ae_min_exposure, exposure - step)
                 elif deviation < -17.0:
-                    if exposure < self.soft_ae_max_exposure:
-                        step = min(20, max(5, int(abs(deviation) * 0.35)))
-                        new_exposure = min(self.soft_ae_max_exposure, exposure + step)
-                    elif mean_luma >= 8.0 or gain < self.soft_ae_max_gain:
+                    step = min(20, max(5, int(abs(deviation) * 0.35)))
+                    if exposure < self.soft_ae_preferred_max_exposure:
+                        new_exposure = min(self.soft_ae_preferred_max_exposure, exposure + step)
+                    elif gain < self.soft_ae_max_gain:
                         new_gain = min(self.soft_ae_max_gain, gain + 4)
+                    elif exposure < self.soft_ae_max_exposure:
+                        new_exposure = min(self.soft_ae_max_exposure, exposure + step)
 
                 if (new_exposure, new_gain) != (exposure, gain):
                     self._set_soft_ae_controls(new_exposure, new_gain)

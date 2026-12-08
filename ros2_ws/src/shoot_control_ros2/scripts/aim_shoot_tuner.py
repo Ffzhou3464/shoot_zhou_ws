@@ -18,6 +18,13 @@ from statistics import median
 
 
 UI_PORT = 18765
+ROTATING_TAG_LAYOUT = {
+    1: (-0.150000, 0.000000),
+    2: (-0.046353, -0.142658),
+    3: (0.121353, -0.088168),
+    4: (0.121353, 0.088168),
+    5: (-0.046353, 0.142658),
+}
 
 
 def run_ros_node(port):
@@ -67,6 +74,7 @@ def run_ros_node(port):
             self.detections_wall = 0.0
             self.marker_velocities = {}
             self.marker_history = {}
+            self.rotating_pose_history = {}
             self.odom_pose = None
             self.odom_wall = 0.0
             self.camera_wall_times = deque(maxlen=120)
@@ -292,20 +300,18 @@ def run_ros_node(port):
             return True
 
         def _selected_pose(self):
-            ids = [self.target_id]
             if self.kind == "rotating":
-                visible = [target_id for target_id in range(1, 6) if target_id in self.markers]
+                observation = self._infer_rotating_target(self.target_id)
+                if observation is None:
+                    return None
+                visible = [target_id for target_id in ROTATING_TAG_LAYOUT if target_id in self.markers]
                 moving = any(
                     math.hypot(*self.marker_velocities.get(target_id, (0.0, 0.0))) > 0.035
                     for target_id in visible
-                )
-                if moving and len(visible) >= 3:
-                    return (
-                        median(self.markers[target_id][0] for target_id in visible),
-                        median(self.markers[target_id][1] for target_id in visible),
-                        median(self.markers[target_id][2] for target_id in visible),
-                        "hub",
-                    )
+                ) or math.hypot(*observation["velocity"]) > 0.035
+                if moving and observation["hub"] is not None:
+                    return (*observation["hub"], "hub")
+                return (*observation["pose"], observation["source"])
             if self.kind == "moving":
                 visible = [target_id for target_id in range(6, 9) if target_id in self.markers]
                 if visible:
@@ -315,10 +321,110 @@ def run_ros_node(port):
                         median(self.markers[target_id][2] for target_id in visible),
                         "center",
                     )
-            pose = self.markers.get(ids[0])
+            pose = self.markers.get(self.target_id)
             if pose is None:
                 return None
             return (*pose, "direct")
+
+        def _infer_rotating_target(self, target_id):
+            if self.kind != "rotating" or target_id not in ROTATING_TAG_LAYOUT:
+                return None
+
+            target_pose = self.markers.get(target_id)
+            visible = [
+                (marker_id, *ROTATING_TAG_LAYOUT[marker_id], self.markers[marker_id])
+                for marker_id in ROTATING_TAG_LAYOUT
+                if marker_id in self.markers
+            ]
+            if len(visible) < 2:
+                if target_pose is None:
+                    return None
+                return {
+                    "pose": target_pose,
+                    "velocity": self.marker_velocities.get(target_id, (0.0, 0.0)),
+                    "hub": None,
+                    "source": "direct",
+                }
+
+            count = len(visible)
+            mean_local_x = sum(item[1] for item in visible) / count
+            mean_local_y = sum(item[2] for item in visible) / count
+            mean_observed_x = sum(item[3][0] for item in visible) / count
+            mean_observed_y = sum(item[3][1] for item in visible) / count
+            cosine_sum = 0.0
+            sine_sum = 0.0
+            local_norm2 = 0.0
+            for _marker_id, local_x, local_y, observed in visible:
+                centered_local_x = local_x - mean_local_x
+                centered_local_y = local_y - mean_local_y
+                observed_x = observed[0] - mean_observed_x
+                observed_y = observed[1] - mean_observed_y
+                cosine_sum += centered_local_x * observed_x + centered_local_y * observed_y
+                sine_sum += centered_local_x * observed_y - centered_local_y * observed_x
+                local_norm2 += centered_local_x ** 2 + centered_local_y ** 2
+            if abs(cosine_sum) + abs(sine_sum) <= 1e-8 or local_norm2 <= 1e-8:
+                if target_pose is None:
+                    return None
+                return {
+                    "pose": target_pose,
+                    "velocity": self.marker_velocities.get(target_id, (0.0, 0.0)),
+                    "hub": None,
+                    "source": "direct",
+                }
+
+            angle = math.atan2(sine_sum, cosine_sum)
+            cosine = math.cos(angle)
+            sine = math.sin(angle)
+            scale = max(0.4, min(1.5, math.hypot(cosine_sum, sine_sum) / local_norm2))
+            hub_x = mean_observed_x - cosine * (scale * mean_local_x) + sine * (scale * mean_local_y)
+            hub_y = mean_observed_y - sine * (scale * mean_local_x) - cosine * (scale * mean_local_y)
+            median_z = median(item[3][2] for item in visible)
+            hub = (hub_x, hub_y, median_z)
+
+            if target_pose is not None:
+                velocity = self.marker_velocities.get(target_id, (0.0, 0.0))
+                source = "direct"
+                pose = target_pose
+            else:
+                local_x, local_y = ROTATING_TAG_LAYOUT[target_id]
+                pose = (
+                    hub_x + scale * (cosine * local_x - sine * local_y),
+                    hub_y + scale * (sine * local_x + cosine * local_y),
+                    median_z,
+                )
+                frame_stamp = self.detections_wall
+                previous = self.rotating_pose_history.get(target_id)
+                if previous is None:
+                    previous = self.marker_history.get(target_id)
+                    if previous is not None:
+                        previous = (previous[0], previous[1], (0.0, 0.0))
+                if previous is not None and frame_stamp > previous[0]:
+                    dt = frame_stamp - previous[0]
+                    if 0.01 <= dt <= 0.5:
+                        velocity = (
+                            (pose[0] - previous[1][0]) / dt,
+                            (pose[1] - previous[1][1]) / dt,
+                        )
+                    else:
+                        velocity = (0.0, 0.0)
+                    self.rotating_pose_history[target_id] = (frame_stamp, pose, velocity)
+                elif previous is not None:
+                    velocity = previous[2]
+                else:
+                    velocity = (0.0, 0.0)
+                    self.rotating_pose_history[target_id] = (frame_stamp, pose, velocity)
+                source = "fit"
+
+            if target_pose is not None:
+                self.rotating_pose_history[target_id] = (
+                    self.detections_wall, pose, velocity
+                )
+            return {
+                "pose": pose,
+                "velocity": velocity,
+                "hub": hub,
+                "source": source,
+            }
 
         def _current_metrics(self):
             if self.detections_wall <= 0.0 or time.monotonic() - self.detections_wall > 0.5:
@@ -327,8 +433,17 @@ def run_ros_node(port):
             if pose is None:
                 return None
             dx, dy, distance, source = pose
-            marker = self.markers.get(self.target_id)
-            vx, vy = self.marker_velocities.get(self.target_id, (0.0, 0.0))
+            rotating = (
+                self._infer_rotating_target(self.target_id)
+                if self.kind == "rotating" else None
+            )
+            if rotating is not None:
+                marker = rotating["pose"]
+                vx, vy = rotating["velocity"]
+                source = rotating["source"]
+            else:
+                marker = self.markers.get(self.target_id)
+                vx, vy = self.marker_velocities.get(self.target_id, (0.0, 0.0))
             lead_ms = self.rotating_lead if self.kind == "rotating" else self.moving_lead
             if marker is not None:
                 predict_sec = max(0.0, marker[2] / self.projectile_speed + lead_ms / 1000.0)
@@ -578,10 +693,11 @@ def run_ros_node(port):
             chassis_online = self.odom_wall > 0.0 and time.monotonic() - self.odom_wall < 1.0
             shooter_online = self.shooter is not None and self.shooter.poll() is None
             if metrics:
-                dx, dy, distance, vx, pred_x, _height_ok, ready, _source = metrics
+                dx, dy, distance, vx, pred_x, _height_ok, ready, source = metrics
             else:
                 dx = dy = distance = vx = pred_x = 0.0
                 ready = False
+                source = "none"
             fields = (
                 "STATE", "{:.1f}".format(fps), "{:.1f}".format(self.mean_luma),
                 "1" if chassis_online else "0", "1" if shooter_online else "0",
@@ -594,7 +710,7 @@ def run_ros_node(port):
                 "{:.2f}".format(self.rotating_lead), "{:.2f}".format(self.moving_lead),
                 "{:.3f}".format(self.rotating_y_low), "{:.3f}".format(self.rotating_y_high),
                 "{:.3f}".format(self.lateral_tolerance), str(self.pulse_ms),
-                "{:.3f}".format(self.distance),
+                "{:.3f}".format(self.distance), source,
             )
             self._send("|".join(fields))
             now = time.monotonic()
@@ -928,6 +1044,7 @@ def run_host_ui(port):
             if len(fields) < 25 or fields[0] != "STATE":
                 return
             fps, luma = float(fields[1]), float(fields[2])
+            source = fields[25] if len(fields) > 25 else "direct"
             self.camera_status.set_text("相机 {:.1f} Hz | mean_luma {:.1f}".format(fps, luma))
             self.camera_status.get_style_context().remove_class("warning")
             if luma < 40.0:
@@ -940,11 +1057,11 @@ def run_host_ui(port):
                 + " | " + ("相机在线" if fields[5] == "1" else "相机离线")
             )
             self.readiness.set_text(
-                "击发窗就绪 · ID{} · pred_x {} m · dx {} m · dy {} m · vx {} m/s · z {} m".format(
-                    fields[7], fields[14], fields[11], fields[12], fields[13], fields[10]
+                "击发窗就绪 · source={} · ID{} · pred_x {} m · dx {} m · dy {} m · vx {} m/s · z {} m".format(
+                    source, fields[7], fields[14], fields[11], fields[12], fields[13], fields[10]
                 ) if fields[15] == "1" else
-                "击发窗未就绪 · ID{} · pred_x {} m · dx {} m · dy {} m · vx {} m/s · z {} m".format(
-                    fields[7], fields[14], fields[11], fields[12], fields[13], fields[10]
+                "击发窗未就绪 · source={} · ID{} · pred_x {} m · dx {} m · dy {} m · vx {} m/s · z {} m".format(
+                    source, fields[7], fields[14], fields[11], fields[12], fields[13], fields[10]
                 )
             )
             readiness_style = self.readiness.get_style_context()

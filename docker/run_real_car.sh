@@ -166,7 +166,7 @@ cleanup() {
     if [[ "$save_map_on_exit" == true ]]; then
         echo "Saving map to /ws/real_maps/field_map.yaml and field_map.pgm (overwriting existing files)."
         rm -f /ws/real_maps/.field_map_tmp.yaml /ws/real_maps/.field_map_tmp.pgm
-        if ros2 run nav2_map_server map_saver_cli -f /ws/real_maps/.field_map_tmp >>/ws/real_logs/nav.log 2>&1 \
+        if ros2 run nav2_map_server map_saver_cli -f /ws/real_maps/.field_map_tmp --ros-args -p save_map_timeout:=8.0 >>/ws/real_logs/nav.log 2>&1 \
             && [[ -s /ws/real_maps/.field_map_tmp.yaml && -s /ws/real_maps/.field_map_tmp.pgm ]]; then
             sed -i "s|image:.*|image: field_map.pgm|" /ws/real_maps/.field_map_tmp.yaml
             mv -f /ws/real_maps/.field_map_tmp.pgm /ws/real_maps/field_map.pgm
@@ -228,17 +228,19 @@ if [[ -n "$map_arg" ]]; then nav_args+=("$map_arg"); fi
 nav_args+=("$@")
 launch_logged nav "${nav_args[@]}"
 nav_pid="${pids[-1]}"
-configure_camera
-launch_logged vision ros2 launch shoot_bringup real_car.launch.py \
-    use_hardware:=false use_navigation:=false use_lidar:=false \
-    use_camera:=true use_vision:=true use_slam:=false \
-    "video_device:=${VIDEO_DEVICE:-/dev/video0}" \
-    "camera_backend:=${CAMERA_BACKEND:-opencv_uvc}" \
-    "orbbec_launch_file:=${ORBBEC_LAUNCH_FILE:-gemini2.launch.py}" \
-    "camera_pixel_format:=${CAMERA_PIXEL_FORMAT:-MJPG}" \
-    "camera_fps:=${CAMERA_FPS:-60}" \
-    "target_tag_size:=${TAG_SIZE:-0.05}" \
-    "target_processing_rate:=${TARGET_RATE:-120.0}"
+if [[ "$mode" != slam ]]; then
+    configure_camera
+    launch_logged vision ros2 launch shoot_bringup real_car.launch.py \
+        use_hardware:=false use_navigation:=false use_lidar:=false \
+        use_camera:=true use_vision:=true use_slam:=false \
+        "video_device:=${VIDEO_DEVICE:-/dev/video0}" \
+        "camera_backend:=${CAMERA_BACKEND:-opencv_uvc}" \
+        "orbbec_launch_file:=${ORBBEC_LAUNCH_FILE:-gemini2.launch.py}" \
+        "camera_pixel_format:=${CAMERA_PIXEL_FORMAT:-MJPG}" \
+        "camera_fps:=${CAMERA_FPS:-60}" \
+        "target_tag_size:=${TAG_SIZE:-0.05}" \
+        "target_processing_rate:=${TARGET_RATE:-120.0}"
+fi
 if [[ "$mode" != start || "${ENABLE_WEB_BRIDGE:-0}" == 1 ]]; then
     launch_logged bridge ros2 run shoot_bringup web_telemetry_bridge.py
 fi

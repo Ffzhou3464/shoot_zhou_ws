@@ -88,6 +88,7 @@ def run_ros_node(port):
             self.preview_seq = 0
             self.sent_preview_seq = 0
             self.last_preview_sent_wall = 0.0
+            self.last_state_sent_wall = 0.0
             self.fx, self.fy = 671.38664, 668.23485
             self.aim_x = float(os.environ.get("AIM_PIXEL_X", "0") or 0.0)
             self.aim_y = float(os.environ.get("AIM_PIXEL_Y", "0") or 0.0)
@@ -836,19 +837,21 @@ def run_ros_node(port):
                 "{:+.4f}".format(fit_status["omega"]) if fit_status else "0.0000",
                 "{:.4f}".format(fit_status["scale"]) if fit_status else "1.0000",
             )
-            self._send("|".join(fields))
-            marker_rows = []
-            if self.detections_wall > 0.0 and time.monotonic() - self.detections_wall <= 0.5:
-                for target_id in range(9):
-                    pose = self.markers.get(target_id)
-                    if pose is not None:
-                        marker_rows.append(
-                            "{},{:+.1f},{:+.1f},{:.2f}".format(
-                                target_id, pose[0] * 100.0, pose[1] * 100.0, pose[2]
-                            )
-                        )
-            self._send("MARKERS|" + ";".join(marker_rows))
             now = time.monotonic()
+            if now - self.last_state_sent_wall >= 0.05:
+                self._send("|".join(fields))
+                marker_rows = []
+                if self.detections_wall > 0.0 and now - self.detections_wall <= 0.5:
+                    for target_id in range(9):
+                        pose = self.markers.get(target_id)
+                        if pose is not None:
+                            marker_rows.append(
+                                "{},{:+.1f},{:+.1f},{:.2f}".format(
+                                    target_id, pose[0] * 100.0, pose[1] * 100.0, pose[2]
+                                )
+                            )
+                self._send("MARKERS|" + ";".join(marker_rows))
+                self.last_state_sent_wall = now
             if (
                 self.preview_seq != self.sent_preview_seq
                 and now - self.last_preview_sent_wall >= 0.033
@@ -887,20 +890,20 @@ def run_ros_node(port):
 def run_host_ui(port):
     import gi
     gi.require_version("Gtk", "3.0")
-    from gi.repository import Gdk, GdkPixbuf, GLib, Gtk
+    from gi.repository import Gdk, GdkPixbuf, GLib, Gtk, Pango
 
     css = b"""
     window, dialog { background: #0D131A; color: #E7EDF5; }
     label { color: #E7EDF5; }
     frame { background: #151E2B; border: 1px solid #263447; border-radius: 10px; padding: 6px; }
     frame > label { color: #85B8FF; font-weight: bold; }
-    label.pill { background: #1A2838; border: 1px solid #263447; border-radius: 12px; padding: 5px 9px; }
+    label.pill { font-family: monospace; background: #1A2838; border: 1px solid #263447; border-radius: 12px; padding: 5px 9px; }
     label.ready { background: #17452F; color: #83F0AA; }
     label.not-ready { background: #252D38; color: #AAB4C1; }
     label.marker-readout { font-family: monospace; font-size: 8.5pt; }
     label.marker-missing { color: #788492; }
     label.marker-detected { color: #65F28B; }
-    label.marker-selected { color: #48E5F3; font-weight: bold; }
+    label.marker-selected { color: #48E5F3; background: #163544; }
     button { background: #202B39; color: #F3F6FA; border: 1px solid #35445A; border-radius: 7px; padding: 6px 9px; }
     button:hover { background: #2C3B4F; }
     button.shoot { background: #245CB5; font-weight: bold; }
@@ -1010,9 +1013,13 @@ def run_host_ui(port):
             title.set_markup('<span size="large" weight="bold">Abot 瞄准射击控制台</span>')
             top.pack_start(title, False, False, 0)
             self.camera_status = Gtk.Label(label="相机 -- Hz | 亮度 --")
+            self.camera_status.set_ellipsize(Pango.EllipsizeMode.END)
+            self.camera_status.set_single_line_mode(True)
             self.camera_status.get_style_context().add_class("pill")
             top.pack_start(self.camera_status, True, True, 0)
             self.link_status = Gtk.Label(label="底盘离线 | 发射器离线")
+            self.link_status.set_ellipsize(Pango.EllipsizeMode.END)
+            self.link_status.set_single_line_mode(True)
             self.link_status.get_style_context().add_class("pill")
             top.pack_end(self.link_status, False, False, 0)
             root.pack_start(top, False, False, 0)
@@ -1031,11 +1038,17 @@ def run_host_ui(port):
             event_box.connect("button-press-event", self._preview_click)
             left.pack_start(event_box, False, False, 0)
             self.readiness = Gtk.Label(label="击发窗未就绪")
+            self.readiness.set_size_request(640, -1)
+            self.readiness.set_ellipsize(Pango.EllipsizeMode.END)
+            self.readiness.set_single_line_mode(True)
             self.readiness.set_xalign(0.0)
             self.readiness.get_style_context().add_class("pill")
             self.readiness.get_style_context().add_class("not-ready")
             left.pack_start(self.readiness, False, False, 0)
             self.last_shot = Gtk.Label(label="最近一发：--")
+            self.last_shot.set_size_request(640, -1)
+            self.last_shot.set_ellipsize(Pango.EllipsizeMode.END)
+            self.last_shot.set_single_line_mode(True)
             self.last_shot.set_xalign(0.0)
             self.last_shot.get_style_context().add_class("pill")
             left.pack_start(self.last_shot, False, False, 0)
@@ -1055,6 +1068,8 @@ def run_host_ui(port):
             save = self._button("保存参数到 car_env.sh", lambda _b: self._send("save"), "shoot")
             root.pack_end(save, False, False, 0)
             self.status = Gtk.Label(label="正在启动并连接后台服务…")
+            self.status.set_ellipsize(Pango.EllipsizeMode.END)
+            self.status.set_single_line_mode(True)
             self.status.set_xalign(0.0)
             root.pack_end(self.status, False, False, 0)
 
@@ -1096,6 +1111,8 @@ def run_host_ui(port):
                         label.set_xalign(0.0)
                         label.set_width_chars(25)
                         label.set_size_request(205, 20)
+                        label.set_ellipsize(Pango.EllipsizeMode.END)
+                        label.set_single_line_mode(True)
                         label.get_style_context().add_class("marker-readout")
                         label.get_style_context().add_class("marker-missing")
                         self.marker_readouts[target_id] = label

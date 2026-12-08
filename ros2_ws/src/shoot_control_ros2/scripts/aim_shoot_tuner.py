@@ -27,6 +27,17 @@ ROTATING_TAG_LAYOUT = {
 }
 
 
+def rotating_intersection_dx(fit):
+    hub_x = fit["hub_x"] if "hub_x" in fit else fit["hub"][0]
+    hub_y = fit["hub_y"] if "hub_y" in fit else fit["hub"][1]
+    radius = 0.15 * fit["scale"]
+    if abs(hub_y) < radius:
+        offset_x = math.sqrt(radius * radius - hub_y * hub_y)
+        intersections = (hub_x + offset_x, hub_x - offset_x)
+        return min(intersections, key=abs), 0.0
+    return hub_x, hub_y - math.copysign(radius, hub_y)
+
+
 def run_ros_node(port):
     import cv2
     import rclpy
@@ -97,16 +108,20 @@ def run_ros_node(port):
             self.kind, self.target_id = "ring", 0
             self.rotating_lead = 0.0
             self.moving_lead = 0.0
-            self.rotating_y_low = -0.50
-            self.rotating_y_high = 0.50
+            self.rotating_y_low = -0.04
+            self.rotating_y_high = 0.04
             self.lateral_tolerance = 0.010
             self.pulse_ms = int(os.environ.get("SHOOT_PULSE_MS", "180") or 180)
             self.projectile_speed = 15.0
             self.auto_mode = ""
+            self.auto_phase = ""
+            self.auto_settled_since = None
             self.jog_direction = ""
             self.auto_start_pose = None
             self.auto_started = 0.0
             self.last_fire = 0.0
+            self.odom_speed = math.inf
+            self.odom_wz = math.inf
             self.last_shot_text = "--"
             self.status_text = "Waiting for ROS topics"
             self._load_control_args()
@@ -170,6 +185,9 @@ def run_ros_node(port):
                 float(message.pose.pose.position.x),
                 float(message.pose.pose.position.y),
             )
+            twist = message.twist.twist
+            self.odom_speed = math.hypot(twist.linear.x, twist.linear.y)
+            self.odom_wz = abs(twist.angular.z)
             self.odom_wall = time.monotonic()
 
         def _camera_info_cb(self, message):
@@ -210,6 +228,15 @@ def run_ros_node(port):
                     cv2.circle(frame, center, radius, cyan, 1, cv2.LINE_AA)
                     cv2.drawMarker(
                         frame, center, cyan, cv2.MARKER_CROSS, 18, 2, cv2.LINE_AA
+                    )
+                    align_dx, target_y = rotating_intersection_dx(fit)
+                    intersection = (
+                        int(round(aim_u + self.fx * align_dx / z)),
+                        int(round(aim_v + self.fy * target_y / z)),
+                    )
+                    cv2.drawMarker(
+                        frame, intersection, (255, 255, 255),
+                        cv2.MARKER_DIAMOND, 16, 2, cv2.LINE_AA,
                     )
                     cv2.putText(
                         frame,
@@ -355,7 +382,10 @@ def run_ros_node(port):
                 if observation is None:
                     return None
                 if observation["source"] == "fit":
-                    return (*observation["hub"], "hub")
+                    align_dx, _target_y = rotating_intersection_dx(observation)
+                    return (
+                        align_dx, observation["hub_y"], observation["z"], "hub"
+                    )
                 return (*observation["pose"], observation["source"])
             if self.kind == "moving":
                 visible = [target_id for target_id in range(6, 9) if target_id in self.markers]
@@ -461,6 +491,9 @@ def run_ros_node(port):
             )
             self.rotating_status = {
                 "hub": hub,
+                "hub_x": hub_x,
+                "hub_y": hub_y,
+                "z": median_z,
                 "scale": scale,
                 "omega": omega,
                 "angle": self.rotating_angle_unwrapped,
@@ -470,6 +503,8 @@ def run_ros_node(port):
                 "pose": pose,
                 "velocity": velocity,
                 "hub": hub,
+                "hub_x": hub_x,
+                "hub_y": hub_y,
                 "source": "fit",
                 "omega": omega,
                 "scale": scale,
@@ -515,7 +550,7 @@ def run_ros_node(port):
             if rotating is not None and rotating["source"] == "fit":
                 marker = rotating["pose"]
                 vx, _vy = rotating["velocity"]
-                source = "fit"
+                source = "hub"
                 predict_sec = max(
                     0.0,
                     marker[2] / self.projectile_speed + self.rotating_lead / 1000.0,
@@ -555,9 +590,13 @@ def run_ros_node(port):
                 or self.rotating_y_low <= pred_y <= self.rotating_y_high
                 )
             )
+            x_tolerance = (
+                0.025 if self.kind == "rotating" and rotating is not None
+                and rotating["source"] == "fit" else 0.015
+            )
             ready = (
                 marker is not None and fit_ready
-                and abs(pred_x) <= 0.015 and height_ok
+                and abs(pred_x) <= x_tolerance and height_ok
             )
             if rotating is not None and rotating["source"] == "fit":
                 self.rotating_status.update(
@@ -587,15 +626,27 @@ def run_ros_node(port):
             if not self.jog_direction:
                 self._publish_stop()
 
+        def _clear_auto(self):
+            self.auto_mode = ""
+            self.auto_phase = ""
+            self.auto_settled_since = None
+
         def _begin_auto(self, mode):
+            self._clear_auto()
             if self.odom_pose is None or time.monotonic() - self.odom_wall > 1.0:
                 self.status_text = "No fresh /odom; auto aim unavailable"
                 self._publish_stop()
                 return
             self.auto_mode = mode
+            self.auto_phase = (
+                "waiting_window"
+                if self.kind == "moving" and mode == "shoot" else "aligning"
+            )
             self.auto_start_pose = self.odom_pose
             self.auto_started = time.monotonic()
             self.jog_direction = ""
+            self.auto_settled_since = None
+            self._publish_stop()
             self.status_text = "Auto aiming; firing disabled" if mode == "aim" else "Auto aim and fire armed"
 
         def _handle_command(self, command):
@@ -609,11 +660,13 @@ def run_ros_node(port):
                     kind, target_id = fields[1], int(fields[2])
                     ranges = {"ring": range(0, 1), "rotating": range(1, 6), "moving": range(6, 9)}
                     if kind in ranges and target_id in ranges[kind]:
+                        if kind != self.kind or target_id != self.target_id:
+                            self._clear_auto()
                         if kind != self.kind:
                             self._reset_rotating_fit()
                         self.kind, self.target_id = kind, target_id
                         self.target_id_pub.publish(UInt8(data=self.target_id))
-                        self.auto_mode = ""
+                        self._clear_auto()
                         self._publish_stop()
                 elif op == "jog" and len(fields) == 2:
                     self._jog(fields[1])
@@ -623,7 +676,7 @@ def run_ros_node(port):
                     self.target_id_pub.publish(UInt8(data=self.target_id))
                     self._begin_auto(fields[1])
                 elif op == "stop":
-                    self.auto_mode = ""
+                    self._clear_auto()
                     self.jog_direction = ""
                     self._publish_stop(repeats=10)
                     self.status_text = "Emergency stop: zero velocity sent"
@@ -757,50 +810,87 @@ def run_ros_node(port):
                     self._handle_command(self.commands.get_nowait())
                 except queue.Empty:
                     break
+            if self.auto_mode:
+                self.jog_direction = ""
             if self.jog_direction:
                 command = Twist()
                 command.linear.y = 0.04 if self.jog_direction == "left" else -0.04
                 self.cmd_pub.publish(command)
             metrics = self._current_metrics()
             if self.auto_mode:
-                if time.monotonic() - self.auto_started > 15.0:
-                    self.auto_mode = ""
+                now = time.monotonic()
+                if now - self.auto_started > 15.0:
+                    self._clear_auto()
                     self._publish_stop()
                     self.status_text = "Auto aim timed out"
                 elif self.odom_pose is None or time.monotonic() - self.odom_wall > 1.0:
-                    self.auto_mode = ""
+                    self._clear_auto()
                     self._publish_stop()
                     self.status_text = "Lost /odom; auto aim stopped"
                 elif self.auto_start_pose is not None and math.hypot(
                     self.odom_pose[0] - self.auto_start_pose[0],
                     self.odom_pose[1] - self.auto_start_pose[1],
                 ) >= 0.35:
-                    self.auto_mode = ""
+                    self._clear_auto()
                     self._publish_stop()
                     self.status_text = "Auto aim stopped at 0.35 m odom limit"
+                elif self.auto_phase == "waiting_window":
+                    self._publish_stop()
+                    stopped = self.odom_speed <= 0.015 and self.odom_wz <= 0.025
+                    if stopped:
+                        if self.auto_settled_since is None:
+                            self.auto_settled_since = now
+                        target_ready = metrics is not None and metrics[6]
+                        if self.kind == "rotating":
+                            target_ready = target_ready and metrics[7] == "hub"
+                        if now - self.auto_settled_since >= 0.20 and target_ready:
+                            if self._fire_once():
+                                self._clear_auto()
+                    else:
+                        self.auto_settled_since = None
+                    if metrics is None or (
+                        self.kind == "rotating" and metrics[7] != "hub"
+                    ):
+                        self.status_text = "Waiting for target firing window"
                 elif metrics is None:
-                    self.auto_mode = ""
+                    self._clear_auto()
                     self._publish_stop()
                     self.status_text = "Target lost; auto aim stopped"
                 else:
-                    dx, _dy, _distance, _vx, _pred_x, _height_ok, ready, _source = metrics
-                    if abs(dx) > self.lateral_tolerance:
-                        command = Twist()
-                        speed = max(-0.06, min(0.06, -1.2 * dx))
-                        if 0.0 < abs(speed) < 0.035:
-                            speed = math.copysign(0.035, speed)
-                        command.linear.y = speed
-                        self.cmd_pub.publish(command)
-                    else:
+                    dx, _dy, _distance, _vx, _pred_x, _height_ok, ready, source = metrics
+                    if self.kind == "rotating" and source != "hub":
                         self._publish_stop()
-                        if self.auto_mode == "aim":
-                            self.auto_mode = ""
-                            self.status_text = "Target centered; no shot sent"
-                        elif ready:
-                            self.auto_mode = ""
-                            self._fire_once()
+                        self.auto_settled_since = None
+                        self.status_text = "Waiting for rotating hub fit; base stopped"
+                    else:
+                        tolerance = 0.025 if self.kind == "rotating" else self.lateral_tolerance
+                        if abs(dx) > tolerance:
+                            self.auto_settled_since = None
+                            command = Twist()
+                            speed = max(-0.06, min(0.06, -1.2 * dx))
+                            if 0.0 < abs(speed) < 0.035:
+                                speed = math.copysign(0.035, speed)
+                            command.linear.y = speed
+                            self.cmd_pub.publish(command)
                         else:
-                            self.status_text = "Centered; waiting for firing window"
+                            self._publish_stop()
+                            stopped = self.odom_speed <= 0.015 and self.odom_wz <= 0.025
+                            if stopped:
+                                if self.auto_settled_since is None:
+                                    self.auto_settled_since = now
+                                if now - self.auto_settled_since >= 0.20:
+                                    if self.auto_mode == "aim":
+                                        self._clear_auto()
+                                        self.status_text = "Target centered; no shot sent"
+                                    elif self.kind == "ring" and ready:
+                                        if self._fire_once():
+                                            self._clear_auto()
+                                    elif self.kind == "rotating":
+                                        self.auto_phase = "waiting_window"
+                                        self.status_text = "Base settled; waiting for rotating firing window"
+                            else:
+                                self.auto_settled_since = None
+                                self.status_text = "Braking to a stop before firing"
 
             fps = 0.0
             if len(self.camera_wall_times) >= 2:
@@ -820,7 +910,8 @@ def run_ros_node(port):
                 dx = dy = distance = vx = pred_x = 0.0
                 ready = False
                 source = "none"
-            fit_status = self.rotating_status if source == "fit" else None
+            fit_status = self.rotating_status if source in ("fit", "hub") else None
+            display_source = "fit" if source == "hub" else source
             fields = (
                 "STATE", "{:.1f}".format(fps), "{:.1f}".format(self.mean_luma),
                 "1" if chassis_online else "0", "1" if shooter_online else "0",
@@ -833,7 +924,7 @@ def run_ros_node(port):
                 "{:.2f}".format(self.rotating_lead), "{:.2f}".format(self.moving_lead),
                 "{:.3f}".format(self.rotating_y_low), "{:.3f}".format(self.rotating_y_high),
                 "{:.3f}".format(self.lateral_tolerance), str(self.pulse_ms),
-                "{:.3f}".format(self.distance), source,
+                "{:.3f}".format(self.distance), display_source,
                 "{:+.4f}".format(fit_status["omega"]) if fit_status else "0.0000",
                 "{:.4f}".format(fit_status["scale"]) if fit_status else "1.0000",
             )
@@ -861,7 +952,7 @@ def run_ros_node(port):
                 self.last_preview_sent_wall = now
 
         def close(self):
-            self.auto_mode = ""
+            self._clear_auto()
             self.jog_direction = ""
             self._publish_stop(repeats=10)
             self._stop_shooter()
@@ -1188,8 +1279,8 @@ def run_host_ui(port):
             grid.attach(Gtk.Label(label="旋转高度窗 low / high"), 0, row, 2, 1)
             self.low_spin = Gtk.SpinButton.new_with_range(-2.0, 2.0, 0.01)
             self.high_spin = Gtk.SpinButton.new_with_range(-2.0, 2.0, 0.01)
-            self.low_spin.set_value(-0.50)
-            self.high_spin.set_value(0.50)
+            self.low_spin.set_value(-0.04)
+            self.high_spin.set_value(0.04)
             self.low_spin.connect("value-changed", lambda widget: self._send("window|low|{:.3f}".format(widget.get_value())))
             self.high_spin.connect("value-changed", lambda widget: self._send("window|high|{:.3f}".format(widget.get_value())))
             grid.attach(self.low_spin, 2, row, 1, 1)

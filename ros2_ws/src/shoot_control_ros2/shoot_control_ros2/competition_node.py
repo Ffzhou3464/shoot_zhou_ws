@@ -135,6 +135,12 @@ class ShootControlNode(Node):
         self.rotating_use_y = bool(self.get_parameter("rotating_use_y").value)
         self.rotating_y_low = float(self.get_parameter("rotating_y_low").value)
         self.rotating_y_high = float(self.get_parameter("rotating_y_high").value)
+        if (
+            not self.use_sim_time
+            and self.rotating_y_low == -0.50
+            and self.rotating_y_high == -0.28
+        ):
+            self.rotating_y_low, self.rotating_y_high = -0.04, 0.04
         self.rotating_stable_frames = int(self.get_parameter("rotating_stable_frames").value)
         self.moving_stable_frames = int(self.get_parameter("moving_stable_frames").value)
         self.skip_moving_center_align = bool(self.get_parameter("skip_moving_center_align").value)
@@ -686,26 +692,37 @@ class ShootControlNode(Node):
         self._publish_stop()
         deadline = time.monotonic() + timeout_sec
         stable = 0
+        stable_since = None
+        linear_limit = 0.02 if self.use_sim_time else 0.015
+        angular_limit = 0.03 if self.use_sim_time else 0.025
+        stable_checks = 2 if self.use_sim_time else 10
         while rclpy.ok() and time.monotonic() < deadline:
             velocity = self.latest_odom
             if velocity is not None and (
-                math.hypot(velocity.linear.x, velocity.linear.y) < 0.02
-                and abs(velocity.angular.z) < 0.03
+                math.hypot(velocity.linear.x, velocity.linear.y) < linear_limit
+                and abs(velocity.angular.z) < angular_limit
             ):
+                if stable == 0:
+                    stable_since = time.monotonic()
                 stable += 1
-                if stable >= 2:
+                if stable >= stable_checks and (
+                    self.use_sim_time or time.monotonic() - stable_since >= 0.20
+                ):
                     return True
             else:
                 stable = 0
+                stable_since = None
             self._spin_once(0.02)
         self.get_logger().error("Robot did not settle before {}".format(label))
         return False
 
     def _robot_is_stopped(self):
         velocity = self.latest_odom
+        linear_limit = 0.02 if self.use_sim_time else 0.015
+        angular_limit = 0.03 if self.use_sim_time else 0.025
         return velocity is not None and (
-            math.hypot(velocity.linear.x, velocity.linear.y) < 0.02
-            and abs(velocity.angular.z) < 0.03
+            math.hypot(velocity.linear.x, velocity.linear.y) < linear_limit
+            and abs(velocity.angular.z) < angular_limit
         )
 
     def _trim_pose(self, label, target_x, target_y, target_yaw_deg):
@@ -922,11 +939,28 @@ class ShootControlNode(Node):
             "source": "direct",
             "inferred": False,
         }
+    def _rotating_intersection_dx(self, observation):
+        hub_x = observation.get("hub_x")
+        hub_y = observation.get("hub_y")
+        if hub_x is None or hub_y is None:
+            return None
+        radius = 0.15 * observation.get("scale", 1.0)
+        if abs(hub_y) < radius:
+            offset_x = math.sqrt(radius * radius - hub_y * hub_y)
+            intersections = (hub_x + offset_x, hub_x - offset_x)
+            return min(intersections, key=abs), 0.0
+        return hub_x, hub_y - math.copysign(radius, hub_y)
+
     def _center_rotating_hub(self, target_id):
         observation = self._rotating_observation(target_id)
-        if observation is None or observation["hub_x"] is None:
+        intersection = (
+            self._rotating_intersection_dx(observation)
+            if observation is not None else None
+        )
+        if intersection is None:
             return True
-        if abs(observation["hub_x"]) <= 0.03:
+        align_dx, _target_y = intersection
+        if abs(align_dx) <= 0.03:
             return True
 
         previous_pose = self._lookup_pose(timeout_sec=0.1)
@@ -938,10 +972,14 @@ class ShootControlNode(Node):
         status = "VISION_LOST"
         while rclpy.ok() and time.monotonic() < deadline:
             observation = self._rotating_observation(target_id)
-            if observation is None or observation["hub_x"] is None:
+            intersection = (
+                self._rotating_intersection_dx(observation)
+                if observation is not None else None
+            )
+            if intersection is None:
                 break
-            hub_x = observation["hub_x"]
-            if abs(hub_x) <= 0.025:
+            align_dx, _target_y = intersection
+            if abs(align_dx) <= 0.025:
                 status = "CENTERED"
                 break
             if moved >= 0.25:
@@ -949,7 +987,7 @@ class ShootControlNode(Node):
                 break
 
             command = Twist()
-            lateral_speed = self._clamp(-1.2 * hub_x, -0.06, 0.06)
+            lateral_speed = self._clamp(-1.2 * align_dx, -0.06, 0.06)
             if not self.use_sim_time and 0.0 < abs(lateral_speed) < 0.035:
                 lateral_speed = math.copysign(0.035, lateral_speed)
             remaining = 0.25 - moved
@@ -1054,9 +1092,17 @@ class ShootControlNode(Node):
                         angular_velocity = None
                         velocity_text = "velocity=UNAVAILABLE"
                     if predicted_x is not None:
-                        x_confirm = abs(predicted_x - ROTATING_X_AIM) <= ROTATING_X_CONFIRM_TOLERANCE
-                        x_fire = abs(predicted_x - ROTATING_X_AIM) <= ROTATING_X_TOLERANCE
-                        y_ok = not self.rotating_use_y or self.rotating_y_low < predicted_y < self.rotating_y_high
+                        confirm_tolerance = (
+                            ROTATING_X_CONFIRM_TOLERANCE
+                            if self.use_sim_time else 0.025
+                        )
+                        fire_tolerance = ROTATING_X_TOLERANCE if self.use_sim_time else 0.025
+                        x_confirm = abs(predicted_x - ROTATING_X_AIM) <= confirm_tolerance
+                        x_fire = abs(predicted_x - ROTATING_X_AIM) <= fire_tolerance
+                        y_ok = (
+                            not self.rotating_use_y
+                            or self.rotating_y_low <= predicted_y <= self.rotating_y_high
+                        )
                         if x_confirm and y_ok:
                             if stamp_ns != last_stamp:
                                 stable += 1
@@ -2176,6 +2222,11 @@ class ShootControlNode(Node):
                         )
                         return False
                     self._blind_fire_fallback(name)
+            if not self._robot_is_stopped() and not self._settle_robot(
+                "{} shot".format(name)
+            ):
+                self.get_logger().error("Refusing to fire {} before the robot settles".format(name))
+                return False
             message = String()
             message.data = "fire"
             self.shoot_pub.publish(message)

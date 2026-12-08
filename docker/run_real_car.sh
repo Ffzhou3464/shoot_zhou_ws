@@ -547,6 +547,7 @@ docker_args=(
     -e "CAMERA_EXPOSURE_ABSOLUTE=${CAMERA_EXPOSURE_ABSOLUTE:-}"
     -e "CAMERA_GAIN=${CAMERA_GAIN:-}"
     -e "CAMERA_SOFT_AE=${CAMERA_SOFT_AE:-1}"
+    -e "CAMERA_ROTATE_180=${CAMERA_ROTATE_180:-1}"
 )
 if [[ "${SHOOT_MOUNT_SRC:-1}" != 0 ]]; then
     host_paths=(

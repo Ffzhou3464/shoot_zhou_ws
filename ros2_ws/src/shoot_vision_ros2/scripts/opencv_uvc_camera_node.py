@@ -93,6 +93,8 @@ class OpenCVUVCCameraNode(Node):
         self.declare_parameter("camera_info_file", "")
         self.declare_parameter("image_topic", "/camera/image_raw")
         self.declare_parameter("camera_info_topic", "/camera/camera_info")
+        rotate_180_env = os.environ.get("CAMERA_ROTATE_180", "1").strip().lower()
+        self.declare_parameter("rotate_180", rotate_180_env in ("1", "true", "yes", "on"))
         soft_ae_env = os.environ.get("CAMERA_SOFT_AE", "1").strip().lower()
         self.declare_parameter("soft_ae_enabled", soft_ae_env in ("1", "true", "yes", "on"))
         self.declare_parameter("soft_ae_interval_sec", 0.5)
@@ -113,6 +115,7 @@ class OpenCVUVCCameraNode(Node):
         if self.width <= 0 or self.height <= 0 or self.fps <= 0 or self.buffer_size <= 0:
             raise ValueError("width, height, fps, and buffer_size must be positive")
         self.frame_id = str(self.get_parameter("frame_id").value).strip() or "camera_optical_frame"
+        self.rotate_180 = bool(self.get_parameter("rotate_180").value)
         self.soft_ae_enabled = bool(self.get_parameter("soft_ae_enabled").value)
         self.soft_ae_interval_sec = float(self.get_parameter("soft_ae_interval_sec").value)
         self.soft_ae_target_luma = float(self.get_parameter("soft_ae_target_luma").value)
@@ -283,6 +286,9 @@ class OpenCVUVCCameraNode(Node):
             if self._stop_event.is_set() or not rclpy.ok():
                 break
 
+            if self.rotate_180:
+                frame = cv2.rotate(frame, cv2.ROTATE_180)
+
             if self.soft_ae_enabled:
                 self._latest_frame = frame
 
@@ -298,9 +304,14 @@ class OpenCVUVCCameraNode(Node):
             info_msg.width = int(frame.shape[1])
             info_msg.distortion_model = self.calibration["distortion_model"]
             info_msg.d = self.calibration["d"]
-            info_msg.k = self.calibration["k"]
+            info_msg.k = list(self.calibration["k"])
             info_msg.r = self.calibration["r"]
-            info_msg.p = self.calibration["p"]
+            info_msg.p = list(self.calibration["p"])
+            if self.rotate_180:
+                info_msg.k[2] = info_msg.width - 1 - info_msg.k[2]
+                info_msg.k[5] = info_msg.height - 1 - info_msg.k[5]
+                info_msg.p[2] = info_msg.width - 1 - info_msg.p[2]
+                info_msg.p[6] = info_msg.height - 1 - info_msg.p[6]
 
             try:
                 self.image_pub.publish(img_msg)

@@ -98,7 +98,7 @@ trap 'exit 143' TERM
 setsid ros2 launch abot_driver_ros2 hardware.launch.py \
     base_port:="${BASE_PORT:-/dev/abot}" \
     shoot_port:="${SHOOT_PORT:-/dev/shoot}" \
-    perform_calibration:=false use_shooter:=false use_ekf:=false \
+    perform_calibration:=false use_shooter:=false use_ekf:=true \
     > /ws/real_logs/aim_tune_hardware.log 2>&1 &
 hardware_pid=$!
 
@@ -173,6 +173,7 @@ docker_args=(
     -e "CAMERA_EXPOSURE_ABSOLUTE=${CAMERA_EXPOSURE_ABSOLUTE:-}"
     -e "CAMERA_GAIN=${CAMERA_GAIN:-}"
     -e "CAMERA_SOFT_AE=${CAMERA_SOFT_AE:-1}"
+    -e "CAMERA_ROTATE_180=${CAMERA_ROTATE_180:-1}"
     -e "DOUBAO_API_KEY=${DOUBAO_API_KEY:-}"
     -e "DOUBAO_MODEL=${DOUBAO_MODEL:-}"
     -e "DOUBAO_ENDPOINT_ID=${DOUBAO_ENDPOINT_ID:-}"

@@ -96,10 +96,10 @@ def make_aruco_parameters(fast=False, border_bits=1):
         parameters.adaptiveThreshWinSizeStep = 6
         parameters.minMarkerPerimeterRate = 0.035
         parameters.maxMarkerPerimeterRate = 1.5
-        parameters.polygonalApproxAccuracyRate = 0.05
+        parameters.polygonalApproxAccuracyRate = 0.06
         parameters.cornerRefinementWinSize = 3
         parameters.cornerRefinementMaxIterations = 15
-        parameters.perspectiveRemovePixelPerCell = 6
+        parameters.perspectiveRemovePixelPerCell = 8
         parameters.perspectiveRemoveIgnoredMarginPerCell = 0.22
     return parameters
 

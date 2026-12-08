@@ -31,7 +31,7 @@ def run_ros_node(port):
     from rclpy.parameter import Parameter
     from rclpy.qos import qos_profile_sensor_data
     from sensor_msgs.msg import CameraInfo, Image
-    from std_msgs.msg import String
+    from std_msgs.msg import String, UInt8
     from visualization_msgs.msg import MarkerArray
 
     class AimShootTuner(Node):
@@ -41,6 +41,7 @@ def run_ros_node(port):
             self.bridge = CvBridge()
             self.cmd_pub = self.create_publisher(Twist, "/cmd_vel", 10)
             self.shoot_pub = self.create_publisher(String, "/shoot", 10)
+            self.target_id_pub = self.create_publisher(UInt8, "/shoot_sim/target_id", 10)
             self.create_subscription(Odometry, "/odom", self._odom_cb, 10)
             self.create_subscription(MarkerArray, "/target/detections", self._detections_cb, 10)
             self.create_subscription(
@@ -175,7 +176,7 @@ def run_ros_node(port):
         def _preview_cb(self, message):
             try:
                 frame = self.bridge.imgmsg_to_cv2(message, desired_encoding="bgr8")
-                ok, encoded = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 72])
+                ok, encoded = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 92])
                 if ok:
                     self.preview_b64 = base64.b64encode(encoded.tobytes()).decode("ascii")
                     self.preview_seq += 1
@@ -339,7 +340,7 @@ def run_ros_node(port):
                 or self.rotating_y_low <= pred_y <= self.rotating_y_high
                 )
             )
-            ready = marker is not None and abs(pred_x) <= 0.03 and height_ok
+            ready = marker is not None and abs(pred_x) <= 0.015 and height_ok
             return dx, dy, distance, vx, pred_x, height_ok, ready, source
 
         def _fire_once(self):
@@ -386,6 +387,7 @@ def run_ros_node(port):
                     ranges = {"ring": range(0, 1), "rotating": range(1, 6), "moving": range(6, 9)}
                     if kind in ranges and target_id in ranges[kind]:
                         self.kind, self.target_id = kind, target_id
+                        self.target_id_pub.publish(UInt8(data=self.target_id))
                         self.auto_mode = ""
                         self._publish_stop()
                 elif op == "jog" and len(fields) == 2:
@@ -393,6 +395,7 @@ def run_ros_node(port):
                 elif op == "fire":
                     self._fire_once()
                 elif op == "auto" and len(fields) == 2 and fields[1] in ("aim", "shoot"):
+                    self.target_id_pub.publish(UInt8(data=self.target_id))
                     self._begin_auto(fields[1])
                 elif op == "stop":
                     self.auto_mode = ""
@@ -708,7 +711,10 @@ def run_host_ui(port):
             left.pack_start(self.last_shot, False, False, 0)
 
             right = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=9)
-            content.pack_start(right, True, True, 0)
+            right_scroll = Gtk.ScrolledWindow()
+            right_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+            content.pack_start(right_scroll, True, True, 0)
+            right_scroll.add(right)
             self._build_target_card(right)
             self._build_control_card(right)
             self._build_calibration_card(right)

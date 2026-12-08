@@ -29,19 +29,23 @@ def run_ros_node(port):
     from rcl_interfaces.srv import SetParameters
     from rclpy.node import Node
     from rclpy.parameter import Parameter
+    from rclpy.qos import qos_profile_sensor_data
     from sensor_msgs.msg import CameraInfo, Image
     from std_msgs.msg import String
     from visualization_msgs.msg import MarkerArray
 
     class AimShootTuner(Node):
-        def __init__(self):
+        def __init__(self, port):
             super().__init__("aim_shoot_tuner")
+            self.port = int(port)
             self.bridge = CvBridge()
             self.cmd_pub = self.create_publisher(Twist, "/cmd_vel", 10)
             self.shoot_pub = self.create_publisher(String, "/shoot", 10)
             self.create_subscription(Odometry, "/odom", self._odom_cb, 10)
             self.create_subscription(MarkerArray, "/target/detections", self._detections_cb, 10)
-            self.create_subscription(Image, "/camera/image_raw", self._camera_cb, 1)
+            self.create_subscription(
+                Image, "/camera/image_raw", self._camera_cb, qos_profile_sensor_data
+            )
             self.create_subscription(Image, "/target/detection_image", self._preview_cb, 1)
             self.create_subscription(CameraInfo, "/camera/camera_info", self._camera_info_cb, 10)
             self.detector_params = self.create_client(
@@ -52,7 +56,7 @@ def run_ros_node(port):
             self.clients = []
             self.server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             self.server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            self.server.bind(("127.0.0.1", int(port)))
+            self.server.bind(("127.0.0.1", self.port))
             self.server.listen(2)
             self.server.setblocking(False)
             self.server_thread = threading.Thread(target=self._serve_ui, daemon=True)
@@ -103,9 +107,9 @@ def run_ros_node(port):
                 name, value = token.split(":=", 1)
                 try:
                     if name == "rotating_fire_lead":
-                        self.rotating_lead = float(value) * 1000.0
+                        self.rotating_lead = max(0.0, min(500.0, float(value) * 1000.0))
                     elif name == "moving_fire_lead":
-                        self.moving_lead = float(value) * 1000.0
+                        self.moving_lead = max(0.0, min(500.0, float(value) * 1000.0))
                     elif name == "rotating_y_low":
                         self.rotating_y_low = float(value)
                     elif name == "rotating_y_high":
@@ -153,6 +157,8 @@ def run_ros_node(port):
             self.odom_wall = time.monotonic()
 
         def _camera_info_cb(self, message):
+            if len(message.k) >= 9:
+                self.cx, self.cy = float(message.k[2]), float(message.k[5])
             if len(message.k) >= 5 and message.k[0] > 0.0 and message.k[4] > 0.0:
                 self.fx, self.fy = float(message.k[0]), float(message.k[4])
 
@@ -318,24 +324,22 @@ def run_ros_node(port):
             if pose is None:
                 return None
             dx, dy, distance, source = pose
-            velocities = [self.marker_velocities.get(self.target_id, (0.0, 0.0))]
-            if source in ("hub", "center"):
-                ids = range(1, 6) if self.kind == "rotating" else range(6, 9)
-                velocities = [self.marker_velocities[target_id] for target_id in ids if target_id in self.marker_velocities]
-            vx = median(value[0] for value in velocities) if velocities else 0.0
+            marker = self.markers.get(self.target_id)
+            vx, vy = self.marker_velocities.get(self.target_id, (0.0, 0.0))
             lead_ms = self.rotating_lead if self.kind == "rotating" else self.moving_lead
-            predict_sec = max(0.0, distance / self.projectile_speed + lead_ms / 1000.0)
-            pred_x = dx + vx * predict_sec
-            pred_y = dy
-            if self.kind == "rotating" and self.target_id in self.markers:
-                pred_y = self.markers[self.target_id][1] + self.marker_velocities.get(
-                    self.target_id, (0.0, 0.0)
-                )[1] * predict_sec
+            if marker is not None:
+                predict_sec = max(0.0, marker[2] / self.projectile_speed + lead_ms / 1000.0)
+                pred_x = marker[0] + vx * predict_sec
+                pred_y = marker[1] + vy * predict_sec
+            else:
+                pred_x = pred_y = 0.0
             height_ok = (
-                self.kind != "rotating"
+                marker is not None
+                and (self.kind != "rotating"
                 or self.rotating_y_low <= pred_y <= self.rotating_y_high
+                )
             )
-            ready = abs(pred_x) <= 0.03 and height_ok
+            ready = marker is not None and abs(pred_x) <= 0.03 and height_ok
             return dx, dy, distance, vx, pred_x, height_ok, ready, source
 
         def _fire_once(self):
@@ -398,15 +402,19 @@ def run_ros_node(port):
                 elif op == "snap":
                     pose = self.markers.get(self.target_id)
                     if pose and pose[2] > 0.1:
-                        self.aim_x = self.cx + self.fx * pose[0] / pose[2]
-                        self.aim_y = self.cy + self.fy * pose[1] / pose[2]
+                        cur_u = self.aim_x if self.aim_x > 0.0 else self.cx
+                        cur_v = self.aim_y if self.aim_y > 0.0 else self.cy
+                        self.aim_x = cur_u + self.fx * pose[0] / pose[2]
+                        self.aim_y = cur_v + self.fy * pose[1] / pose[2]
                         self._set_detector_parameters(aim_pixel_x=self.aim_x, aim_pixel_y=self.aim_y)
                 elif op == "adjust" and len(fields) == 3:
                     dx_cm, dy_cm = float(fields[1]), float(fields[2])
                     distance = self._current_metrics()
                     z = distance[2] if distance else self.distance
-                    self.aim_x += self.fx * dx_cm / 100.0 / max(0.1, z)
-                    self.aim_y += self.fy * dy_cm / 100.0 / max(0.1, z)
+                    cur_u = self.aim_x if self.aim_x > 0.0 else self.cx
+                    cur_v = self.aim_y if self.aim_y > 0.0 else self.cy
+                    self.aim_x = cur_u + self.fx * dx_cm / 100.0 / max(0.1, z)
+                    self.aim_y = cur_v + self.fy * dy_cm / 100.0 / max(0.1, z)
                     self._set_detector_parameters(aim_pixel_x=self.aim_x, aim_pixel_y=self.aim_y)
                 elif op == "reset":
                     self.aim_x = self.aim_y = 0.0
@@ -414,9 +422,9 @@ def run_ros_node(port):
                 elif op == "lead" and len(fields) == 3:
                     delta = float(fields[2])
                     if fields[1] == "rotating":
-                        self.rotating_lead = max(-500.0, min(500.0, self.rotating_lead + delta))
+                        self.rotating_lead = max(0.0, min(500.0, self.rotating_lead + delta))
                     elif fields[1] == "moving":
-                        self.moving_lead = max(-500.0, min(500.0, self.moving_lead + delta))
+                        self.moving_lead = max(0.0, min(500.0, self.moving_lead + delta))
                 elif op == "window" and len(fields) == 3:
                     name, value = fields[1], float(fields[2])
                     if name == "low" and value < self.rotating_y_high:
@@ -458,23 +466,23 @@ def run_ros_node(port):
                 "vision_lateral_tolerance": "{:.3f}".format(self.lateral_tolerance),
             }
             output = []
-            found = set()
             index = 0
             while index < len(args):
                 token = args[index]
                 if token in ("-p", "--param") and index + 1 < len(args) and ":=" in args[index + 1]:
-                    name, value = args[index + 1].split(":=", 1)
-                    if name in desired:
-                        value = desired[name]
-                        found.add(name)
-                    output.extend((token, "{}:={}".format(name, value)))
+                    assignment = args[index + 1]
+                    name = assignment.split(":=", 1)[0]
+                    if name not in desired:
+                        output.extend((token, assignment))
                     index += 2
+                    continue
+                if ":=" in token and token.split(":=", 1)[0] in desired:
+                    index += 1
                     continue
                 output.append(token)
                 index += 1
             for name, value in desired.items():
-                if name not in found:
-                    output.extend(("-p", "{}:={}".format(name, value)))
+                output.append("{}:={}".format(name, value))
             updates["SHOOT_CONTROL_ARGS"] = shlex.join(output)
 
             if not path.is_file():
@@ -848,7 +856,7 @@ def run_host_ui(port):
                 self.rx_buffer += chunk
                 while b"\n" in self.rx_buffer:
                     raw, self.rx_buffer = self.rx_buffer.split(b"\n", 1)
-                    self._handle_packet(raw.decode("ascii", "replace"))
+                    self._handle_packet(raw.decode("utf-8", "replace"))
             except BlockingIOError:
                 pass
             except OSError:

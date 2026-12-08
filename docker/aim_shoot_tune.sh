@@ -50,6 +50,9 @@ cleanup() {
     if [[ "$container_started" == true ]] && docker inspect "$CONTAINER_NAME" >/dev/null 2>&1; then
         docker stop -t 12 "$CONTAINER_NAME" >/dev/null 2>&1 || true
     fi
+    if [[ "$status" -ne 0 && -t 0 ]]; then
+        read -r -p "启动失败（退出码 $status），按回车关闭终端..."
+    fi
     exit "$status"
 }
 trap cleanup EXIT

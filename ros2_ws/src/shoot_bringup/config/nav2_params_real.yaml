@@ -17,9 +17,9 @@ amcl:
     laser_max_range: 6.0
     laser_min_range: 0.15
     laser_model_type: "likelihood_field"
-    max_beams: 90
-    max_particles: 1200
-    min_particles: 300
+    max_beams: 120
+    max_particles: 2500
+    min_particles: 500
     odom_frame_id: "odom"
     pf_err: 0.03
     pf_z: 0.99
@@ -90,8 +90,8 @@ controller_server:
     # Progress checker parameters
     progress_checker:
       plugin: "nav2_controller::SimpleProgressChecker"
-      required_movement_radius: 0.25
-      movement_time_allowance: 20.0
+      required_movement_radius: 0.15
+      movement_time_allowance: 6.0
     # Goal checker parameters
     #precise_goal_checker:
     #  plugin: "nav2_controller::SimpleGoalChecker"
@@ -105,9 +105,9 @@ controller_server:
       yaw_goal_tolerance: 0.12
     FollowPath:
       plugin: "nav2_mppi_controller::MPPIController"
-      time_steps: 32
+      time_steps: 40
       model_dt: 0.05
-      batch_size: 160
+      batch_size: 240
       ax_max: 1.5
       ax_min: -1.8
       ay_max: 1.5
@@ -187,13 +187,13 @@ local_costmap:
     ros__parameters:
       use_sim_time: false
       update_frequency: 10.0
-      publish_frequency: 5.0
+      publish_frequency: 1.0
       global_frame: odom
       robot_base_frame: base_footprint
       rolling_window: true
       width: 3
       height: 3
-      resolution: 0.03
+      resolution: 0.02
       # ROS 1 footprint is centered on base_link; base_link is +0.04 m from base_footprint.
       footprint: "[[0.215, 0.15], [0.215, -0.15], [-0.135, -0.15], [-0.135, 0.15]]"
       plugins: ["obstacle_layer", "inflation_layer"]
@@ -229,7 +229,7 @@ global_costmap:
       global_frame: map
       robot_base_frame: base_footprint
       footprint: "[[0.215, 0.15], [0.215, -0.15], [-0.135, -0.15], [-0.135, 0.15]]"
-      resolution: 0.03
+      resolution: 0.02
       track_unknown_space: true
       plugins: ["static_layer", "obstacle_layer", "inflation_layer"]
       obstacle_layer:
@@ -282,7 +282,7 @@ planner_server:
       downsample_costmap: false
       allow_unknown: true
       max_iterations: 1000000
-      cost_travel_multiplier: 1.5
+      cost_travel_multiplier: 2.5
       use_final_approach_orientation: false
       smooth_path: true
       smoother:

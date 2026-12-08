@@ -862,19 +862,35 @@ class ShootControlNode(Node):
                 command.angular.z = self._clamp(
                     angular_gain * error_yaw, -angular_limit, angular_limit
                 )
-                if abs(error_yaw) > math.radians(0.5) and abs(command.angular.z) < 0.035:
+                if (
+                    not self.use_sim_time
+                    and abs(error_yaw) > yaw_tolerance
+                    and 0.0 < abs(command.angular.z) < 0.10
+                ):
+                    command.angular.z = math.copysign(0.10, error_yaw)
+                elif (
+                    self.use_sim_time
+                    and abs(error_yaw) > math.radians(0.5)
+                    and abs(command.angular.z) < 0.035
+                ):
                     command.angular.z = math.copysign(0.035, error_yaw)
                 self.cmd_vel_pub.publish(command)
             self._spin_once(0.02)
         self._publish_stop()
         pose = self._lookup_pose(timeout_sec=0.5)
-        if pose is not None and not self.use_sim_time and label != "finish":
+        if pose is not None and not self.use_sim_time:
             final_error = math.hypot(target_x - pose[0], target_y - pose[1])
             final_yaw_error = abs(self._wrap_angle(target_yaw - pose[2]))
-            if final_error <= 0.05 and final_yaw_error <= math.radians(3.0):
+            timeout_position_ok = final_error <= 0.08
+            timeout_yaw_limit = math.radians(8.0 if label == "finish" else 5.0)
+            if timeout_position_ok and final_yaw_error <= timeout_yaw_limit:
                 self.get_logger().warning(
-                    "Pose trim timed out at {:.2f}cm/{:.2f}deg for {}; continuing to visual alignment".format(
-                        final_error * 100.0, math.degrees(final_yaw_error), label
+                    "Pose trim timed out at {:.2f}cm/{:.2f}deg for {}; {}".format(
+                        final_error * 100.0,
+                        math.degrees(final_yaw_error),
+                        label,
+                        "accepting finish pose as settled" if label == "finish"
+                        else "continuing to visual alignment",
                     )
                 )
                 return True

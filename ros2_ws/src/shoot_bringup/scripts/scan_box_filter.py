@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-from copy import deepcopy
 
 import numpy as np
 import rclpy
@@ -42,28 +41,25 @@ def _filter_speckles(
     n = ranges.size
     keep = np.zeros(n, dtype=bool)
     min_pts = max(1, int(min_cluster_size))
-    start = None
-    for idx in range(n):
-        if not valid[idx]:
-            if start is not None and (idx - start) >= min_pts:
-                keep[start:idx] = True
-            start = None
-        elif start is None:
-            start = idx
-        elif not connected_prev[idx]:
-            if (idx - start) >= min_pts:
-                keep[start:idx] = True
-            start = idx
-    if start is not None and (n - start) >= min_pts:
-        keep[start:n] = True
+    segment_starts = valid & np.r_[
+        True, (~valid[:-1] | ~connected_prev[1:])
+    ]
+    segment_ends = valid & np.r_[
+        (~valid[1:] | ~connected_prev[1:]), True
+    ]
+    starts = np.flatnonzero(segment_starts)
+    ends = np.flatnonzero(segment_ends) + 1
+    if starts.size:
+        segment_sizes = ends - starts
+        valid_indices = np.flatnonzero(valid)
+        segment_ids = np.cumsum(segment_starts)[valid_indices] - 1
+        keep[valid_indices] = segment_sizes[segment_ids] >= min_pts
 
     if connected_prev[0] and valid[0] and valid[-1]:
-        head = 0
-        while head < n and valid[head] and (head == 0 or connected_prev[head]):
-            head += 1
-        tail = n - 1
-        while tail > 0 and connected_prev[tail]:
-            tail -= 1
+        head_breaks = np.flatnonzero(~valid[1:] | ~connected_prev[1:])
+        head = int(head_breaks[0] + 1) if head_breaks.size else n
+        tail_breaks = np.flatnonzero(~connected_prev[1:]) + 1
+        tail = int(tail_breaks[-1]) if tail_breaks.size else 0
         if tail >= head and (head + (n - tail)) >= min_pts:
             keep[:head] = True
             keep[tail:] = True
@@ -126,8 +122,17 @@ def filter_scan(
             wrap_around,
         )
 
-    filtered_scan = deepcopy(scan)
+    filtered_scan = LaserScan()
+    filtered_scan.header = scan.header
+    filtered_scan.angle_min = scan.angle_min
+    filtered_scan.angle_max = scan.angle_max
+    filtered_scan.angle_increment = scan.angle_increment
+    filtered_scan.time_increment = scan.time_increment
+    filtered_scan.scan_time = scan.scan_time
+    filtered_scan.range_min = scan.range_min
+    filtered_scan.range_max = scan.range_max
     filtered_scan.ranges = filtered_ranges.tolist()
+    filtered_scan.intensities = scan.intensities
     return filtered_scan
 
 

@@ -18,6 +18,7 @@ from cv_bridge import CvBridge
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import CameraInfo, Image
+from std_msgs.msg import UInt8
 
 DEFAULT_CALIBRATION = {
     "image_width": 640,
@@ -239,9 +240,14 @@ class OpenCVUVCCameraNode(Node):
         self.camera_info_pub = self.create_publisher(CameraInfo, camera_info_topic, 10)
 
         self._stop_event = threading.Event()
+        self.transit_sleep = False
+        self._last_transit_retrieve = 0.0
         self._latest_frame = None
         self._last_soft_ae_warning = 0.0
         self._last_soft_ae_status = 0.0
+        self.create_subscription(
+            UInt8, "/shoot_sim/target_id", self._target_id_callback, 10
+        )
         if self.soft_ae_enabled:
             self._soft_ae_exposure, self._soft_ae_gain = self._initialize_soft_ae()
             self._soft_ae_thread = threading.Thread(
@@ -376,16 +382,33 @@ class OpenCVUVCCameraNode(Node):
                     self.get_logger().warning("Soft AE update failed: {}".format(error))
                     self._last_soft_ae_warning = now
 
+    def _target_id_callback(self, message):
+        self.transit_sleep = int(message.data) == 255
+        if not self.transit_sleep:
+            self._last_transit_retrieve = 0.0
+
     def _capture_loop(self):
         last_warn_wall = 0.0
         first_frame = self._initial_frame
         self._initial_frame = None
         while not self._stop_event.is_set() and rclpy.ok():
-            if first_frame is None:
-                ok, frame = self.cap.read()
-            else:
-                ok, frame = True, first_frame
+            if self.transit_sleep:
                 first_frame = None
+                if not self.cap.grab():
+                    ok, frame = False, None
+                else:
+                    now_wall = time.monotonic()
+                    if now_wall - self._last_transit_retrieve < 0.10:
+                        continue
+                    self._last_transit_retrieve = now_wall
+                    ok, frame = self.cap.retrieve()
+            else:
+                self._last_transit_retrieve = 0.0
+                if first_frame is None:
+                    ok, frame = self.cap.read()
+                else:
+                    ok, frame = True, first_frame
+                    first_frame = None
             if not ok or frame is None:
                 now_wall = time.monotonic()
                 if now_wall - last_warn_wall >= 2.0:

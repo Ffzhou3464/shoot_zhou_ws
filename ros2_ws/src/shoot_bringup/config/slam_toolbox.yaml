@@ -13,7 +13,7 @@ slam_toolbox:
     base_frame: base_footprint
     scan_topic: /scan
     transform_publish_period: 0.02
-    map_update_interval: 1.0
+    map_update_interval: 0.5
     resolution: 0.02
     min_laser_range: 0.15
     max_laser_range: 6.0

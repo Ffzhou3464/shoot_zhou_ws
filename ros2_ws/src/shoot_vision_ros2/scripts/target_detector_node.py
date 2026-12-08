@@ -197,17 +197,20 @@ def draw_detection_overlay(image, cx, cy, aruco_items, ring=None, draw_top_left_
                 cv2.putText(image, text, (hud_x + padding, text_y), font, 0.42, color, 1, cv2.LINE_AA)
                 text_y += baseline + row_gap
     if ring is not None:
-        px, py, lateral, _vertical, _distance, score = ring
+        px, py, _lateral, _vertical, _distance, score = ring
         ring_points = np.array([[int(px + 8 * np.cos(angle)), int(py + 8 * np.sin(angle))] for angle in np.linspace(0.0, 2.0 * np.pi, 25, endpoint=False)], dtype=np.int32).reshape((-1, 1, 2))
         cv2.polylines(image, [ring_points], True, (0, 165, 255), 2, cv2.LINE_AA)
-        ring_label = "RING dx:{:+.1f} dy:{:+.1f}cm {:.2f}".format(lateral * 100.0, _vertical * 100.0, score)
-        (text_width, text_height), baseline = cv2.getTextSize(ring_label, font, 0.45, 1)
-        box_width = text_width + 8
-        box_height = text_height + baseline + 6
-        box_x = min(max(0, int(px) + 10), max(0, width - box_width))
-        box_y = min(max(0, int(py) - box_height - 3), max(0, height - box_height))
-        cv2.rectangle(image, (box_x, box_y), (box_x + box_width, box_y + box_height), dark, -1)
-        cv2.putText(image, ring_label, (box_x + 4, box_y + text_height + 3), font, 0.45, (0, 165, 255), 1, cv2.LINE_AA)
+        ring_label = "R {:.2f}".format(score) if score > 0.0 else "R"
+        (text_width, text_height), _baseline = cv2.getTextSize(ring_label, font, 0.40, 1)
+        text_x = int(round(px - text_width / 2.0))
+        text_y = int(round(py - 8 - 6))
+        if text_y - text_height < 0:
+            text_y = int(round(py + 8 + 6 + text_height))
+        text_x = min(max(0, text_x), max(0, width - text_width))
+        text_y = min(max(text_height, text_y), max(text_height, height - 1))
+        text_origin = (text_x, text_y)
+        cv2.putText(image, ring_label, text_origin, font, 0.40, (0, 0, 0), 2, cv2.LINE_AA)
+        cv2.putText(image, ring_label, text_origin, font, 0.40, (0, 165, 255), 1, cv2.LINE_AA)
 
 
 class TargetDetector(Node):
@@ -382,6 +385,8 @@ class TargetDetector(Node):
         if not self.simulation_mode:
             self._last_real_ring = None
             self._last_real_ring_valid_wall = 0.0
+            self._last_real_ring_full_search_wall = 0.0
+            self._last_real_ring_matched_width = 0.0
             self._y_band = None
             self._y_band_streak = 0
             self._y_band_refresh = 8
@@ -796,38 +801,87 @@ class TargetDetector(Node):
         )
         return center_x + offset_x, center_y + offset_y, outer_radius, layer_count
 
-    def _ring_detection(self, gray, image):
+    def _ring_detection(self, gray, image, roi_hint=None):
         aim_u, aim_v = self._aim_center()
         match_scale = 0.5
-        search_image = cv2.resize(
-            gray,
-            (max(1, int(gray.shape[1] * match_scale)), max(1, int(gray.shape[0] * match_scale))),
-            interpolation=cv2.INTER_AREA,
-        )
         best_any = None
         best_valid = None
         out_of_range = 0
-        for source_name, template, width, height, full_width, full_height in self.ring_scaled_templates:
-            if width >= search_image.shape[1] or height >= search_image.shape[0]:
-                continue
-            scores = cv2.matchTemplate(search_image, template, cv2.TM_CCOEFF_NORMED)
-            _, score, _, location = cv2.minMaxLoc(scores)
-            distance = self.fx * self.ring_diameter / max(full_width, full_height)
-            candidate = (
-                float(score), source_name,
-                (location[0] + width / 2.0) / match_scale,
-                (location[1] + height / 2.0) / match_scale,
-                full_width, full_height, distance,
-            )
-            if best_any is None or candidate[0] > best_any[0]:
-                best_any = candidate
-            if distance > self.ring_max_distance:
-                out_of_range += 1
-                continue
-            if best_valid is None or candidate[0] > best_valid[0]:
-                best_valid = candidate
+        local_match = False
+        if roi_hint is not None and not self.simulation_mode:
+            hint_x, hint_y, matched_width = roi_hint
+            search_pad = max(90, int(matched_width * 1.1))
+            image_height, image_width = gray.shape[:2]
+            roi_x0 = max(0, int(hint_x) - search_pad)
+            roi_x1 = min(image_width, int(hint_x) + search_pad)
+            roi_y0 = max(0, int(hint_y) - search_pad)
+            roi_y1 = min(image_height, int(hint_y) + search_pad)
+            local_roi = gray[roi_y0:roi_y1, roi_x0:roi_x1]
+            if local_roi.size > 0:
+                search_image = cv2.resize(
+                    local_roi,
+                    (max(1, int(local_roi.shape[1] * match_scale)), max(1, int(local_roi.shape[0] * match_scale))),
+                    interpolation=cv2.INTER_AREA,
+                )
+                nearest_templates = sorted(
+                    self.ring_scaled_templates,
+                    key=lambda entry: abs(max(entry[4], entry[5]) - matched_width),
+                )[:3]
+                for source_name, template, width, height, full_width, full_height in nearest_templates:
+                    if width >= search_image.shape[1] or height >= search_image.shape[0]:
+                        continue
+                    scores = cv2.matchTemplate(search_image, template, cv2.TM_CCOEFF_NORMED)
+                    _, score, _, location = cv2.minMaxLoc(scores)
+                    distance = self.fx * self.ring_diameter / max(full_width, full_height)
+                    candidate = (
+                        float(score), source_name,
+                        roi_x0 + (location[0] + width / 2.0) / match_scale,
+                        roi_y0 + (location[1] + height / 2.0) / match_scale,
+                        full_width, full_height, distance,
+                    )
+                    if best_any is None or candidate[0] > best_any[0]:
+                        best_any = candidate
+                    if distance > self.ring_max_distance:
+                        out_of_range += 1
+                        continue
+                    if best_valid is None or candidate[0] > best_valid[0]:
+                        best_valid = candidate
+                local_match = best_valid is not None and best_valid[0] >= self.ring_min_score
 
-        use_template = best_valid is not None and best_valid[0] >= self.ring_min_score
+            if not local_match:
+                if time.monotonic() - self._last_real_ring_full_search_wall < 0.2:
+                    return None
+                roi_hint = None
+
+        if roi_hint is None or self.simulation_mode:
+            if not self.simulation_mode:
+                self._last_real_ring_full_search_wall = time.monotonic()
+            search_image = cv2.resize(
+                gray,
+                (max(1, int(gray.shape[1] * match_scale)), max(1, int(gray.shape[0] * match_scale))),
+                interpolation=cv2.INTER_AREA,
+            )
+            for source_name, template, width, height, full_width, full_height in self.ring_scaled_templates:
+                if width >= search_image.shape[1] or height >= search_image.shape[0]:
+                    continue
+                scores = cv2.matchTemplate(search_image, template, cv2.TM_CCOEFF_NORMED)
+                _, score, _, location = cv2.minMaxLoc(scores)
+                distance = self.fx * self.ring_diameter / max(full_width, full_height)
+                candidate = (
+                    float(score), source_name,
+                    (location[0] + width / 2.0) / match_scale,
+                    (location[1] + height / 2.0) / match_scale,
+                    full_width, full_height, distance,
+                )
+                if best_any is None or candidate[0] > best_any[0]:
+                    best_any = candidate
+                if distance > self.ring_max_distance:
+                    out_of_range += 1
+                    continue
+                if best_valid is None or candidate[0] > best_valid[0]:
+                    best_valid = candidate
+
+        use_template = local_match or (best_valid is not None and best_valid[0] >= self.ring_min_score)
         hough_count = 0
         hough_details = []
         hough_valid = []
@@ -872,9 +926,13 @@ class TargetDetector(Node):
                         result_vertical = (py - aim_v) * distance / self.fy
                         result = (px, py, result_lateral, result_vertical, distance, 0.0)
                         method = "concentric:layers={}".format(layer_count)
+                        if not self.simulation_mode:
+                            self._last_real_ring_matched_width = radius * 2.0
 
         if use_template:
             score, _source, px, py, width, height, distance = best_valid
+            if not self.simulation_mode:
+                self._last_real_ring_matched_width = max(width, height)
             if not self.simulation_mode:
                 half_width = int(max(width, height) * 0.65)
                 image_height, image_width = gray.shape[:2]
@@ -1049,15 +1107,34 @@ class TargetDetector(Node):
         ring = None
         now_wall = time.monotonic()
         ring_allowed = self.active_target_id in (None, 0)
-        ring_rate_allowed = now_wall - self.last_real_ring_wall >= 0.2
         if not ring_allowed:
             self._last_real_ring = None
             self._last_real_ring_valid_wall = 0.0
-        elif ring_rate_allowed:
-            ring = self._ring_detection(gray, raw_image)
-            self.last_real_ring_wall = now_wall
-            self._last_real_ring = ring
+            self._last_real_ring_matched_width = 0.0
+            self._last_real_ring_full_search_wall = 0.0
+        elif (
+            self._last_real_ring is not None
+            and now_wall - self._last_real_ring_valid_wall <= 0.5
+            and self._last_real_ring_matched_width > 0.0
+        ):
+            ring = self._ring_detection(
+                gray,
+                raw_image,
+                roi_hint=(
+                    self._last_real_ring[0],
+                    self._last_real_ring[1],
+                    self._last_real_ring_matched_width,
+                ),
+            )
             if ring is not None:
+                self._last_real_ring = ring
+                self._last_real_ring_valid_wall = now_wall
+            else:
+                ring = self._last_real_ring
+        elif now_wall - self._last_real_ring_full_search_wall >= 0.2:
+            ring = self._ring_detection(gray, raw_image)
+            if ring is not None:
+                self._last_real_ring = ring
                 self._last_real_ring_valid_wall = now_wall
         elif (
             self._last_real_ring is not None

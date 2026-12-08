@@ -1202,37 +1202,64 @@ class ShootControlNode(Node):
         if not valid_paths:
             return False
 
-        player = shutil.which("mplayer")
-        if player:
-            command = [player, "-nolirc", "-really-quiet", *(str(p) for p in valid_paths)]
-        else:
-            player = shutil.which("ffplay")
-            if not player:
-                self.get_logger().warning(
-                    "Neither mplayer nor ffplay is installed; skipping {}".format(
-                        ", ".join(p.name for p in valid_paths)
-                    )
-                )
-                return False
+        ffmpeg_bin = shutil.which("ffmpeg") if not self.use_sim_time else None
+        if ffmpeg_bin and Path("/dev/snd").is_dir():
+            alsa_dev = os.environ.get("AUDIO_ALSA_DEVICE", "").strip() or "plughw:0,0"
+            tempo = float(os.environ.get("AUDIO_TEMPO", "1.25") or "1.25")
+            lead_ms = max(0, int(os.environ.get("AUDIO_LEAD_MS", "100") or "100"))
+            filter_tail = (
+                f"atempo={tempo:.2f},adelay={lead_ms}:all=1"
+                if lead_ms > 0
+                else f"atempo={tempo:.2f}"
+            )
+            command = [ffmpeg_bin, "-hide_banner", "-loglevel", "error"]
             if len(valid_paths) == 1:
-                command = [
-                    player,
-                    "-hide_banner",
-                    "-loglevel",
-                    "error",
-                    "-nodisp",
-                    "-autoexit",
-                    str(valid_paths[0]),
-                ]
+                command.extend(
+                    ["-i", str(valid_paths[0]), "-af", filter_tail, "-f", "alsa", alsa_dev]
+                )
             else:
-                command = [
-                    "sh",
-                    "-c",
-                    'player="$1"; shift; for f in "$@"; do "$player" -hide_banner -loglevel error -nodisp -autoexit "$f"; done',
-                    "_",
-                    player,
-                    *(str(p) for p in valid_paths),
-                ]
+                for path in valid_paths:
+                    command.extend(["-i", str(path)])
+                n = len(valid_paths)
+                filter_graph = (
+                    "".join(f"[{i}:a]" for i in range(n))
+                    + f"concat=n={n}:v=0:a=1,{filter_tail}[out]"
+                )
+                command.extend(
+                    ["-filter_complex", filter_graph, "-map", "[out]", "-f", "alsa", alsa_dev]
+                )
+        else:
+            player = shutil.which("mplayer")
+            if player:
+                command = [player, "-nolirc", "-really-quiet", *(str(p) for p in valid_paths)]
+            else:
+                player = shutil.which("ffplay")
+                if not player:
+                    self.get_logger().warning(
+                        "Neither mplayer nor ffplay is installed; skipping {}".format(
+                            ", ".join(p.name for p in valid_paths)
+                        )
+                    )
+                    return False
+                if len(valid_paths) == 1:
+                    command = [
+                        player,
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        "-nodisp",
+                        "-autoexit",
+                        str(valid_paths[0]),
+                    ]
+                else:
+                    command = [
+                        "sh",
+                        "-c",
+                        'player="$1"; shift; for f in "$@"; do "$player" -hide_banner -loglevel error -nodisp -autoexit "$f"; done',
+                        "_",
+                        player,
+                        *(str(p) for p in valid_paths),
+                    ]
 
         try:
             self.audio_process = subprocess.Popen(

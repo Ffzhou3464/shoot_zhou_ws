@@ -91,9 +91,11 @@ def make_aruco_parameters(fast=False, border_bits=1):
     parameters.cornerRefinementMinAccuracy = 0.1
     parameters.markerBorderBits = int(border_bits)
     if int(border_bits) >= 2:
-        parameters.adaptiveThreshWinSizeMin = 11
-        parameters.adaptiveThreshWinSizeMax = 23
+        parameters.adaptiveThreshWinSizeMin = 7
+        parameters.adaptiveThreshWinSizeMax = 19
         parameters.adaptiveThreshWinSizeStep = 6
+        parameters.adaptiveThreshConstant = 5
+        parameters.maxErroneousBitsInBorderRate = 0.45
         parameters.minMarkerPerimeterRate = 0.035
         parameters.maxMarkerPerimeterRate = 1.5
         parameters.polygonalApproxAccuracyRate = 0.06
@@ -337,10 +339,11 @@ class TargetDetector(Node):
         if not self.simulation_mode:
             self._y_band = None
             self._y_band_streak = 0
-            self._y_band_refresh = 15
-            self._y_band_margin = 55
+            self._y_band_refresh = 8
+            self._y_band_margin = 80
         self._last_preview_wall = 0.0
-        self._preview_period = 1.0 / 15.0
+        preview_fps = float(os.environ.get("PREVIEW_FPS", "60.0") or 60.0)
+        self._preview_period = 1.0 / preview_fps
         self.detections_pub = self.create_publisher(MarkerArray, "/target/detections", 10)
         self.image_pub = self.create_publisher(Image, "/target/detection_image", 10)
         self.add_on_set_parameters_callback(self._on_parameters_change)
@@ -443,7 +446,7 @@ class TargetDetector(Node):
         return cv2.remap(image, self.undistort_map1, self.undistort_map2, cv2.INTER_LINEAR)
 
     def _prepare_gray_undistort(self, gray):
-        height = gray.shape[0]
+        height, width = gray.shape[:2]
         if (not self.undistort_image or not self.camera_info_received
                 or not np.any(self.raw_distortion)):
             return gray
@@ -478,9 +481,9 @@ class TargetDetector(Node):
     def _detect_real_markers(self, gray):
         def _run_upscaled_detect(sub_gray, y_offset=0):
             sharp = cv2.addWeighted(
-                sub_gray, 1.25,
-                cv2.GaussianBlur(sub_gray, (0, 0), 1.0),
-                -0.25, 0,
+                sub_gray, 1.45,
+                cv2.GaussianBlur(sub_gray, (0, 0), 0.8),
+                -0.45, 0,
             )
             upscaled = cv2.resize(
                 sharp, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC

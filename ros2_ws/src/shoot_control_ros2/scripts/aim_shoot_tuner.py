@@ -98,7 +98,8 @@ def run_ros_node(port):
             self._load_control_args()
             self.shooter = None
             self._start_shooter()
-            self.ui_timer = self.create_timer(0.05, self._tick)
+            self.ui_timer = self.create_timer(1.0 / 60.0, self._tick)
+            self.target_id_pub.publish(UInt8(data=self.target_id))
 
         def _load_control_args(self):
             tokens = shlex.split(os.environ.get("SHOOT_CONTROL_ARGS", ""))
@@ -567,6 +568,11 @@ def run_ros_node(port):
                 elapsed = self.camera_wall_times[-1] - self.camera_wall_times[0]
                 fps = (len(self.camera_wall_times) - 1) / elapsed if elapsed > 0 else 0.0
             camera_online = self.camera_wall > 0.0 and time.monotonic() - self.camera_wall < 1.0
+            detections_online = (
+                self.detections_wall > 0.0 and time.monotonic() - self.detections_wall <= 0.5
+            )
+            if camera_online and detections_online and self.status_text == "Waiting for ROS topics":
+                self.status_text = "已就绪"
             chassis_online = self.odom_wall > 0.0 and time.monotonic() - self.odom_wall < 1.0
             shooter_online = self.shooter is not None and self.shooter.poll() is None
             if metrics:

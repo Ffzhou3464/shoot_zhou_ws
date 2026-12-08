@@ -98,7 +98,7 @@ class OpenCVUVCCameraNode(Node):
         soft_ae_env = os.environ.get("CAMERA_SOFT_AE", "1").strip().lower()
         self.declare_parameter("soft_ae_enabled", soft_ae_env in ("1", "true", "yes", "on"))
         self.declare_parameter("soft_ae_interval_sec", 0.5)
-        self.declare_parameter("soft_ae_target_luma", 125.0)
+        self.declare_parameter("soft_ae_target_luma", 110.0)
         self.declare_parameter("soft_ae_min_exposure", 10)
         self.declare_parameter("soft_ae_max_exposure", 140)
         self.declare_parameter("soft_ae_min_gain", 0)
@@ -204,8 +204,8 @@ class OpenCVUVCCameraNode(Node):
             return
 
         settings = (
-            ("sharpness", "CAMERA_SHARPNESS", 5, 0, 6),
-            ("contrast", "CAMERA_CONTRAST", 38, 0, 64),
+            ("sharpness", "CAMERA_SHARPNESS", 3, 0, 6),
+            ("contrast", "CAMERA_CONTRAST", 32, 0, 64),
         )
         for control, env_name, default, minimum, maximum in settings:
             if re.search(r"^\s{}\s".format(re.escape(control)), result.stdout, re.MULTILINE) is None:

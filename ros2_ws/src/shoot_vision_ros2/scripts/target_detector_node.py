@@ -2,6 +2,7 @@
 """ArUco and ring-target detector publishing camera-frame target poses."""
 
 from pathlib import Path
+import math
 import os
 import time
 
@@ -91,17 +92,17 @@ def make_aruco_parameters(fast=False, border_bits=1):
     parameters.cornerRefinementMinAccuracy = 0.1
     parameters.markerBorderBits = int(border_bits)
     if int(border_bits) >= 2:
-        parameters.adaptiveThreshWinSizeMin = 7
-        parameters.adaptiveThreshWinSizeMax = 19
+        parameters.adaptiveThreshWinSizeMin = 11
+        parameters.adaptiveThreshWinSizeMax = 23
         parameters.adaptiveThreshWinSizeStep = 6
-        parameters.adaptiveThreshConstant = 5
-        parameters.maxErroneousBitsInBorderRate = 0.45
+        parameters.adaptiveThreshConstant = 7
+        parameters.maxErroneousBitsInBorderRate = 0.40
         parameters.minMarkerPerimeterRate = 0.035
         parameters.maxMarkerPerimeterRate = 1.5
-        parameters.polygonalApproxAccuracyRate = 0.06
+        parameters.polygonalApproxAccuracyRate = 0.05
         parameters.cornerRefinementWinSize = 3
         parameters.cornerRefinementMaxIterations = 15
-        parameters.perspectiveRemovePixelPerCell = 8
+        parameters.perspectiveRemovePixelPerCell = 6
         parameters.perspectiveRemoveIgnoredMarginPerCell = 0.22
     return parameters
 
@@ -480,13 +481,8 @@ class TargetDetector(Node):
 
     def _detect_real_markers(self, gray):
         def _run_upscaled_detect(sub_gray, y_offset=0):
-            sharp = cv2.addWeighted(
-                sub_gray, 1.45,
-                cv2.GaussianBlur(sub_gray, (0, 0), 0.8),
-                -0.45, 0,
-            )
             upscaled = cv2.resize(
-                sharp, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC
+                sub_gray, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC
             )
             full_corners, full_ids, _ = self.aruco_detector.detectMarkers(upscaled)
             corners, ids = self._valid_marker_detections(full_corners, full_ids)

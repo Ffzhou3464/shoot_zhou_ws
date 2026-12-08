@@ -29,6 +29,8 @@ HOST_GID="$(id -g)"
 container_name="${SHOOT_ZHOU_CONTAINER_NAME:-shoot_zhou_real_active}"
 container_run_attempted=false
 docker_pid=""
+host_audio_dir=""
+host_audio_pid=""
 stop_timeout=10
 mkdir -p "$ROOT/real_maps" "$ROOT/real_logs"
 
@@ -36,6 +38,15 @@ cleanup_host_outputs() {
     status=$?
     trap - EXIT
     trap '' INT TERM
+    if [[ -n "$host_audio_pid" ]]; then
+        kill -TERM -- "-$host_audio_pid" 2>/dev/null || kill -TERM "$host_audio_pid" 2>/dev/null || true
+        wait "$host_audio_pid" 2>/dev/null || true
+        host_audio_pid=""
+    fi
+    if [[ -n "$host_audio_dir" && -d "$host_audio_dir" ]]; then
+        rm -rf -- "$host_audio_dir"
+        host_audio_dir=""
+    fi
     if [[ "$container_run_attempted" == true ]] && docker image inspect "$IMAGE" >/dev/null 2>&1; then
         if ! docker run --rm --network=none \
             -v "$ROOT/real_maps:/ws/real_maps" \
@@ -614,6 +625,76 @@ fi
 if [[ -d /dev/snd ]]; then
     docker_args+=(--device /dev/snd:/dev/snd)
 fi
+
+host_audio_bridge() {
+    local request rel_path file rc ffmpeg_bin n filter_graph
+    local -a requested_paths=() valid_files=() command=()
+    exec 3<> "$HOST_AUDIO_DIR/req.fifo"
+    exec 4<> "$HOST_AUDIO_DIR/ack.fifo"
+    : > "$HOST_AUDIO_DIR/ready"
+    ffmpeg_bin="$(command -v ffmpeg || true)"
+    while IFS= read -r request <&3; do
+        requested_paths=()
+        valid_files=()
+        IFS='|' read -r -a requested_paths <<< "$request"
+        for rel_path in "${requested_paths[@]}"; do
+            if [[ -z "$rel_path" || "$rel_path" == /* || "$rel_path" == *..* ]]; then
+                continue
+            fi
+            file="$HOST_AUDIO_ROOT/$rel_path"
+            if [[ -f "$file" ]]; then
+                valid_files+=("$file")
+            fi
+        done
+
+        if ((${#valid_files[@]} == 0)); then
+            rc=2
+        elif [[ -z "$ffmpeg_bin" ]]; then
+            rc=127
+        else
+            command=("$ffmpeg_bin" -hide_banner -loglevel error)
+            if ((${#valid_files[@]} == 1)); then
+                command+=(-i "${valid_files[0]}" -af "atempo=${AUDIO_TEMPO:-1.25}" -f pulse shoot_car)
+            else
+                for file in "${valid_files[@]}"; do
+                    command+=(-i "$file")
+                done
+                n="${#valid_files[@]}"
+                filter_graph=""
+                for ((i = 0; i < n; i++)); do
+                    filter_graph+="[$i:a]"
+                done
+                filter_graph+="concat=n=$n:v=0:a=1,atempo=${AUDIO_TEMPO:-1.25}[out]"
+                command+=(-filter_complex "$filter_graph" -map '[out]' -f pulse shoot_car)
+            fi
+            if "${command[@]}"; then
+                rc=0
+            else
+                rc=$?
+            fi
+        fi
+        printf '%s\n' "$rc" >&4
+    done
+}
+
+host_audio_dir="/tmp/shoot_audio_$$"
+mkdir -m 700 "$host_audio_dir"
+mkfifo "$host_audio_dir/req.fifo" "$host_audio_dir/ack.fifo"
+export HOST_AUDIO_DIR="$host_audio_dir"
+export HOST_AUDIO_ROOT="$ROOT/ros2_ws/src/shoot_control_ros2/mp3"
+export AUDIO_TEMPO="${AUDIO_TEMPO:-1.25}"
+setsid bash -c "$(declare -f host_audio_bridge); host_audio_bridge" \
+    </dev/null >/dev/null 2>&1 &
+host_audio_pid=$!
+for _ in {1..50}; do
+    [[ -p "$host_audio_dir/req.fifo" && -p "$host_audio_dir/ack.fifo" && -f "$host_audio_dir/ready" ]] && break
+    sleep 0.02
+done
+if [[ ! -f "$host_audio_dir/ready" ]]; then
+    echo "Host audio bridge failed to start." >&2
+    exit 1
+fi
+docker_args+=(-v "$host_audio_dir:/tmp/shoot_audio" -e "HOST_AUDIO_DIR=/tmp/shoot_audio")
 
 active_containers="$(docker ps -q)"
 if [[ -z "$active_containers" ]]; then

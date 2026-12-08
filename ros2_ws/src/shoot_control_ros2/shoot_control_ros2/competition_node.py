@@ -3,8 +3,10 @@
 
 import math
 import os
+import select
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -1201,6 +1203,110 @@ class ShootControlNode(Node):
             valid_paths.append(path)
         if not valid_paths:
             return False
+
+        if not self.use_sim_time:
+            host_audio_dir = os.environ.get("HOST_AUDIO_DIR", "").strip()
+            if host_audio_dir:
+                req_fifo = Path(host_audio_dir) / "req.fifo"
+                ack_fifo = Path(host_audio_dir) / "ack.fifo"
+                try:
+                    bridge_ready = (
+                        stat.S_ISFIFO(req_fifo.stat().st_mode)
+                        and stat.S_ISFIFO(ack_fifo.stat().st_mode)
+                    )
+                except OSError:
+                    bridge_ready = False
+
+                if bridge_ready:
+                    req_fd = None
+                    ack_fd = None
+                    request_deadline = time.monotonic() + 8.0
+                    try:
+                        ack_fd = os.open(str(ack_fifo), os.O_RDONLY | os.O_NONBLOCK)
+                        req_fd = os.open(str(req_fifo), os.O_WRONLY | os.O_NONBLOCK)
+                        while select.select([ack_fd], [], [], 0)[0]:
+                            if not os.read(ack_fd, 4096):
+                                break
+
+                        mp3_root = self.mp3_dir.resolve()
+                        rel_paths = []
+                        for path in valid_paths:
+                            rel_path = path.resolve().relative_to(mp3_root).as_posix()
+                            if (
+                                not rel_path
+                                or rel_path.startswith("/")
+                                or ".." in rel_path
+                                or "|" in rel_path
+                            ):
+                                raise ValueError("invalid host audio path")
+                            rel_paths.append(rel_path)
+
+                        request = ("|".join(rel_paths) + "\n").encode("utf-8")
+                        offset = 0
+                        while offset < len(request):
+                            remaining = request_deadline - time.monotonic()
+                            if remaining <= 0:
+                                self.get_logger().warning(
+                                    "Host audio bridge write timed out for {}".format(
+                                        ", ".join(path.name for path in valid_paths)
+                                    )
+                                )
+                                return False
+                            _readable, writable, _errors = select.select(
+                                [], [req_fd], [req_fd], remaining
+                            )
+                            if not writable:
+                                self.get_logger().warning(
+                                    "Host audio bridge write timed out for {}".format(
+                                        ", ".join(path.name for path in valid_paths)
+                                    )
+                                )
+                                return False
+                            offset += os.write(req_fd, request[offset:])
+
+                        ack_deadline = time.monotonic() + 8.0
+                        ack_data = bytearray()
+                        while True:
+                            remaining = ack_deadline - time.monotonic()
+                            if remaining <= 0:
+                                self.get_logger().warning(
+                                    "Host audio bridge timed out for {}".format(
+                                        ", ".join(path.name for path in valid_paths)
+                                    )
+                                )
+                                return False
+                            readable, _writable, _errors = select.select(
+                                [ack_fd], [], [], remaining
+                            )
+                            if not readable:
+                                self.get_logger().warning(
+                                    "Host audio bridge timed out for {}".format(
+                                        ", ".join(path.name for path in valid_paths)
+                                    )
+                                )
+                                return False
+                            chunk = os.read(ack_fd, 4096)
+                            if chunk:
+                                ack_data.extend(chunk)
+                                if b"\n" in ack_data:
+                                    rc = int(ack_data.split(b"\n", 1)[0].strip())
+                                    if rc != 0:
+                                        self.get_logger().warning(
+                                            "Host audio bridge exited with code {} for {}".format(
+                                                rc, ", ".join(path.name for path in valid_paths)
+                                            )
+                                        )
+                                        return False
+                                    return True
+                    except (OSError, ValueError) as exc:
+                        self.get_logger().warning(
+                            "Host audio bridge unavailable; using local playback: {}".format(exc)
+                        )
+                    finally:
+                        if req_fd is not None:
+                            os.close(req_fd)
+                        if ack_fd is not None:
+                            os.close(ack_fd)
 
         ffmpeg_bin = shutil.which("ffmpeg") if not self.use_sim_time else None
         if ffmpeg_bin and Path("/dev/snd").is_dir():

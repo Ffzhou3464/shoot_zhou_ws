@@ -177,7 +177,7 @@ def run_ros_node(port):
         def _preview_cb(self, message):
             try:
                 frame = self.bridge.imgmsg_to_cv2(message, desired_encoding="bgr8")
-                ok, encoded = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 92])
+                ok, encoded = cv2.imencode(".png", frame, [cv2.IMWRITE_PNG_COMPRESSION, 1])
                 if ok:
                     self.preview_b64 = base64.b64encode(encoded.tobytes()).decode("ascii")
                     self.preview_seq += 1
@@ -632,15 +632,19 @@ def run_host_ui(port):
     from gi.repository import Gdk, GdkPixbuf, GLib, Gtk
 
     css = b"""
-    window, dialog { background: #0F141B; color: #E7EDF5; }
+    window, dialog { background: #0D131A; color: #E7EDF5; }
     label { color: #E7EDF5; }
-    frame { border: 1px solid #263142; border-radius: 8px; padding: 8px; }
+    frame { background: #151E2B; border: 1px solid #263447; border-radius: 10px; padding: 6px; }
     frame > label { color: #85B8FF; font-weight: bold; }
-    button { background: #202B39; color: #F3F6FA; border: 1px solid #35445A; border-radius: 7px; padding: 9px 12px; }
+    label.pill { background: #1A2838; border: 1px solid #263447; border-radius: 12px; padding: 5px 9px; }
+    label.ready { background: #17452F; color: #83F0AA; }
+    label.not-ready { background: #252D38; color: #AAB4C1; }
+    button { background: #202B39; color: #F3F6FA; border: 1px solid #35445A; border-radius: 7px; padding: 6px 9px; }
     button:hover { background: #2C3B4F; }
     button.shoot { background: #245CB5; font-weight: bold; }
     button.emergency { background: #B32632; color: #FFFFFF; font-weight: bold; }
     button.auto { background: #236A50; font-weight: bold; }
+    button.step { padding: 4px 6px; font-size: 9pt; }
     entry, spinbutton { background: #111923; color: #E7EDF5; border: 1px solid #35445A; padding: 5px; }
     """
     provider = Gtk.CssProvider()
@@ -652,7 +656,19 @@ def run_host_ui(port):
     class TunerWindow(Gtk.Window):
         def __init__(self):
             super().__init__(title="Abot 瞄准射击控制台")
-            self.set_default_size(1360, 820)
+            display = Gdk.Display.get_default()
+            monitor = display.get_primary_monitor() if display is not None else None
+            if monitor is not None:
+                geometry = monitor.get_geometry()
+                screen_w, screen_h = geometry.width, geometry.height
+            else:
+                screen = Gdk.Screen.get_default()
+                screen_w = screen.get_width() if screen is not None else 1240
+                screen_h = screen.get_height() if screen is not None else 720
+            self.set_default_size(
+                max(320, min(1160, screen_w - 80)),
+                max(240, min(660, screen_h - 60)),
+            )
             self.set_resizable(True)
             self.sock = socket.create_connection(("127.0.0.1", int(port)), timeout=5.0)
             self.sock.setblocking(False)
@@ -685,25 +701,29 @@ def run_host_ui(port):
             return box
 
         def _build_ui(self):
-            root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
-            root.set_border_width(14)
+            root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            root.set_border_width(8)
             self.add(root)
-            top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=20)
+            top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
             title = Gtk.Label()
             title.set_markup('<span size="large" weight="bold">Abot 瞄准射击控制台</span>')
             top.pack_start(title, False, False, 0)
             self.camera_status = Gtk.Label(label="相机 -- Hz | 亮度 --")
+            self.camera_status.get_style_context().add_class("pill")
             top.pack_start(self.camera_status, True, True, 0)
             self.link_status = Gtk.Label(label="底盘离线 | 发射器离线")
+            self.link_status.get_style_context().add_class("pill")
             top.pack_end(self.link_status, False, False, 0)
             root.pack_start(top, False, False, 0)
 
-            content = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
+            content = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
             root.pack_start(content, True, True, 0)
-            left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
             content.pack_start(left, False, False, 0)
             self.preview = Gtk.Image()
             self.preview.set_size_request(640, 480)
+            self.preview.set_halign(Gtk.Align.START)
+            self.preview.set_valign(Gtk.Align.START)
             event_box = Gtk.EventBox()
             event_box.add_events(int(Gdk.EventMask.BUTTON_PRESS_MASK))
             event_box.add(self.preview)
@@ -711,14 +731,18 @@ def run_host_ui(port):
             left.pack_start(event_box, False, False, 0)
             self.readiness = Gtk.Label(label="击发窗未就绪")
             self.readiness.set_xalign(0.0)
+            self.readiness.get_style_context().add_class("pill")
+            self.readiness.get_style_context().add_class("not-ready")
             left.pack_start(self.readiness, False, False, 0)
             self.last_shot = Gtk.Label(label="最近一发：--")
             self.last_shot.set_xalign(0.0)
+            self.last_shot.get_style_context().add_class("pill")
             left.pack_start(self.last_shot, False, False, 0)
 
-            right = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=9)
+            right = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
             right_scroll = Gtk.ScrolledWindow()
             right_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+            right_scroll.set_size_request(470, -1)
             content.pack_start(right_scroll, True, True, 0)
             right_scroll.add(right)
             self._build_target_card(right)
@@ -785,18 +809,16 @@ def run_host_ui(port):
 
         def _build_parameter_card(self, parent):
             frame = self._frame("动态参数")
-            grid = Gtk.Grid(column_spacing=6, row_spacing=6, margin=8)
+            grid = Gtk.Grid(column_spacing=5, row_spacing=4, margin=6)
             frame.add(grid)
             parent.pack_start(frame, True, True, 0)
-            for col, text in enumerate(("参数", "-20", "-10", "+10", "+20")):
-                grid.attach(Gtk.Label(label=text), col, 0, 1, 1)
             self.rot_lead = Gtk.Label(label="0 ms")
             self.move_lead = Gtk.Label(label="0 ms")
-            for row, (kind, label, value_label) in enumerate((("rotating", "旋转靶提前量", self.rot_lead), ("moving", "移动靶提前量", self.move_lead)), start=1):
+            for row, (kind, label, value_label) in enumerate((("rotating", "旋转提前量", self.rot_lead), ("moving", "移动提前量", self.move_lead))):
                 grid.attach(Gtk.Label(label=label), 0, row, 1, 1)
                 grid.attach(value_label, 1, row, 1, 1)
                 for col, delta in enumerate((-20, -10, 10, 20), start=2):
-                    button = self._button("{:+d} ms".format(delta), lambda _b, k=kind, d=delta: self._send("lead|{}|{}".format(k, d)))
+                    button = self._button("{:+d}".format(delta), lambda _b, k=kind, d=delta: self._send("lead|{}|{}".format(k, d)), "step")
                     grid.attach(button, col, row, 1, 1)
             row = 3
             grid.attach(Gtk.Label(label="旋转高度窗 low / high"), 0, row, 2, 1)
@@ -879,7 +901,7 @@ def run_host_ui(port):
             if packet.startswith("FRAME|"):
                 encoded = packet[6:]
                 try:
-                    loader = GdkPixbuf.PixbufLoader.new_with_type("jpeg")
+                    loader = GdkPixbuf.PixbufLoader.new_with_type("png")
                     loader.write(base64.b64decode(encoded))
                     loader.close()
                     self.preview.set_from_pixbuf(loader.get_pixbuf())
@@ -909,6 +931,10 @@ def run_host_ui(port):
                     fields[7], fields[14], fields[11], fields[12], fields[13], fields[10]
                 )
             )
+            readiness_style = self.readiness.get_style_context()
+            readiness_style.remove_class("ready")
+            readiness_style.remove_class("not-ready")
+            readiness_style.add_class("ready" if fields[15] == "1" else "not-ready")
             self.last_shot.set_text("最近一发：" + fields[17])
             self.status.set_text(fields[16])
             self.aim_label.set_text("({}, {})".format(fields[8], fields[9]))

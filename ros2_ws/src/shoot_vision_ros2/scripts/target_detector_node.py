@@ -121,7 +121,7 @@ def draw_detection_overlay(image, cx, cy, aruco_items, ring=None):
     center = (int(cx), int(cy))
     cv2.polylines(image, [np.array([[center[0] - 14, center[1]], [center[0] + 14, center[1]]], dtype=np.int32)], False, (255, 255, 0), 2, cv2.LINE_AA)
     cv2.polylines(image, [np.array([[center[0], center[1] - 14], [center[0], center[1] + 14]], dtype=np.int32)], False, (255, 255, 0), 2, cv2.LINE_AA)
-    hud_rows = []
+    marker_items = {}
     for item in aruco_items:
         if len(item) == 4:
             marker_corners, target_id, tx, tz = item
@@ -145,22 +145,35 @@ def draw_detection_overlay(image, cx, cy, aruco_items, ring=None):
         box_y = min(max(0, box_y), max(0, height - box_height))
         cv2.rectangle(image, (box_x, box_y), (box_x + box_width, box_y + box_height), dark, -1)
         cv2.putText(image, label, (box_x + 4, box_y + text_height + 3), font, 0.45, green, 1, cv2.LINE_AA)
-        hud_rows.append((int(target_id), "ID{} dx:{:+.1f} dy:{:+.1f}cm z:{:.2f}m".format(target_id, tx * 100.0, ty * 100.0, tz)))
-    if hud_rows:
-        hud_rows.sort(key=lambda row: row[0])
-        row_sizes = [cv2.getTextSize(text, font, 0.42, 1) for _, text in hud_rows]
-        padding, row_gap = 6, 5
-        hud_width = max(size[0][0] for size in row_sizes) + padding * 2
-        row_heights = [size[0][1] + size[1] for size in row_sizes]
-        hud_height = padding * 2 + sum(row_heights) + row_gap * (len(hud_rows) - 1)
-        hud_x = min(8, max(0, width - hud_width))
-        hud_y = min(8, max(0, height - hud_height))
-        cv2.rectangle(image, (hud_x, hud_y), (hud_x + hud_width, hud_y + hud_height), dark, -1)
-        text_y = hud_y + padding
-        for (_, text), ((text_width, text_height), baseline) in zip(hud_rows, row_sizes):
-            text_y += text_height
-            cv2.putText(image, text, (hud_x + padding, text_y), font, 0.42, green, 1, cv2.LINE_AA)
-            text_y += baseline + row_gap
+        marker_items[int(target_id)] = (tx, ty, tz)
+    if marker_items:
+        target_ids = set(marker_items)
+        slot_ids = list(range(1, 6)) if target_ids.intersection(range(1, 6)) else []
+        if target_ids.intersection(range(6, 9)):
+            slot_ids.extend(range(6, 9))
+        if slot_ids:
+            hud_rows = []
+            for target_id in slot_ids:
+                if target_id in marker_items:
+                    tx, ty, tz = marker_items[target_id]
+                    hud_rows.append((target_id, "ID{} dx:{:+6.1f} dy:{:+6.1f}cm z:{:.2f}m".format(
+                        target_id, tx * 100.0, ty * 100.0, tz
+                    ), green))
+                else:
+                    hud_rows.append((target_id, "ID{} dx:   --  dy:   --cm z:  --m".format(target_id), (120, 120, 120)))
+            row_sizes = [cv2.getTextSize(text, font, 0.42, 1) for _, text, _ in hud_rows]
+            padding, row_gap = 6, 5
+            hud_width = max(size[0][0] for size in row_sizes) + padding * 2
+            row_heights = [size[0][1] + size[1] for size in row_sizes]
+            hud_height = padding * 2 + sum(row_heights) + row_gap * (len(hud_rows) - 1)
+            hud_x = min(8, max(0, width - hud_width))
+            hud_y = min(8, max(0, height - hud_height))
+            cv2.rectangle(image, (hud_x, hud_y), (hud_x + hud_width, hud_y + hud_height), dark, -1)
+            text_y = hud_y + padding
+            for (_, text, color), ((text_width, text_height), baseline) in zip(hud_rows, row_sizes):
+                text_y += text_height
+                cv2.putText(image, text, (hud_x + padding, text_y), font, 0.42, color, 1, cv2.LINE_AA)
+                text_y += baseline + row_gap
     if ring is not None:
         px, py, lateral, _vertical, _distance, score = ring
         ring_points = np.array([[int(px + 8 * np.cos(angle)), int(py + 8 * np.sin(angle))] for angle in np.linspace(0.0, 2.0 * np.pi, 25, endpoint=False)], dtype=np.int32).reshape((-1, 1, 2))
@@ -343,7 +356,6 @@ class TargetDetector(Node):
             self._y_band_refresh = 8
             self._y_band_margin = 80
             self._lk_max_miss = max(0, int(os.environ.get("ARUCO_LK_MAX_MISS", "4") or "4"))
-            self._prev_gray = None
             self._prev_gray_wall = 0.0
             self._tracked_markers = {}
         self._last_preview_wall = 0.0
@@ -522,94 +534,72 @@ class TargetDetector(Node):
             target_id = int(ids[index][0])
             points = np.asarray(corner, dtype=np.float32).reshape(4, 2).copy()
             detected_map[target_id] = points
-            next_tracked[target_id] = (points, 0)
+            x0 = max(0, int(np.floor(points[:, 0].min())) - 3)
+            y0 = max(0, int(np.floor(points[:, 1].min())) - 3)
+            x1 = min(width, int(np.ceil(points[:, 0].max())) + 4)
+            y1 = min(height, int(np.ceil(points[:, 1].max())) + 4)
+            patch = gray[y0:y1, x0:x1].copy()
+            if patch.shape[0] >= 10 and patch.shape[1] >= 10:
+                next_tracked[target_id] = (points, patch, (x0, y0), 0)
 
         elapsed = now_wall - self._prev_gray_wall
         if (
             self._lk_max_miss > 0
-            and self._prev_gray is not None
-            and self._prev_gray.shape == gray.shape
+            and self._tracked_markers
             and 0.0 <= elapsed <= 0.15
         ):
             missing = [
-                (target_id, points, missed)
-                for target_id, (points, missed) in self._tracked_markers.items()
+                (target_id, points, patch, (px0, py0), missed)
+                for target_id, (points, patch, (px0, py0), missed) in self._tracked_markers.items()
                 if target_id not in detected_map and missed < self._lk_max_miss
             ]
-            if missing:
-                previous_points = np.concatenate(
-                    [points.reshape(4, 2) for _target_id, points, _missed in missing], axis=0
-                ).astype(np.float32).reshape(-1, 1, 2)
-                forward_points, forward_status, _ = cv2.calcOpticalFlowPyrLK(
-                    self._prev_gray, gray, previous_points, None,
-                    winSize=(15, 15), maxLevel=2,
+            real_centers = [points.mean(axis=0) for points in detected_map.values()]
+            search_pad = 10
+            for target_id, old_points, patch, (px0, py0), missed_count in missing:
+                patch_height, patch_width = patch.shape[:2]
+                sx0 = max(0, px0 - search_pad)
+                sy0 = max(0, py0 - search_pad)
+                sx1 = min(width, px0 + patch_width + search_pad)
+                sy1 = min(height, py0 + patch_height + search_pad)
+                search_roi = gray[sy0:sy1, sx0:sx1]
+                if search_roi.shape[0] < patch_height or search_roi.shape[1] < patch_width:
+                    continue
+                match = cv2.matchTemplate(search_roi, patch, cv2.TM_CCOEFF_NORMED)
+                _min_score, score, _min_loc, max_loc = cv2.minMaxLoc(match)
+                if score < 0.75:
+                    continue
+                new_px0 = sx0 + max_loc[0]
+                new_py0 = sy0 + max_loc[1]
+                du = new_px0 - px0
+                dv = new_py0 - py0
+                new_points = old_points + np.array([du, dv], dtype=np.float32)
+                if (
+                    np.any(new_points[:, 0] < 0.0)
+                    or np.any(new_points[:, 0] > width - 1)
+                    or np.any(new_points[:, 1] < 0.0)
+                    or np.any(new_points[:, 1] > height - 1)
+                ):
+                    continue
+                side_lengths = np.linalg.norm(
+                    np.roll(new_points, -1, axis=0) - new_points, axis=1
                 )
-                if forward_points is not None and forward_status is not None:
-                    backward_points, backward_status, _ = cv2.calcOpticalFlowPyrLK(
-                        gray, self._prev_gray, forward_points, None,
-                        winSize=(15, 15), maxLevel=2,
-                    )
-                    if backward_points is not None and backward_status is not None:
-                        previous_flat = previous_points.reshape(-1, 2)
-                        forward_flat = forward_points.reshape(-1, 2)
-                        backward_flat = backward_points.reshape(-1, 2)
-                        forward_ok = forward_status.reshape(-1) == 1
-                        backward_ok = backward_status.reshape(-1) == 1
-                        real_centers = [points.mean(axis=0) for points in detected_map.values()]
+                avg_side = float(np.mean(side_lengths))
+                if avg_side <= 0.0:
+                    continue
+                new_center = new_points.mean(axis=0)
+                if any(
+                    float(np.linalg.norm(new_center - center)) <= 0.6 * avg_side
+                    for center in real_centers
+                ):
+                    continue
+                corners.append(new_points.reshape(1, 4, 2))
+                if ids is None:
+                    ids = np.empty((0, 1), dtype=np.int32)
+                ids = np.vstack((ids, np.array([[target_id]], dtype=ids.dtype)))
+                next_tracked[target_id] = (
+                    new_points.copy(), patch, (new_px0, new_py0), missed_count + 1
+                )
 
-                        for marker_index, (target_id, old_points, missed_count) in enumerate(missing):
-                            start = marker_index * 4
-                            end = start + 4
-                            previous_quad = previous_flat[start:end]
-                            forward_quad = forward_flat[start:end]
-                            backward_quad = backward_flat[start:end]
-                            if not np.all(forward_ok[start:end] & backward_ok[start:end]):
-                                continue
-                            fb_error = np.linalg.norm(previous_quad - backward_quad, axis=1)
-                            if float(np.max(fb_error)) > 1.5:
-                                continue
-                            if (
-                                np.any(forward_quad[:, 0] < 0.0)
-                                or np.any(forward_quad[:, 0] > width - 1)
-                                or np.any(forward_quad[:, 1] < 0.0)
-                                or np.any(forward_quad[:, 1] > height - 1)
-                            ):
-                                continue
-
-                            old_sides = np.linalg.norm(
-                                np.roll(old_points, -1, axis=0) - old_points, axis=1
-                            )
-                            new_sides = np.linalg.norm(
-                                np.roll(forward_quad, -1, axis=0) - forward_quad, axis=1
-                            )
-                            old_avg_side = float(np.mean(old_sides))
-                            new_avg_side = float(np.mean(new_sides))
-                            min_side = float(np.min(new_sides))
-                            max_side = float(np.max(new_sides))
-                            if (
-                                min_side <= 0.0
-                                or min_side < self.aruco_min_side_px * 0.85
-                                or max_side / min_side > 2.5
-                                or old_avg_side <= 0.0
-                                or abs(new_avg_side - old_avg_side) / old_avg_side > 0.25
-                            ):
-                                continue
-
-                            new_center = forward_quad.mean(axis=0)
-                            if any(
-                                float(np.linalg.norm(new_center - center)) <= 0.6 * new_avg_side
-                                for center in real_centers
-                            ):
-                                continue
-
-                            tracked_points = forward_quad.astype(np.float32).copy()
-                            corners.append(tracked_points.reshape(1, 4, 2))
-                            if ids is None:
-                                ids = np.empty((0, 1), dtype=np.int32)
-                            ids = np.vstack((ids, np.array([[target_id]], dtype=ids.dtype)))
-                            next_tracked[target_id] = (tracked_points, missed_count + 1)
-
-        self._prev_gray = gray.copy()
         self._prev_gray_wall = now_wall
         self._tracked_markers = next_tracked
 

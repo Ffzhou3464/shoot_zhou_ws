@@ -113,7 +113,7 @@ def detect_aruco(gray, dictionary, parameters, detector=None):
     return detector.detectMarkers(gray)
 
 
-def draw_detection_overlay(image, cx, cy, aruco_items, ring=None):
+def draw_detection_overlay(image, cx, cy, aruco_items, ring=None, draw_top_left_hud=True):
     height, width = image.shape[:2]
     dark = (28, 28, 28)
     green = (0, 255, 0)
@@ -145,7 +145,7 @@ def draw_detection_overlay(image, cx, cy, aruco_items, ring=None):
         cv2.rectangle(image, (box_x, box_y), (box_x + box_width, box_y + box_height), dark, -1)
         cv2.putText(image, label, (box_x + 4, box_y + text_height + 3), font, 0.45, green, 1, cv2.LINE_AA)
         marker_items[int(target_id)] = (tx, ty, tz)
-    if marker_items:
+    if draw_top_left_hud and marker_items:
         target_ids = set(marker_items)
         slot_ids = list(range(1, 6)) if target_ids.intersection(range(1, 6)) else []
         if target_ids.intersection(range(6, 9)):
@@ -204,7 +204,9 @@ class TargetDetector(Node):
         self.declare_parameter("illumination_grid_size", 8)
         self.declare_parameter("illumination_target_luma", 128.0)
         self.declare_parameter("simulation_mode", False)
+        self.declare_parameter("draw_top_left_hud", True)
         self.simulation_mode = bool(self.get_parameter("simulation_mode").value)
+        self.draw_top_left_hud = bool(self.get_parameter("draw_top_left_hud").value)
         env_undistort = os.environ.get("CAMERA_UNDISTORT", "0").strip().lower() in (
             "1", "true", "yes", "on"
         )
@@ -975,7 +977,9 @@ class TargetDetector(Node):
             px, py, lateral, vertical, distance, score = ring
             output.markers.append(self._marker(0, message.header.stamp, lateral, vertical, distance, 0.45, (0.95, 0.35, 0.15)))
         if annotated is not None:
-            draw_detection_overlay(annotated, self.cx, self.cy, aruco_items, ring)
+            draw_detection_overlay(
+                annotated, self.cx, self.cy, aruco_items, ring, self.draw_top_left_hud
+            )
         self.detections_pub.publish(output)
         self.get_logger().debug(
             "TIMING target_preprocess_ms={:.2f} enabled={}".format(
@@ -1033,7 +1037,9 @@ class TargetDetector(Node):
             preview = self._prepare_undistort(raw_image).copy()
             aim_u, aim_v = self._aim_center()
             preview_items = [(c, marker_id, tx, ty, tz) for c, marker_id, tx, ty, tz, _r, _t in aruco_items]
-            draw_detection_overlay(preview, aim_u, aim_v, preview_items, ring)
+            draw_detection_overlay(
+                preview, aim_u, aim_v, preview_items, ring, self.draw_top_left_hud
+            )
             try:
                 preview_msg = self.bridge.cv2_to_imgmsg(preview, encoding="bgr8")
                 preview_msg.header = message.header

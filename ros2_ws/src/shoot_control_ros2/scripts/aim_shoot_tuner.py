@@ -823,6 +823,17 @@ def run_ros_node(port):
                 "{:.4f}".format(fit_status["scale"]) if fit_status else "1.0000",
             )
             self._send("|".join(fields))
+            marker_rows = []
+            if self.detections_wall > 0.0 and time.monotonic() - self.detections_wall <= 0.5:
+                for target_id in range(9):
+                    pose = self.markers.get(target_id)
+                    if pose is not None:
+                        marker_rows.append(
+                            "{},{:+.1f},{:+.1f},{:.2f}".format(
+                                target_id, pose[0] * 100.0, pose[1] * 100.0, pose[2]
+                            )
+                        )
+            self._send("MARKERS|" + ";".join(marker_rows))
             now = time.monotonic()
             if (
                 self.preview_seq != self.sent_preview_seq
@@ -872,6 +883,10 @@ def run_host_ui(port):
     label.pill { background: #1A2838; border: 1px solid #263447; border-radius: 12px; padding: 5px 9px; }
     label.ready { background: #17452F; color: #83F0AA; }
     label.not-ready { background: #252D38; color: #AAB4C1; }
+    label.marker-readout { font-family: monospace; font-size: 8.5pt; }
+    label.marker-missing { color: #788492; }
+    label.marker-detected { color: #65F28B; }
+    label.marker-selected { color: #48E5F3; font-weight: bold; }
     button { background: #202B39; color: #F3F6FA; border: 1px solid #35445A; border-radius: 7px; padding: 6px 9px; }
     button:hover { background: #2C3B4F; }
     button.shoot { background: #245CB5; font-weight: bold; }
@@ -909,6 +924,8 @@ def run_host_ui(port):
             self.state = {}
             self.kind = "ring"
             self.target_id = 0
+            self.marker_readouts = {}
+            self.marker_values = {}
             self.fire_available = True
             self.last_shot_request = 0.0
             self._build_ui()
@@ -979,6 +996,7 @@ def run_host_ui(port):
             content.pack_start(right_scroll, True, True, 0)
             right_scroll.add(right)
             self._build_target_card(right)
+            self._build_marker_readouts(right)
             self._build_control_card(right)
             self._build_calibration_card(right)
             self._build_parameter_card(right)
@@ -1010,6 +1028,51 @@ def run_host_ui(port):
             grid.attach(self.target_spin, 1, 1, 1, 1)
             snap = self._button("吸附当前靶心 (Snap IDx)", lambda _b: self._send("snap"))
             grid.attach(snap, 2, 1, 1, 1)
+
+        def _build_marker_readouts(self, parent):
+            frame = self._frame("目标读数 (ID0–ID8)")
+            grid = Gtk.Grid(column_spacing=8, row_spacing=2, margin=4)
+            frame.add(grid)
+            parent.pack_start(frame, False, False, 0)
+            left_ids = (1, 2, 3, 4, 5)
+            right_ids = (0, 6, 7, 8, None)
+            for row, (left_id, right_id) in enumerate(zip(left_ids, right_ids)):
+                for column, target_id in enumerate((left_id, right_id)):
+                    if target_id is None:
+                        label = Gtk.Label(label="")
+                    else:
+                        label = Gtk.Label(label="ID{}  --".format(target_id))
+                        label.set_xalign(0.0)
+                        label.set_width_chars(25)
+                        label.set_size_request(205, 20)
+                        label.get_style_context().add_class("marker-readout")
+                        label.get_style_context().add_class("marker-missing")
+                        self.marker_readouts[target_id] = label
+                    grid.attach(label, column, row, 1, 1)
+
+        def _update_marker_readouts(self, values):
+            self.marker_values = values
+            for target_id, label in self.marker_readouts.items():
+                style = label.get_style_context()
+                for name in ("marker-missing", "marker-detected", "marker-selected"):
+                    style.remove_class(name)
+                if target_id in values:
+                    dx_cm, dy_cm, z = values[target_id]
+                    label.set_text(
+                        "ID{}  {:+6.1f}  {:+5.1f}cm  {:.2f}m".format(
+                            target_id, dx_cm, dy_cm, z
+                        )
+                    )
+                    style.add_class(
+                        "marker-selected" if target_id == self.target_id
+                        else "marker-detected"
+                    )
+                else:
+                    label.set_text("ID{}  --".format(target_id))
+                    style.add_class(
+                        "marker-selected" if target_id == self.target_id
+                        else "marker-missing"
+                    )
 
         def _build_control_card(self, parent):
             frame = self._frame("对准与点动")
@@ -1095,6 +1158,7 @@ def run_host_ui(port):
 
         def _target_changed(self, widget):
             self.target_id = int(widget.get_value())
+            self._update_marker_readouts(self.marker_values)
             self._send("target|{}|{}".format(self.kind, self.target_id))
 
         def _fire_with_cooldown(self, command):
@@ -1149,6 +1213,22 @@ def run_host_ui(port):
                     self.preview.set_from_pixbuf(loader.get_pixbuf())
                 except Exception as exc:
                     self.status.set_text("画面解码失败：{}".format(exc))
+                return
+            if packet.startswith("MARKERS|"):
+                values = {}
+                for row in packet[8:].split(";"):
+                    if not row:
+                        continue
+                    fields = row.split(",")
+                    if len(fields) != 4:
+                        continue
+                    try:
+                        target_id = int(fields[0])
+                        if target_id in range(9):
+                            values[target_id] = tuple(float(value) for value in fields[1:])
+                    except ValueError:
+                        continue
+                self._update_marker_readouts(values)
                 return
             fields = packet.split("|")
             if len(fields) < 25 or fields[0] != "STATE":

@@ -122,6 +122,7 @@ setsid ros2 run shoot_vision_ros2 target_detector_node.py --ros-args \
     -p fixed_target_distance:="${FIXED_TARGET_DISTANCE:-1.35}" \
     -p aruco_min_side_px:="${ARUCO_MIN_SIDE_PX:-9.0}" \
     -p aruco_max_side_px:="${ARUCO_MAX_SIDE_PX:-140.0}" \
+    -p draw_top_left_hud:=false \
     > /ws/real_logs/aim_tune_detector.log 2>&1 &
 detector_pid=$!
 

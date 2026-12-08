@@ -509,6 +509,8 @@ class ShootControlNode(Node):
             command.linear.y = math.copysign(
                 min(abs(lateral_speed), remaining / 0.05), lateral_speed
             )
+            if not self.use_sim_time and 0.0 < abs(command.linear.y) < 0.035:
+                command.linear.y = math.copysign(0.035, command.linear.y)
             self.cmd_vel_pub.publish(command)
             self._spin_once(0.05)
             pose = self._lookup_pose(timeout_sec=0.05)
@@ -600,6 +602,8 @@ class ShootControlNode(Node):
         )
         command = Twist()
         command.linear.y = self._clamp(-1.2 * mean_lateral, -0.06, 0.06)
+        if not self.use_sim_time and 0.0 < abs(command.linear.y) < 0.035:
+            command.linear.y = math.copysign(0.035, command.linear.y)
         move_duration = abs(correction_m / command.linear.y)
         move_start_ns = self.get_clock().now().nanoseconds
         move_end_ns = move_start_ns + int(move_duration * 1_000_000_000)
@@ -817,7 +821,8 @@ class ShootControlNode(Node):
         center_error = math.hypot(expected_x - pose[0], expected_y - pose[1])
         yaw_error = abs(self._wrap_angle(math.radians(expected_yaw_deg) - pose[2]))
         trim_threshold = 0.15 if not self.use_sim_time else 0.035
-        if center_error > trim_threshold or yaw_error > math.radians(1.5):
+        yaw_threshold = math.radians(8.0) if not self.use_sim_time else math.radians(1.5)
+        if center_error > trim_threshold or yaw_error > yaw_threshold:
             if not self._navigate(label + "_precision_approach", x, target_y, yaw_deg):
                 return False
         return self._trim_pose(label, x, target_y, yaw_deg)

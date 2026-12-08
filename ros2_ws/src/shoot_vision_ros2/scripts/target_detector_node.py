@@ -570,6 +570,78 @@ class TargetDetector(Node):
         marker.lifetime.nanosec = 250_000_000
         return marker
 
+    def _find_concentric_ring(
+        self, gray_roi, offset_x=0.0, offset_y=0.0, expected_radius=None,
+        min_layers=2, aim_u=None,
+    ):
+        blurred = cv2.GaussianBlur(gray_roi, (5, 5), 1.0)
+        edges = cv2.Canny(blurred, 50, 140)
+        contours, _ = cv2.findContours(edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_NONE)
+        candidates = []
+        for contour in contours:
+            if len(contour) < 15:
+                continue
+            try:
+                (cx, cy), (ma, major), _angle = cv2.fitEllipse(contour)
+            except cv2.error:
+                continue
+            minor_axis, major_axis = min(ma, major), max(ma, major)
+            if minor_axis < 10.0 or major_axis / minor_axis > 1.35:
+                continue
+            radius = 0.25 * (ma + major)
+            if expected_radius is None:
+                if not 8.0 <= radius <= 140.0:
+                    continue
+            elif not 0.18 * expected_radius <= radius <= 1.25 * expected_radius:
+                continue
+            a, b = major_axis * 0.5, minor_axis * 0.5
+            ellipse_perimeter = math.pi * (3.0 * (a + b) - math.sqrt((3.0 * a + b) * (a + 3.0 * b)))
+            perimeter_ratio = cv2.arcLength(contour, True) / max(ellipse_perimeter, 1e-6)
+            if not 0.65 <= perimeter_ratio <= 1.35:
+                continue
+            candidates.append((float(cx), float(cy), float(radius)))
+
+        candidates.sort(key=lambda candidate: candidate[2], reverse=True)
+        clusters = []
+        for candidate in candidates:
+            cx, cy, radius = candidate
+            matching = None
+            for cluster in clusters:
+                outer_x, outer_y, outer_radius = cluster[0]
+                if math.hypot(cx - outer_x, cy - outer_y) <= max(4.5, 0.12 * outer_radius):
+                    matching = cluster
+                    break
+            if matching is None:
+                clusters.append([candidate])
+            else:
+                matching.append(candidate)
+
+        valid = []
+        for cluster in clusters:
+            layers = []
+            for candidate in cluster:
+                if all(abs(candidate[2] - layer[2]) >= 3.0 for layer in layers):
+                    layers.append(candidate)
+            if len(layers) < min_layers:
+                continue
+            radii = [layer[2] for layer in layers]
+            if max(radii) / min(radii) < 1.25:
+                continue
+            center_x = float(np.mean([layer[0] for layer in layers]))
+            center_y = float(np.mean([layer[1] for layer in layers]))
+            valid.append((layers, center_x, center_y, max(radii), len(layers)))
+        if not valid:
+            return None
+        layers, center_x, center_y, outer_radius, layer_count = max(
+            valid,
+            key=lambda cluster: (
+                cluster[4],
+                -abs(cluster[1] + offset_x - aim_u) if aim_u is not None else 0.0,
+                cluster[3],
+            ),
+        )
+        return center_x + offset_x, center_y + offset_y, outer_radius, layer_count
+
     def _ring_detection(self, gray, image):
         aim_u, aim_v = self._aim_center()
         match_scale = 0.5
@@ -606,43 +678,68 @@ class TargetDetector(Node):
         hough_details = []
         hough_valid = []
         circles = None
-        if not use_template:
-            if not self.simulation_mode:
-                image = self._prepare_undistort(image)
-            hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
-            small = cv2.resize(gray, None, fx=.5, fy=.5, interpolation=cv2.INTER_AREA)
-            circles = cv2.HoughCircles(
-                cv2.GaussianBlur(small, (5, 5), .7), cv2.HOUGH_GRADIENT,
-                1, 10, param1=80, param2=30, minRadius=6, maxRadius=63,
-            )
-        if circles is not None:
-            hough_count = len(circles[0])
-            for px, py, radius in circles[0] * 2:
-                x, y, r = int(px), int(py), max(3, int(radius * .35))
-                region = hsv[max(0, y-r):y+r+1, max(0, x-r):x+r+1]
-                yellow = cv2.inRange(region, (15, 100, 35), (38, 255, 255))
-                yellow_count = cv2.countNonZero(yellow)
-                distance = self.fx * self.ring_diameter / (2 * radius)
-                if yellow_count < 8:
-                    reason = "yellow<8"
-                elif distance > self.ring_max_distance:
-                    reason = "distance>max"
-                else:
-                    reason = "accepted"
-                    hough_valid.append((yellow_count, -abs(px - aim_u), px, py, radius, distance))
-                hough_details.append(
-                    "r={:.1f}:yellow={}:d={:.2f}:{}".format(radius, yellow_count, distance, reason)
-                )
-
         result = None
         method = "none"
+        if not use_template:
+            if self.simulation_mode:
+                hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+                small = cv2.resize(gray, None, fx=.5, fy=.5, interpolation=cv2.INTER_AREA)
+                circles = cv2.HoughCircles(
+                    cv2.GaussianBlur(small, (5, 5), .7), cv2.HOUGH_GRADIENT,
+                    1, 10, param1=80, param2=30, minRadius=6, maxRadius=63,
+                )
+                if circles is not None:
+                    hough_count = len(circles[0])
+                    for px, py, radius in circles[0] * 2:
+                        x, y, r = int(px), int(py), max(3, int(radius * .35))
+                        region = hsv[max(0, y-r):y+r+1, max(0, x-r):x+r+1]
+                        yellow = cv2.inRange(region, (15, 100, 35), (38, 255, 255))
+                        yellow_count = cv2.countNonZero(yellow)
+                        distance = self.fx * self.ring_diameter / (2 * radius)
+                        if yellow_count < 8:
+                            reason = "yellow<8"
+                        elif distance > self.ring_max_distance:
+                            reason = "distance>max"
+                        else:
+                            reason = "accepted"
+                            hough_valid.append((yellow_count, -abs(px - aim_u), px, py, radius, distance))
+                        hough_details.append(
+                            "r={:.1f}:yellow={}:d={:.2f}:{}".format(radius, yellow_count, distance, reason)
+                        )
+            else:
+                concentric = self._find_concentric_ring(
+                    gray, 0.0, 0.0, expected_radius=None, min_layers=3, aim_u=aim_u
+                )
+                if concentric is not None:
+                    px, py, radius, layer_count = concentric
+                    distance = self.fx * self.ring_diameter / (2.0 * radius)
+                    if distance <= self.ring_max_distance:
+                        result_lateral = (px - aim_u) * distance / self.fx
+                        result_vertical = (py - aim_v) * distance / self.fy
+                        result = (px, py, result_lateral, result_vertical, distance, 0.0)
+                        method = "concentric:layers={}".format(layer_count)
+
         if use_template:
             score, _source, px, py, width, height, distance = best_valid
+            if not self.simulation_mode:
+                half_width = int(max(width, height) * 0.65)
+                image_height, image_width = gray.shape[:2]
+                x0, x1 = max(0, int(px) - half_width), min(image_width, int(px) + half_width)
+                y0, y1 = max(0, int(py) - half_width), min(image_height, int(py) + half_width)
+                refined = self._find_concentric_ring(
+                    gray[y0:y1, x0:x1], x0, y0,
+                    expected_radius=max(width, height) * 0.5,
+                    min_layers=2, aim_u=aim_u,
+                )
+                if refined is not None:
+                    refined_x, refined_y, _radius, _layers = refined
+                    if math.hypot(refined_x - px, refined_y - py) <= 0.18 * max(width, height):
+                        px, py = refined_x, refined_y
             lateral = (px - aim_u) * distance / self.fx
             vertical = (py - aim_v) * distance / self.fy
             result = (px, py, lateral, vertical, distance, score)
             method = "template:{}".format(_source)
-        elif hough_valid:
+        elif self.simulation_mode and hough_valid:
             yellow_count, _center_score, px, py, radius, distance = max(hough_valid)
             result = (
                 px, py,

@@ -2,6 +2,7 @@
 """UVC camera defaults: rotate 180° and flip principal point; sharpness 3/contrast 32; Soft AE luma 110, exposure capped at 140."""
 
 from pathlib import Path
+import glob
 import os
 import re
 import subprocess
@@ -109,7 +110,8 @@ class OpenCVUVCCameraNode(Node):
         )
         self.declare_parameter("soft_ae_preferred_max_exposure", preferred_exposure_env)
 
-        self.video_device = str(self.get_parameter("video_device").value).strip()
+        requested_video_device = str(self.get_parameter("video_device").value).strip()
+        self.video_device = requested_video_device
         self.pixel_format = str(self.get_parameter("pixel_format").value).strip().upper()
         if len(self.pixel_format) != 4:
             raise ValueError("pixel_format must be a 4-character V4L2 FourCC (e.g. MJPG or YUYV)")
@@ -138,17 +140,77 @@ class OpenCVUVCCameraNode(Node):
         image_topic = str(self.get_parameter("image_topic").value).strip() or "/camera/image_raw"
         camera_info_topic = str(self.get_parameter("camera_info_topic").value).strip() or "/camera/camera_info"
 
-        capture_target = int(self.video_device) if self.video_device.isdigit() else self.video_device
-        self.cap = cv2.VideoCapture(capture_target, cv2.CAP_V4L2)
-        if not self.cap.isOpened():
-            raise RuntimeError("Failed to open V4L2 camera device: {}".format(self.video_device))
+        requested_realpath = (
+            requested_video_device
+            if requested_video_device.isdigit()
+            else os.path.realpath(requested_video_device)
+        )
+        camera_candidates = []
+        if requested_video_device.isdigit() or os.path.exists(requested_realpath):
+            camera_candidates.append(requested_realpath)
 
-        # Apply FOURCC before size/FPS so V4L2 does not revert frame rate or format.
-        self.cap.set(cv2.CAP_PROP_FOURCC, float(cv2.VideoWriter_fourcc(*self.pixel_format)))
-        self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, float(self.width))
-        self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, float(self.height))
-        self.cap.set(cv2.CAP_PROP_FPS, float(self.fps))
-        self.cap.set(cv2.CAP_PROP_BUFFERSIZE, float(self.buffer_size))
+        by_id_paths = glob.glob("/dev/v4l/by-id/*video-index0")
+        by_id_paths.sort(
+            key=lambda path: (
+                not any(key in os.path.basename(path).lower() for key in ("orbbec", "gemini", "astra")),
+                path,
+            )
+        )
+        camera_candidates.extend(by_id_paths)
+        camera_candidates.extend(sorted(glob.glob("/dev/video[0-9]*")))
+
+        attempted_devices = []
+        resolved_candidates = []
+        for candidate in camera_candidates:
+            resolved = candidate if candidate.isdigit() else os.path.realpath(candidate)
+            if resolved not in resolved_candidates and os.path.exists(resolved):
+                resolved_candidates.append(resolved)
+
+        self.cap = None
+        self._initial_frame = None
+        for device in resolved_candidates:
+            attempted_devices.append(device)
+            capture_target = int(device) if device.isdigit() else device
+            cap = None
+            try:
+                cap = cv2.VideoCapture(capture_target, cv2.CAP_V4L2)
+                if not cap.isOpened():
+                    cap.release()
+                    continue
+
+                # Apply FOURCC before size/FPS so V4L2 does not revert frame rate or format.
+                cap.set(cv2.CAP_PROP_FOURCC, float(cv2.VideoWriter_fourcc(*self.pixel_format)))
+                cap.set(cv2.CAP_PROP_FRAME_WIDTH, float(self.width))
+                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, float(self.height))
+                cap.set(cv2.CAP_PROP_FPS, float(self.fps))
+                cap.set(cv2.CAP_PROP_BUFFERSIZE, float(self.buffer_size))
+                ok, first_frame = cap.read()
+                if not ok or first_frame is None or first_frame.size == 0:
+                    cap.release()
+                    continue
+            except cv2.error as error:
+                if cap is not None:
+                    cap.release()
+                attempted_devices[-1] = "{} ({})".format(device, error)
+                continue
+
+            self.video_device = device
+            self.cap = cap
+            self._initial_frame = first_frame
+            break
+
+        if self.cap is None:
+            raise RuntimeError(
+                "Failed to open and read a frame from V4L2 camera devices: {}".format(
+                    ", ".join(attempted_devices) or requested_video_device
+                )
+            )
+        if self.video_device != requested_realpath:
+            self.get_logger().warning(
+                "Configured camera {} unavailable or unreadable; using {}".format(
+                    requested_video_device, self.video_device
+                )
+            )
 
         actual_fourcc = decode_fourcc(self.cap.get(cv2.CAP_PROP_FOURCC))
         actual_width = int(round(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH))) or self.width
@@ -316,8 +378,14 @@ class OpenCVUVCCameraNode(Node):
 
     def _capture_loop(self):
         last_warn_wall = 0.0
+        first_frame = self._initial_frame
+        self._initial_frame = None
         while not self._stop_event.is_set() and rclpy.ok():
-            ok, frame = self.cap.read()
+            if first_frame is None:
+                ok, frame = self.cap.read()
+            else:
+                ok, frame = True, first_frame
+                first_frame = None
             if not ok or frame is None:
                 now_wall = time.monotonic()
                 if now_wall - last_warn_wall >= 2.0:

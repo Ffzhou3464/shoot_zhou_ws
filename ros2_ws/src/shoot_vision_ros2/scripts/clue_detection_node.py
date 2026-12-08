@@ -160,7 +160,8 @@ class ClueDetectionNode(Node):
             raise FileNotFoundError("fruit ONNX model is missing: {}".format(self.model_path))
         height, width = image.shape[:2]
         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-        mask = cv2.morphologyEx(cv2.threshold(gray, 180, 255, cv2.THRESH_BINARY)[1],
+        board_thresh = max(135, min(200, int(np.percentile(gray, 80))))
+        mask = cv2.morphologyEx(cv2.threshold(gray, board_thresh, 255, cv2.THRESH_BINARY)[1],
                                 cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (7, 7)))
         contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         boxes = [cv2.boundingRect(c) for c in contours if cv2.contourArea(c) > 500]
@@ -205,7 +206,7 @@ class ClueDetectionNode(Node):
             from openai import OpenAI
             self.client = OpenAI(
                 api_key=self._api_key(),
-                base_url=os.environ.get("DOUBAO_BASE_URL", ARK_BASE),
+                base_url=(os.environ.get("DOUBAO_BASE_URL") or "").strip() or ARK_BASE,
                 timeout=self.api_timeout,
                 max_retries=0,
             )
@@ -313,10 +314,10 @@ class ClueDetectionNode(Node):
 
         text = read_text(image)
         self.get_logger().info("RapidOCR full-frame text: {}".format(text[:180] or "<empty>"))
-        answer = local_answer(text)
-        if answer is None:
+        if len(text) < 4 or local_answer(text) is None:
             gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-            mask = cv2.inRange(gray, 180, 255)
+            board_thresh = max(135, min(200, int(np.percentile(gray, 80))))
+            mask = cv2.inRange(gray, board_thresh, 255)
             mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
             contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
             candidates = []
@@ -330,21 +331,25 @@ class ClueDetectionNode(Node):
                 crop = image[max(0, y-8):min(height, y+h+8), max(0, x-8):min(width, x+w+8)]
                 board_text = read_text(cv2.resize(crop, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC))
                 self.get_logger().info("RapidOCR enlarged-board text: {}".format(board_text[:180] or "<empty>"))
-                if board_text:
+                if len(board_text) > len(text):
                     text = board_text
-                    answer = local_answer(text)
+        doubao_answer = None
+        if len(text) >= 4 and self._api_key() and (
+            os.environ.get("DOUBAO_MODEL") or os.environ.get("DOUBAO_ENDPOINT_ID")
+        ):
+            result = self._ask_doubao(
+                "计算下面小学数学应用题，只输出 JSON：{\"math_ans\": 数字}。"
+                "答案必须是 1 到 5 的整数；无法确定时输出 {\"math_ans\": 0}。题目：" + text
+            )
+            doubao_answer = self._math_answer(json.dumps(result, ensure_ascii=False)) if result else None
         self.last_ocr_text = text
         self.get_logger().info("TIMING rapidocr_ms={:.2f}".format((time.perf_counter() - start) * 1000.0))
+        if doubao_answer is not None:
+            return doubao_answer
+        answer = local_answer(text)
         if answer is not None:
             self.get_logger().info("Local arithmetic parse returned {} from OCR".format(answer))
-            return answer
-        if len(text) < 4:
-            return None
-        result = self._ask_doubao(
-            "计算下面小学数学应用题，只输出 JSON：{\"math_ans\": 数字}。"
-            "答案必须是 1 到 5 的整数；无法确定时输出 {\"math_ans\": 0}。题目：" + text
-        )
-        return self._math_answer(json.dumps(result, ensure_ascii=False)) if result else None
+        return answer
 
     def _recognize_vlm(self, image):
         response = self._ask_doubao(
@@ -396,6 +401,7 @@ class ClueDetectionNode(Node):
             self.get_logger().warning("RapidOCR warmup unavailable: {}".format(error))
 
     def detect_clue(self, _request, response):
+        self.last_ocr_text = ""
         with self.frame_lock:
             frame_message = self.frame_message
         if frame_message is None:

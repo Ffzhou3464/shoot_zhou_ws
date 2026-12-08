@@ -627,12 +627,13 @@ if [[ -d /dev/snd ]]; then
 fi
 
 host_audio_bridge() {
-    local request rel_path file rc ffmpeg_bin n filter_graph
+    local request rel_path file rc ffmpeg_bin paplay n filter_graph
     local -a requested_paths=() valid_files=() command=()
     exec 3<> "$HOST_AUDIO_DIR/req.fifo"
     exec 4<> "$HOST_AUDIO_DIR/ack.fifo"
     : > "$HOST_AUDIO_DIR/ready"
     ffmpeg_bin="$(command -v ffmpeg || true)"
+    paplay="$(command -v paplay || true)"
     while IFS= read -r request <&3; do
         requested_paths=()
         valid_files=()
@@ -652,25 +653,51 @@ host_audio_bridge() {
         elif [[ -z "$ffmpeg_bin" ]]; then
             rc=127
         else
-            command=("$ffmpeg_bin" -hide_banner -loglevel error)
-            if ((${#valid_files[@]} == 1)); then
-                command+=(-i "${valid_files[0]}" -af "atempo=${AUDIO_TEMPO:-1.25}" -f pulse shoot_car)
-            else
-                for file in "${valid_files[@]}"; do
-                    command+=(-i "$file")
-                done
+            set -o pipefail
+            if ((${#valid_files[@]} >= 2)); then
                 n="${#valid_files[@]}"
                 filter_graph=""
                 for ((i = 0; i < n; i++)); do
                     filter_graph+="[$i:a]"
                 done
                 filter_graph+="concat=n=$n:v=0:a=1,atempo=${AUDIO_TEMPO:-1.25}[out]"
-                command+=(-filter_complex "$filter_graph" -map '[out]' -f pulse shoot_car)
             fi
-            if "${command[@]}"; then
-                rc=0
+            if [[ -n "$paplay" ]]; then
+                if ((${#valid_files[@]} == 1)); then
+                    if "$ffmpeg_bin" -hide_banner -loglevel error \
+                        -i "${valid_files[0]}" -af "atempo=${AUDIO_TEMPO:-1.25}" -f wav - \
+                        | "$paplay" --client-name=shoot_car; then
+                        rc=0
+                    else
+                        rc=$?
+                    fi
+                else
+                    command=("$ffmpeg_bin" -hide_banner -loglevel error)
+                    for file in "${valid_files[@]}"; do
+                        command+=(-i "$file")
+                    done
+                    if "${command[@]}" -filter_complex "$filter_graph" -map '[out]' -f wav - \
+                        | "$paplay" --client-name=shoot_car; then
+                        rc=0
+                    else
+                        rc=$?
+                    fi
+                fi
             else
-                rc=$?
+                command=("$ffmpeg_bin" -hide_banner -loglevel error)
+                if ((${#valid_files[@]} == 1)); then
+                    command+=(-re -i "${valid_files[0]}" -af "atempo=${AUDIO_TEMPO:-1.25}" -f pulse shoot_car)
+                else
+                    for file in "${valid_files[@]}"; do
+                        command+=(-re -i "$file")
+                    done
+                    command+=(-filter_complex "$filter_graph" -map '[out]' -f pulse shoot_car)
+                fi
+                if "${command[@]}"; then
+                    rc=0
+                else
+                    rc=$?
+                fi
             fi
         fi
         printf '%s\n' "$rc" >&4

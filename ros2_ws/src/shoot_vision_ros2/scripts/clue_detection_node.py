@@ -75,6 +75,7 @@ class ClueDetectionNode(Node):
         self.confidence_threshold = float(self.get_parameter("confidence_threshold").value)
         self.api_timeout = float(self.get_parameter("api_timeout").value)
         self.api_retry = max(1, int(self.get_parameter("api_retry").value))
+        self.disable_thinking = os.environ.get("DOUBAO_DISABLE_THINKING", "1").strip() != "0"
         self.illumination_enabled = bool(self.get_parameter("illumination_preprocess").value)
         clip_limit = float(self.get_parameter("illumination_clip_limit").value)
         grid_size = int(self.get_parameter("illumination_grid_size").value)
@@ -226,10 +227,29 @@ class ClueDetectionNode(Node):
             content.append({"type": "image_url", "image_url": {"url": data_url}})
         for attempt in range(self.api_retry):
             try:
-                response = self._openai_client().chat.completions.create(
-                    model=model,
-                    messages=[{"role": "user", "content": content}],
-                )
+                request = {
+                    "model": model,
+                    "messages": [{"role": "user", "content": content}],
+                }
+                client = self._openai_client()
+                if self.disable_thinking:
+                    try:
+                        response = client.chat.completions.create(
+                            **request,
+                            extra_body={"thinking": {"type": "disabled"}},
+                        )
+                    except Exception as error:
+                        error_mentions_thinking = "thinking" in str(error).lower()
+                        is_bad_request = (
+                            getattr(error, "status_code", None) == 400
+                            or type(error).__name__ == "BadRequestError"
+                        )
+                        if not error_mentions_thinking or not is_bad_request:
+                            raise
+                        self.disable_thinking = False
+                        response = client.chat.completions.create(**request)
+                else:
+                    response = client.chat.completions.create(**request)
                 result = parse_json(response.choices[0].message.content)
                 if result is not None:
                     return result

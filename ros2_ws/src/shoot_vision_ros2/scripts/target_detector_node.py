@@ -218,17 +218,17 @@ class TargetDetector(Node):
         self.declare_parameter("camera_info_topic", "/camera/camera_info")
         self.declare_parameter("camera_frame", "camera_optical_frame")
         self.declare_parameter("tag_size", 0.07)
-        self.declare_parameter("ring_diameter", 0.45)
+        self.declare_parameter("simulation_mode", False)
+        self.simulation_mode = bool(self.get_parameter("simulation_mode").value)
+        self.declare_parameter("ring_diameter", 0.45 if self.simulation_mode else 0.34)
         self.declare_parameter("ring_min_score", 0.45)
-        self.declare_parameter("ring_max_distance", 2.5)
+        self.declare_parameter("ring_max_distance", 2.5 if self.simulation_mode else 4.5)
         self.declare_parameter("processing_rate", 5.0)
         self.declare_parameter("illumination_preprocess", True)
         self.declare_parameter("illumination_clip_limit", 2.0)
         self.declare_parameter("illumination_grid_size", 8)
         self.declare_parameter("illumination_target_luma", 128.0)
-        self.declare_parameter("simulation_mode", False)
         self.declare_parameter("draw_top_left_hud", True)
-        self.simulation_mode = bool(self.get_parameter("simulation_mode").value)
         self.draw_top_left_hud = bool(self.get_parameter("draw_top_left_hud").value)
         env_undistort = os.environ.get("CAMERA_UNDISTORT", "0").strip().lower() in (
             "1", "true", "yes", "on"
@@ -362,8 +362,13 @@ class TargetDetector(Node):
         )
         self.ring_scaled_templates = []
         match_scale = 0.5
+        template_sizes = (
+            (24, 32, 42, 54, 70, 90, 115, 145, 180, 220, 270, 320)
+            if self.simulation_mode
+            else (32, 40, 50, 60, 70, 80, 92, 106, 122, 145, 180, 220, 270)
+        )
         for source_name, source in self.ring_templates:
-            for size in (24, 32, 42, 54, 70, 90, 115, 145, 180, 220, 270, 320):
+            for size in template_sizes:
                 width = int(size * match_scale)
                 height = max(8, int(width * source.shape[0] / source.shape[1]))
                 scaled = cv2.resize(source, (width, height), interpolation=cv2.INTER_AREA)
@@ -375,6 +380,8 @@ class TargetDetector(Node):
         self._roi_refresh_interval = 0
         self._roi_margin = 100
         if not self.simulation_mode:
+            self._last_real_ring = None
+            self._last_real_ring_valid_wall = 0.0
             self._y_band = None
             self._y_band_streak = 0
             self._y_band_refresh = 8
@@ -1023,8 +1030,7 @@ class TargetDetector(Node):
         corners, ids = self._detect_real_markers(gray)
         output = MarkerArray()
         aruco_items = []
-        valid_aruco = ids is not None and len(ids) > 0
-        if valid_aruco:
+        if ids is not None and len(ids) > 0:
             for index, raw_id in enumerate(ids.flatten()):
                 target_id = int(raw_id)
                 if self.aruco_pose_mode == "fixed_distance":
@@ -1044,9 +1050,20 @@ class TargetDetector(Node):
         now_wall = time.monotonic()
         ring_allowed = self.active_target_id in (None, 0)
         ring_rate_allowed = now_wall - self.last_real_ring_wall >= 0.2
-        if ring_allowed and ring_rate_allowed and not (valid_aruco and self.active_target_id != 0):
+        if not ring_allowed:
+            self._last_real_ring = None
+            self._last_real_ring_valid_wall = 0.0
+        elif ring_rate_allowed:
             ring = self._ring_detection(gray, raw_image)
             self.last_real_ring_wall = now_wall
+            self._last_real_ring = ring
+            if ring is not None:
+                self._last_real_ring_valid_wall = now_wall
+        elif (
+            self._last_real_ring is not None
+            and now_wall - self._last_real_ring_valid_wall <= 0.5
+        ):
+            ring = self._last_real_ring
         if ring is not None:
             _px, _py, lateral, vertical, distance, _score = ring
             output.markers.append(self._marker(

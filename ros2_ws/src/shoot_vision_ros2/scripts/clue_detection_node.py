@@ -252,10 +252,15 @@ class ClueDetectionNode(Node):
 
     def _recognize_math(self, image):
         start = time.perf_counter()
+        ocr_ms = 0.0
+        doubao_text_ms = 0.0
         ocr = self._load_ocr()
 
         def read_text(frame):
+            nonlocal ocr_ms
+            ocr_start = time.perf_counter()
             result, _ = ocr(frame, use_cls=False)
+            ocr_ms += (time.perf_counter() - ocr_start) * 1000.0
             return " ".join(" ".join(str(item[1]) for item in (result or []) if len(item) > 1).split())
 
         def local_answer(text):
@@ -337,25 +342,38 @@ class ClueDetectionNode(Node):
         if len(text) >= 4 and self._api_key() and (
             os.environ.get("DOUBAO_MODEL") or os.environ.get("DOUBAO_ENDPOINT_ID")
         ):
+            doubao_start = time.perf_counter()
             result = self._ask_doubao(
                 "计算下面小学数学应用题，只输出 JSON：{\"math_ans\": 数字}。"
                 "答案必须是 1 到 5 的整数；无法确定时输出 {\"math_ans\": 0}。题目：" + text
             )
+            doubao_text_ms = (time.perf_counter() - doubao_start) * 1000.0
             doubao_answer = self._math_answer(json.dumps(result, ensure_ascii=False)) if result else None
         self.last_ocr_text = text
-        self.get_logger().info("TIMING rapidocr_ms={:.2f}".format((time.perf_counter() - start) * 1000.0))
         if doubao_answer is not None:
-            return doubao_answer
-        answer = local_answer(text)
-        if answer is not None:
-            self.get_logger().info("Local arithmetic parse returned {} from OCR".format(answer))
+            answer = doubao_answer
+        else:
+            answer = local_answer(text)
+            if answer is not None:
+                self.get_logger().info("Local arithmetic parse returned {} from OCR".format(answer))
+        self.get_logger().info(
+            "TIMING rapidocr_ocr_ms={:.2f} doubao_text_ms={:.2f} total_math_ms={:.2f}".format(
+                ocr_ms,
+                doubao_text_ms,
+                (time.perf_counter() - start) * 1000.0,
+            )
+        )
         return answer
 
     def _recognize_vlm(self, image):
+        doubao_start = time.perf_counter()
         response = self._ask_doubao(
             "看图识别题目答案和下方水果。只输出 JSON，格式为 "
             "{\"math_ans\":1到5整数,\"fruit\":榴莲/杨桃/山竹}；无法识别字段填0或空字符串。",
             image,
+        )
+        self.get_logger().info(
+            "TIMING doubao_vlm_ms={:.2f}".format((time.perf_counter() - doubao_start) * 1000.0)
         )
         if response is None:
             return None, None

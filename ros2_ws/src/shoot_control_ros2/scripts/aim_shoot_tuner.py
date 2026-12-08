@@ -79,7 +79,7 @@ def run_ros_node(port):
             self.aim_x = float(os.environ.get("AIM_PIXEL_X", "0") or 0.0)
             self.aim_y = float(os.environ.get("AIM_PIXEL_Y", "0") or 0.0)
             self.cx, self.cy = 332.71825, 274.53603
-            self.distance = float(os.environ.get("FIXED_TARGET_DISTANCE", "1.50") or 1.50)
+            self.distance = float(os.environ.get("FIXED_TARGET_DISTANCE", "1.35") or 1.35)
             self.kind, self.target_id = "ring", 0
             self.rotating_lead = 0.0
             self.moving_lead = 0.0
@@ -177,7 +177,7 @@ def run_ros_node(port):
         def _preview_cb(self, message):
             try:
                 frame = self.bridge.imgmsg_to_cv2(message, desired_encoding="bgr8")
-                ok, encoded = cv2.imencode(".png", frame, [cv2.IMWRITE_PNG_COMPRESSION, 1])
+                ok, encoded = cv2.imencode(".bmp", frame)
                 if ok:
                     self.preview_b64 = base64.b64encode(encoded.tobytes()).decode("ascii")
                     self.preview_seq += 1
@@ -459,6 +459,7 @@ def run_ros_node(port):
             updates = {
                 "AIM_PIXEL_X": "{:.2f}".format(self.aim_x) if self.aim_x > 0.0 else "",
                 "AIM_PIXEL_Y": "{:.2f}".format(self.aim_y) if self.aim_y > 0.0 else "",
+                "FIXED_TARGET_DISTANCE": "{:.3f}".format(self.distance),
                 "SHOOT_PULSE_MS": str(self.pulse_ms),
             }
             args = shlex.split(os.environ.get("SHOOT_CONTROL_ARGS", ""))
@@ -835,7 +836,7 @@ def run_host_ui(port):
             grid.attach(self.tolerance, 1, 4, 1, 1)
             grid.attach(Gtk.Label(label="固定靶距"), 0, 6, 1, 1)
             self.distance_spin = Gtk.SpinButton.new_with_range(0.2, 4.0, 0.05)
-            self.distance_spin.set_value(1.50)
+            self.distance_spin.set_value(1.35)
             self.distance_spin.connect(
                 "value-changed",
                 lambda widget: self._send("distance|{:.3f}".format(widget.get_value())),
@@ -901,7 +902,7 @@ def run_host_ui(port):
             if packet.startswith("FRAME|"):
                 encoded = packet[6:]
                 try:
-                    loader = GdkPixbuf.PixbufLoader.new_with_type("png")
+                    loader = GdkPixbuf.PixbufLoader.new_with_type("bmp")
                     loader.write(base64.b64decode(encoded))
                     loader.close()
                     self.preview.set_from_pixbuf(loader.get_pixbuf())

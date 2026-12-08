@@ -220,7 +220,7 @@ class TargetDetector(Node):
         )
         self.declare_parameter(
             "fixed_target_distance",
-            float(os.environ.get("FIXED_TARGET_DISTANCE", "1.50")),
+            float(os.environ.get("FIXED_TARGET_DISTANCE", "1.35")),
         )
         self.declare_parameter(
             "aruco_min_side_px",

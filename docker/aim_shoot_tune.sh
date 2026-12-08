@@ -119,7 +119,7 @@ setsid ros2 run shoot_vision_ros2 target_detector_node.py --ros-args \
     -p tag_size:="${TAG_SIZE:-0.05}" \
     -p aruco_dict_mode:="${ARUCO_DICT_MODE:-alvar_5x5}" \
     -p aruco_pose_mode:="${ARUCO_POSE_MODE:-fixed_distance}" \
-    -p fixed_target_distance:="${FIXED_TARGET_DISTANCE:-1.50}" \
+    -p fixed_target_distance:="${FIXED_TARGET_DISTANCE:-1.35}" \
     -p aruco_min_side_px:="${ARUCO_MIN_SIDE_PX:-9.0}" \
     -p aruco_max_side_px:="${ARUCO_MAX_SIDE_PX:-140.0}" \
     > /ws/real_logs/aim_tune_detector.log 2>&1 &
@@ -156,7 +156,7 @@ docker_args=(
     -e "TARGET_RATE=${TARGET_RATE:-120.0}"
     -e "ARUCO_DICT_MODE=${ARUCO_DICT_MODE:-alvar_5x5}"
     -e "ARUCO_POSE_MODE=${ARUCO_POSE_MODE:-fixed_distance}"
-    -e "FIXED_TARGET_DISTANCE=${FIXED_TARGET_DISTANCE:-1.50}"
+    -e "FIXED_TARGET_DISTANCE=${FIXED_TARGET_DISTANCE:-1.35}"
     -e "ARUCO_MIN_SIDE_PX=${ARUCO_MIN_SIDE_PX:-9.0}"
     -e "ARUCO_MAX_SIDE_PX=${ARUCO_MAX_SIDE_PX:-140.0}"
     -e "AIM_PIXEL_X=${AIM_PIXEL_X:-}"

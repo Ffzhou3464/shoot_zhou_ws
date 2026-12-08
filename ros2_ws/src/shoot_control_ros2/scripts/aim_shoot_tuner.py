@@ -682,7 +682,7 @@ def run_ros_node(port):
                 )
             )
             x_tolerance = (
-                0.025 if self.kind == "rotating" and rotating is not None
+                0.018 if self.kind == "rotating" and rotating is not None
                 and rotating["source"] == "fit" else 0.015
             )
             ready = (
@@ -980,7 +980,7 @@ def run_ros_node(port):
                         self.auto_settled_since = None
                         self.status_text = "Waiting for rotating hub fit; base stopped"
                     else:
-                        tolerance = 0.025 if self.kind == "rotating" else self.lateral_tolerance
+                        tolerance = self.lateral_tolerance
                         if abs(dx) > tolerance:
                             self.auto_settled_since = None
                             command = Twist()

@@ -1048,7 +1048,7 @@ class ShootControlNode(Node):
         if intersection is None:
             return True
         align_dx, _target_y = intersection
-        if abs(align_dx) <= 0.03:
+        if abs(align_dx) <= 0.015:
             return True
 
         previous_pose = self._lookup_pose(timeout_sec=0.1)
@@ -1067,7 +1067,7 @@ class ShootControlNode(Node):
             if intersection is None:
                 break
             align_dx, _target_y = intersection
-            if abs(align_dx) <= 0.025:
+            if abs(align_dx) <= 0.012:
                 status = "CENTERED"
                 break
             if moved >= 0.25:
@@ -1184,7 +1184,7 @@ class ShootControlNode(Node):
                             ROTATING_X_CONFIRM_TOLERANCE
                             if self.use_sim_time else 0.025
                         )
-                        fire_tolerance = ROTATING_X_TOLERANCE if self.use_sim_time else 0.025
+                        fire_tolerance = ROTATING_X_TOLERANCE if self.use_sim_time else 0.018
                         x_confirm = abs(predicted_x - ROTATING_X_AIM) <= confirm_tolerance
                         x_fire = abs(predicted_x - ROTATING_X_AIM) <= fire_tolerance
                         y_ok = (

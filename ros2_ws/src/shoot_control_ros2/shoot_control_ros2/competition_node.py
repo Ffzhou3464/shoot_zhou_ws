@@ -218,12 +218,12 @@ class ShootControlNode(Node):
             or not all(math.isfinite(value) for value in (
                 self.field_origin_offset_x, self.field_origin_offset_y, self.field_origin_offset_yaw
             ))
-            or self.moving_fire_lead < 0.0
-            or self.rotating_fire_lead < 0.0
+            or self.moving_fire_lead < -0.20
+            or self.rotating_fire_lead < -0.20
         ):
             raise ValueError(
                 "projectile_speed and pose_trim_timeout_sec must be positive; "
-                "fire leads cannot be negative"
+                "fire leads must be at least -0.20 seconds"
             )
         self.mp3_dir = Path(str(self.get_parameter("mp3_dir").value))
         self.audio_process = None
@@ -1156,7 +1156,7 @@ class ShootControlNode(Node):
                 age_ns = self.get_clock().now().nanoseconds - stamp_ns
                 if 0 <= age_ns <= 500_000_000 and len(self.rotating_history) >= 3 and stamp_ns > 0:
                     flight_time = self._flight_time(observation["z"])
-                    lead = age_ns / 1e9 + flight_time + self.rotating_fire_lead
+                    lead = max(0.0, age_ns / 1e9 + flight_time + self.rotating_fire_lead)
                     if source == "fit" and len(self.rotating_angle_history) >= 3:
                         angular_velocity = self._robust_scalar_velocity(self.rotating_angle_history)
                         predicted_angle = self.rotating_angle_unwrapped + angular_velocity * lead
@@ -1279,7 +1279,7 @@ class ShootControlNode(Node):
                             last_stamp = stamp_ns
                             continue
                         flight_time = self._flight_time(distance)
-                        lead = age_ns / 1e9 + flight_time + self.moving_fire_lead
+                        lead = max(0.0, age_ns / 1e9 + flight_time + self.moving_fire_lead)
                         predicted = lateral + velocity_x * lead
                         in_confirm_window = abs(predicted - MOVING_AIM) <= MOVING_CONFIRM_TOLERANCE
                         in_fire_window = abs(predicted - MOVING_AIM) <= MOVING_AIM_TOLERANCE

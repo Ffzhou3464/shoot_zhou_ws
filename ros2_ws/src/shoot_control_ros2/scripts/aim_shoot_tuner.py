@@ -196,9 +196,9 @@ def run_ros_node(port):
                 name, value = token.split(":=", 1)
                 try:
                     if name == "rotating_fire_lead":
-                        self.rotating_lead = max(0.0, min(500.0, float(value) * 1000.0))
+                        self.rotating_lead = max(-150.0, min(500.0, float(value) * 1000.0))
                     elif name == "moving_fire_lead":
-                        self.moving_lead = max(0.0, min(500.0, float(value) * 1000.0))
+                        self.moving_lead = max(-150.0, min(500.0, float(value) * 1000.0))
                     elif name == "rotating_y_low":
                         self.rotating_y_low = float(value)
                     elif name == "rotating_y_high":
@@ -770,9 +770,9 @@ def run_ros_node(port):
                 elif op == "lead" and len(fields) == 3:
                     delta = float(fields[2])
                     if fields[1] == "rotating":
-                        self.rotating_lead = max(0.0, min(500.0, self.rotating_lead + delta))
+                        self.rotating_lead = max(-150.0, min(500.0, self.rotating_lead + delta))
                     elif fields[1] == "moving":
-                        self.moving_lead = max(0.0, min(500.0, self.moving_lead + delta))
+                        self.moving_lead = max(-150.0, min(500.0, self.moving_lead + delta))
                 elif op == "window" and len(fields) == 3:
                     name, value = fields[1], float(fields[2])
                     if name == "low" and value < self.rotating_y_high:

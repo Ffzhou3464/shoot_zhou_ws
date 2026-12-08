@@ -53,7 +53,7 @@ def run_ros_node(port):
             )
             self.commands = queue.Queue()
             self.client_lock = threading.Lock()
-            self.clients = []
+            self.ui_clients = []
             self.server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             self.server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             self.server.bind(("127.0.0.1", self.port))
@@ -224,7 +224,7 @@ def run_ros_node(port):
                             connections.append(connection)
                             buffers[connection] = b""
                             with self.client_lock:
-                                self.clients.append(connection)
+                                self.ui_clients.append(connection)
                         except OSError:
                             continue
                         continue
@@ -240,8 +240,8 @@ def run_ros_node(port):
                         connections.remove(ready)
                         buffers.pop(ready, None)
                         with self.client_lock:
-                            if ready in self.clients:
-                                self.clients.remove(ready)
+                            if ready in self.ui_clients:
+                                self.ui_clients.remove(ready)
                         try:
                             ready.close()
                         except OSError:
@@ -251,13 +251,13 @@ def run_ros_node(port):
             payload = (message + "\n").encode("utf-8")
             failed = []
             with self.client_lock:
-                for client in self.clients:
+                for client in self.ui_clients:
                     try:
                         client.sendall(payload)
                     except OSError:
                         failed.append(client)
                 for client in failed:
-                    self.clients.remove(client)
+                    self.ui_clients.remove(client)
                     try:
                         client.close()
                     except OSError:

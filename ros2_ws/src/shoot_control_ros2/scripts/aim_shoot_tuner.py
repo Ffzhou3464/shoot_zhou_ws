@@ -918,8 +918,9 @@ def run_host_ui(port):
                 max(240, min(660, screen_h - 60)),
             )
             self.set_resizable(True)
-            self.sock = socket.create_connection(("127.0.0.1", int(port)), timeout=5.0)
-            self.sock.setblocking(False)
+            self.sock = None
+            self.port = int(port)
+            self.connection_deadline = time.monotonic() + 25.0
             self.rx_buffer = b""
             self.state = {}
             self.kind = "ring"
@@ -929,10 +930,46 @@ def run_host_ui(port):
             self.fire_available = True
             self.last_shot_request = 0.0
             self._build_ui()
-            GLib.io_add_watch(self.sock, GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, self._read_socket)
             self.connect("destroy", self._close)
+            GLib.timeout_add(200, self._try_connect)
+
+        def _try_connect(self):
+            if self.sock is not None:
+                return False
+            if time.monotonic() >= self.connection_deadline:
+                self.status.set_text(
+                    "连接超时，请查看 real_logs/aim_tune_*.log"
+                )
+                return False
+            try:
+                sock = socket.create_connection(
+                    ("127.0.0.1", self.port), timeout=0.15
+                )
+                if time.monotonic() >= self.connection_deadline:
+                    sock.close()
+                    self.status.set_text(
+                        "连接超时，请查看 real_logs/aim_tune_*.log"
+                    )
+                    return False
+                sock.setblocking(False)
+                self.sock = sock
+                GLib.io_add_watch(
+                    self.sock, GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR,
+                    self._read_socket,
+                )
+                self.status.set_text("已连接，等待画面与话题…")
+                return False
+            except OSError:
+                if time.monotonic() >= self.connection_deadline:
+                    self.status.set_text(
+                        "连接超时，请查看 real_logs/aim_tune_*.log"
+                    )
+                    return False
+                return True
 
         def _send(self, text):
+            if self.sock is None:
+                return
             try:
                 self.sock.sendall((text + "\n").encode("utf-8"))
             except OSError:
@@ -1003,7 +1040,7 @@ def run_host_ui(port):
 
             save = self._button("保存参数到 car_env.sh", lambda _b: self._send("save"), "shoot")
             root.pack_end(save, False, False, 0)
-            self.status = Gtk.Label(label="正在连接 ROS 2 调参服务…")
+            self.status = Gtk.Label(label="正在启动并连接后台服务…")
             self.status.set_xalign(0.0)
             root.pack_end(self.status, False, False, 0)
 
@@ -1279,8 +1316,10 @@ def run_host_ui(port):
 
         def _close(self, *_args):
             try:
-                self._send("stop")
-                self.sock.close()
+                if self.sock is not None:
+                    self._send("stop")
+                    self.sock.close()
+                    self.sock = None
             except OSError:
                 pass
             Gtk.main_quit()

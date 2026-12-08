@@ -48,7 +48,7 @@ cleanup() {
         wait "$container_log_pid" 2>/dev/null || true
     fi
     if [[ "$container_started" == true ]] && docker inspect "$CONTAINER_NAME" >/dev/null 2>&1; then
-        docker stop -t 12 "$CONTAINER_NAME" >/dev/null 2>&1 || true
+        docker stop -t 3 "$CONTAINER_NAME" >/dev/null 2>&1 || true
     fi
     if [[ "$status" -ne 0 && -t 0 ]]; then
         read -r -p "启动失败（退出码 $status），按回车关闭终端..."
@@ -61,7 +61,7 @@ trap 'exit 143' TERM
 
 for old_name in "$CONTAINER_NAME" shoot_zhou_real_active; do
     if docker inspect "$old_name" >/dev/null 2>&1; then
-        docker stop -t 12 "$old_name" >/dev/null
+        docker stop -t 3 "$old_name" >/dev/null
         docker rm "$old_name" >/dev/null 2>&1 || true
     fi
 done
@@ -102,15 +102,25 @@ setsid ros2 launch abot_driver_ros2 hardware.launch.py \
     > /ws/real_logs/aim_tune_hardware.log 2>&1 &
 hardware_pid=$!
 
-setsid ros2 launch shoot_bringup real_car.launch.py \
-    use_hardware:=false use_navigation:=false use_lidar:=false \
-    use_camera:=true use_vision:=false use_slam:=false \
-    video_device:="${VIDEO_DEVICE:-/dev/video0}" \
-    camera_backend:="${CAMERA_BACKEND:-opencv_uvc}" \
-    orbbec_launch_file:="${ORBBEC_LAUNCH_FILE:-gemini2.launch.py}" \
-    camera_pixel_format:="${CAMERA_PIXEL_FORMAT:-MJPG}" \
-    camera_fps:="${CAMERA_FPS:-60}" \
-    > /ws/real_logs/aim_tune_camera.log 2>&1 &
+if [[ "${CAMERA_BACKEND:-opencv_uvc}" == "opencv_uvc" ]]; then
+    setsid ros2 run shoot_vision_ros2 opencv_uvc_camera_node.py --ros-args \
+        -p video_device:="${VIDEO_DEVICE:-/dev/video0}" \
+        -p pixel_format:="${CAMERA_PIXEL_FORMAT:-MJPG}" \
+        -p width:=640 -p height:=480 \
+        -p fps:="${CAMERA_FPS:-60}" \
+        -p camera_info_file:=/ws/ros2_ws/install/shoot_vision_ros2/share/shoot_vision_ros2/config/camera_calibration.yaml \
+        > /ws/real_logs/aim_tune_camera.log 2>&1 &
+else
+    setsid ros2 launch shoot_bringup real_car.launch.py \
+        use_hardware:=false use_navigation:=false use_lidar:=false \
+        use_camera:=true use_vision:=false use_slam:=false \
+        video_device:="${VIDEO_DEVICE:-/dev/video0}" \
+        camera_backend:="${CAMERA_BACKEND:-opencv_uvc}" \
+        orbbec_launch_file:="${ORBBEC_LAUNCH_FILE:-gemini2.launch.py}" \
+        camera_pixel_format:="${CAMERA_PIXEL_FORMAT:-MJPG}" \
+        camera_fps:="${CAMERA_FPS:-60}" \
+        > /ws/real_logs/aim_tune_camera.log 2>&1 &
+fi
 camera_pid=$!
 
 setsid ros2 run shoot_vision_ros2 target_detector_node.py --ros-args \
@@ -197,22 +207,6 @@ docker run "${docker_args[@]}" "$IMAGE" /bin/bash -lc "$container_script"
 container_started=true
 docker logs -f "$CONTAINER_NAME" >> "$ROOT/real_logs/aim_shoot_tune.log" 2>&1 &
 container_log_pid=$!
-
-ready=false
-for _ in {1..100}; do
-    if (echo > "/dev/tcp/127.0.0.1/$UI_PORT") 2>/dev/null; then
-        ready=true
-        break
-    fi
-    if ! docker inspect "$CONTAINER_NAME" >/dev/null 2>&1; then
-        break
-    fi
-    sleep 0.2
-done
-if [[ "$ready" != true ]]; then
-    echo "Aim tuner ROS node did not open its local socket. See real_logs/aim_tune_*.log." >&2
-    exit 1
-fi
 
 python3 "$ROOT/ros2_ws/src/shoot_control_ros2/scripts/aim_shoot_tuner.py" \
     --mode host-ui --port "$UI_PORT"

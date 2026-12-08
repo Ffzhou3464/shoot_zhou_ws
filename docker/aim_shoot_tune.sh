@@ -65,8 +65,10 @@ done
 
 container_script="$(cat <<'CONTAINER'
 set -euo pipefail
+set +u
 source /opt/ros/jazzy/setup.bash
 source /ws/ros2_ws/install/setup.bash
+set -u
 hardware_pid=""
 camera_pid=""
 detector_pid=""

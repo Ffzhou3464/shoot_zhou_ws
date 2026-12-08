@@ -758,7 +758,7 @@ def run_host_ui(port):
 
         def _build_target_card(self, parent):
             frame = self._frame("目标选择")
-            grid = Gtk.Grid(column_spacing=8, row_spacing=8, margin=8)
+            grid = Gtk.Grid(column_spacing=6, row_spacing=6, margin=6)
             frame.add(grid)
             parent.pack_start(frame, False, False, 0)
             self.target_spin = Gtk.SpinButton.new_with_range(0, 8, 1)
@@ -780,7 +780,7 @@ def run_host_ui(port):
 
         def _build_control_card(self, parent):
             frame = self._frame("对准与点动")
-            grid = Gtk.Grid(column_spacing=7, row_spacing=7, margin=8)
+            grid = Gtk.Grid(column_spacing=6, row_spacing=6, margin=6)
             frame.add(grid)
             parent.pack_start(frame, False, False, 0)
             left = Gtk.Button(label="底盘左移 · 按住")
@@ -798,7 +798,7 @@ def run_host_ui(port):
 
         def _build_calibration_card(self, parent):
             frame = self._frame("静止准星校准")
-            grid = Gtk.Grid(column_spacing=7, row_spacing=7, margin=8)
+            grid = Gtk.Grid(column_spacing=6, row_spacing=6, margin=6)
             frame.add(grid)
             parent.pack_start(frame, False, False, 0)
             grid.attach(self._button("← 1 cm", lambda _b: self._send("adjust|-1|0")), 0, 0, 1, 1)

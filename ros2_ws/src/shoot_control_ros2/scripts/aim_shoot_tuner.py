@@ -720,14 +720,28 @@ def run_ros_node(port):
             for name, value in updates.items():
                 assignment = "export {}={}".format(name, shlex.quote(value))
                 pattern = re.compile(r"^\s*(?:export\s+)?{}\s*=".format(re.escape(name)))
-                for index, line in enumerate(lines):
+                updated_lines = []
+                kept_assignment = False
+                for line in lines:
                     if pattern.match(line):
-                        lines[index] = assignment
-                        break
-                else:
-                    lines.append(assignment)
+                        if not kept_assignment:
+                            updated_lines.append(assignment)
+                            kept_assignment = True
+                    else:
+                        updated_lines.append(line)
+                if not kept_assignment:
+                    updated_lines.append(assignment)
+                lines = updated_lines
             path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-            self.status_text = "Saved aim and fire parameters to car_env.sh"
+            os.environ.update(updates)
+            self.status_text = "已保存 car_env.sh：aim=({:.0f},{:.0f}) z={:.2f}m rot={:.0f}ms move={:.0f}ms pulse={}ms".format(
+                self.aim_x if self.aim_x > 0.0 else self.cx,
+                self.aim_y if self.aim_y > 0.0 else self.cy,
+                self.distance,
+                self.rotating_lead,
+                self.moving_lead,
+                self.pulse_ms,
+            )
 
         def _publish_stop(self, repeats=1):
             zero = Twist()

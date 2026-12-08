@@ -122,29 +122,52 @@ def draw_detection_overlay(image, cx, cy, aruco_items, ring=None, draw_top_left_
     cv2.polylines(image, [np.array([[center[0] - 14, center[1]], [center[0] + 14, center[1]]], dtype=np.int32)], False, (255, 255, 0), 2, cv2.LINE_AA)
     cv2.polylines(image, [np.array([[center[0], center[1] - 14], [center[0], center[1] + 14]], dtype=np.int32)], False, (255, 255, 0), 2, cv2.LINE_AA)
     marker_items = {}
+    marker_labels = []
     for item in aruco_items:
         if len(item) == 4:
             marker_corners, target_id, tx, tz = item
             ty = 0.0
         else:
             marker_corners, target_id, tx, ty, tz = item[:5]
+        target_id = int(target_id)
         points = np.asarray(marker_corners, dtype=np.float32).reshape((-1, 2))
         polygon = np.rint(points).astype(np.int32).reshape((-1, 1, 2))
         cv2.polylines(image, [polygon], True, green, 2, cv2.LINE_AA)
         min_x = int(np.floor(points[:, 0].min()))
         min_y = int(np.floor(points[:, 1].min()))
+        max_x = int(np.ceil(points[:, 0].max()))
         max_y = int(np.ceil(points[:, 1].max()))
+        marker_labels.append((target_id, points, min_x, min_y, max_x, max_y))
+        marker_items[target_id] = (tx, ty, tz)
+
+    rotating_centers = [points.mean(axis=0) for target_id, points, *_ in marker_labels if 1 <= target_id <= 5]
+    rotating_centroid = np.mean(rotating_centers, axis=0) if len(rotating_centers) >= 2 else None
+    for target_id, points, min_x, min_y, max_x, max_y in marker_labels:
         label = str(target_id)
-        (text_width, text_height), baseline = cv2.getTextSize(label, font, 0.45, 1)
-        box_width = text_width + 8
-        box_height = text_height + baseline + 6
-        box_x = min(max(0, min_x), max(0, width - box_width))
-        above_y = min_y - box_height - 3
-        box_y = above_y if above_y >= 0 else max_y + 3
-        box_y = min(max(0, box_y), max(0, height - box_height))
-        cv2.rectangle(image, (box_x, box_y), (box_x + box_width, box_y + box_height), dark, -1)
-        cv2.putText(image, label, (box_x + 4, box_y + text_height + 3), font, 0.45, green, 1, cv2.LINE_AA)
-        marker_items[int(target_id)] = (tx, ty, tz)
+        font_scale = 0.38
+        text_thickness = 1
+        (text_width, text_height), _baseline = cv2.getTextSize(label, font, font_scale, text_thickness)
+        marker_center = points.mean(axis=0)
+        if 1 <= target_id <= 5 and rotating_centroid is not None:
+            radial = marker_center - rotating_centroid
+            radial_length = float(np.linalg.norm(radial))
+            if radial_length > 1e-6:
+                radial *= 12.0 / radial_length
+            else:
+                radial = np.array([0.0, -12.0], dtype=np.float32)
+            label_center = marker_center + radial
+            text_x = int(round(float(label_center[0]) - text_width / 2.0))
+            text_y = int(round(float(label_center[1]) + text_height / 2.0))
+        else:
+            text_x = int(round((min_x + max_x - text_width) / 2.0))
+            text_y = min_y - 3
+            if text_y - text_height < 0:
+                text_y = max_y + 3 + text_height
+        text_x = min(max(0, text_x), max(0, width - text_width))
+        text_y = min(max(text_height, text_y), max(text_height, height - 1))
+        text_origin = (text_x, text_y)
+        cv2.putText(image, label, text_origin, font, font_scale, (0, 0, 0), 2, cv2.LINE_AA)
+        cv2.putText(image, label, text_origin, font, font_scale, green, text_thickness, cv2.LINE_AA)
     if draw_top_left_hud and marker_items:
         target_ids = set(marker_items)
         slot_ids = list(range(1, 6)) if target_ids.intersection(range(1, 6)) else []

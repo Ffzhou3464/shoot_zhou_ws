@@ -356,7 +356,7 @@ class ShootControlNode(Node):
                 if self.use_sim_time:
                     binary = cv2.threshold(gray, 180, 255, cv2.THRESH_BINARY)[1]
                 else:
-                    roi_y = int(height * 0.35)
+                    roi_y = int(height * 0.10)
                     roi = gray[roi_y:, :]
                     background = cv2.GaussianBlur(roi, (0, 0), 21)
                     normalized = cv2.divide(roi, cv2.max(background, 1), scale=255)
@@ -389,7 +389,10 @@ class ShootControlNode(Node):
                 self.cmd_vel_pub.publish(command)
             self._spin_once(.05)
         self._publish_stop()
-        self.get_logger().error("RESULT stage=clue_alignment status=TIMEOUT: complete clue board not visible")
+        if self.use_sim_time:
+            self.get_logger().error("RESULT stage=clue_alignment status=TIMEOUT: complete clue board not visible")
+        else:
+            self.get_logger().warning("RESULT stage=clue_alignment status=TIMEOUT: complete clue board not visible")
         return False
 
     def _align_to_target(self, target_id, allow_motion=True):
@@ -1988,9 +1991,12 @@ class ShootControlNode(Node):
             return False
         clue_x, clue_y, _ = self._field_pose(*clue)
         clue_error = math.hypot(clue_x - clue_pose[0], clue_y - clue_pose[1])
-        if clue_error > 0.15:
+        clue_tf_limit = 0.15 if self.use_sim_time else 0.25
+        if clue_error > clue_tf_limit:
             self.get_logger().error(
-                "Competition aborted: clue pose error {:.3f} m exceeds 0.15 m".format(clue_error)
+                "Competition aborted: clue pose error {:.3f} m exceeds {:.2f} m".format(
+                    clue_error, clue_tf_limit
+                )
             )
             return False
         self.get_logger().info(
@@ -2000,7 +2006,11 @@ class ShootControlNode(Node):
         )
 
         if not self.mock_clue and not self._align_clue_board():
-            return False
+            if self.use_sim_time:
+                return False
+            self.get_logger().warning(
+                "Clue-board alignment timed out; continuing with clue recognition"
+            )
 
         self._publish_stop()
         settle_started = self.get_clock().now()

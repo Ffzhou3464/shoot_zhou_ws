@@ -1,37 +1,35 @@
-# shoot_zhou_ws 项目协作说明
+# 项目协作说明
 
-## 项目概况
+本仓库以 ROS 2 Jazzy 为主，仿真工作区和实车部署代码位于 `ros2_ws/`。先看根目录 `README.md`、`REAL_CAR_DEPLOY.md` 与 `docs/PROJECT_STRUCTURE.md`；实车已验证数据和边界以 `docs/REAL_CAR_AUDIT_AND_FIXES.md` 为准。
 
-这是面向 abot 全向移动机器人竞赛的 ROS 1 Catkin 工作空间。源码包位于 `src/`，根目录包含比赛启动和运维脚本。
+## 实车运行入口
 
-## 目录与功能包
+- `docker/run_real_car.sh`：命令行运行建图、完整实车导航/视觉、单独射击器、IMU 校准或容器 shell。
+- `docker/aim_shoot_tune.sh`：专用调参容器与宿主机 GTK 3 原生瞄准调参窗口；快捷方式为 `~/Desktop/Abot瞄准调参.desktop`。
+- 运行时优先使用脚本现有的只读热挂载更新 Python、launch 和 YAML，无需重建镜像。改动 C++、构建产物或未挂载文件时，热挂载不能替代镜像构建。
+- `real_maps/car_env.sh`、现场地图和 IMU 标定属于车端数据；除非用户明确指定，不覆盖或重写已有文件。
 
-- `abot_base/`：底盘驱动与 bringup、IMU、机器人模型、雷达滤波；底盘射击串口设备使用 `/dev/shoot`。
-- `rplidar_ros/`：RPLIDAR 驱动。
-- `robot_slam/`：比赛主控、导航 launch、地图和本地 MP3 播报资源。
-- `abot_slam/`：通用建图与导航配置。
-- `abot_vlm/`：视觉大模型线索识别，包含火山方舟相关脚本。
-- `track_tag/`：AR 标签定位及相机标定。
-- `abot_find/`：基于 find_object_2d 的环形靶识别。
-- `abot_object_detect/`：通用视觉检测工具。
-- `robot_voice/`：讯飞语音识别及语音节点。
-- `TTS_audio/`：火山 TTS 服务包；比赛主控当前设置 `tts_fallback=false`，以本地 MP3 播报为主。
+## 硬件与仿真边界
 
-## 启动与台架测试
+- 未获明确要求，不启动底盘运动、雷达、Nav2 或发射器；日志、参数和文件检查优先使用只读方式。
+- 不修改宿主机 udev、apt、系统服务、PulseAudio 或其他设备配置。不要修改或提交 `real_maps/` 下既有地图和 IMU 标定。
+- `simulation_mode=true` / `use_sim_time=true` 路径须保持原行为；实车参数变更不得带入仿真默认值。
+- Docker 镜像不自动重建。容器中的旧镜像版本与宿主机热挂载源码要分开描述。
 
-- 比赛主入口：在小车 ROS 环境中运行 `./4-2026_shoot.sh`。该脚本启动 `robot_slam/clue_shoot_2026.launch`，再包含 `mult_goal_shoot_20206.launch` 并运行 `shoot_clue_mode.py`。
-- 射击台架测试：按需要运行 `python shoot_fire_test.py`；该脚本用于单独检查射击控制流程。
-- 同步到小车后需在 `~/shoot_zhou_ws` 下执行一次 `catkin_make`，再运行比赛入口。
+## 配置与凭据
 
-## 运行环境约束
+- 真实凭据只放在车端本地环境文件，不写入代码、文档、日志样例或提交。文档示例使用占位符；豆包模型名统一写 `Doubao-Seed-2.1-lite`。
+- 修改前确认工作区、分支和用户指定文件范围；保留未跟踪文件，除非用户明确要求检查并清理。
+- 文档必须标明历史测量的日期、配置和验证边界，不把一次采样表述为长期保证或当前实测。
 
-- ROS 1 常规节点使用 Python 2；保留其现有 `#!/usr/bin/env python2` shebang 和 Python 2 依赖。
-- `abot_vlm` 的视觉大模型脚本独立使用小车 Anaconda Python 3（`/home/abot/anaconda3/bin/python3`）。不要统一或改写这些脚本的 shebang、解释器版本和依赖。
-- 不要改动 `src/abot_vlm/scripts/API_KEY.py`、`API_KEY_DOUBAO.py` 与 `src/TTS_audio/scripts/TTS.py` 中的鉴权配置；修改相关功能前避免输出密钥值。
-- 不要擅自改动赛场点位坐标、瞄准/提前量参数、相机标定、地图图像/模板图和业务逻辑。本地备份提交仅保存在本机。
+## 校验、推送与车端同步
 
-## 后续事项
+- Python 修改后按影响范围运行 `py -3 -m py_compile`；Shell 修改后运行 `bash -n`；文档提交前运行 `git diff --check`。
+- 按用户要求仅暂时使用本机代理推送，不修改持久 Git 配置：
 
-- 若赛场、相机或机械结构变化，再按实测情况重新标定与调参；修改前保留现有标定和参数证据。
-- 上车后运行 `rospack find robot_localization` 确认已安装（未安装则 `sudo apt install ros-$ROS_DISTRO-robot-localization`），编译 `catkin_make` 后静止放置运行一次 `rosservice call /imu/calibrate_imu` 完成 60 秒实测标定。
-- 未来若接入私有远程仓库，先检查提交内容并对鉴权配置、日志和本地路径做脱敏审查；未经明确要求不配置 remote、不推送。
+  ```powershell
+  git -c http.proxy=http://127.0.0.1:10808 -c https.proxy=http://127.0.0.1:10808 push origin main
+  ```
+
+- 车端网络不可直连 GitHub 时，通过临时 Git bundle 和指定 SSH 密钥做快进同步；核对车端原 HEAD、工作区状态、校验结果，并在传输后删除临时 bundle。不要覆盖车端未提交改动。
+- 车端脚本经 SSH 标准输入 `bash -s` 执行，避免 Windows PowerShell 多层引号转义；只运行本次授权的命令。

@@ -39,7 +39,7 @@ export SHOOT_PULSE_MS=180
 - UVC 输出 640×480、MJPG、60 Hz。默认旋正 180° 并翻转 CameraInfo 光心；硬件锐度/对比度默认 3/32。Soft AE 以亮度 110 为目标，曝光上限 140，增益上限 75。
 - 实车 Alvar 5×5 检测先做 2× 放大解码；真实检出角点会生成局部灰度模板块，短暂漏检时在小范围内匹配接力。`ARUCO_LK_MAX_MISS=8` 在 60 Hz 下约覆盖 133 ms；匹配分数阈值为 0.72。画面 HUD 使用 ID 固定槽位显示检出与缺失状态。
 - 环形靶实车模板为 80×80 纯圆盘；模板命中后用同心椭圆层精修圆心，模板未命中时使用全帧同心椭圆检测回退。
-- 线索识别使用本地 ONNX 模型分类水果；数学题先由 RapidOCR 提取文字，再请求豆包文本 API，接口不可用时使用本地算术解析。按需在 `car_env.sh` 配置 `DOUBAO_API_KEY` 与 `DOUBAO_MODEL`（或 `DOUBAO_ENDPOINT_ID`）；真实凭据不写入仓库。
+- 线索识别使用本地 ONNX 模型分类水果；数学题先由 RapidOCR 提取文字，再请求豆包文本 API，接口不可用时使用本地算术解析。车端按需配置 `DOUBAO_API_KEY='<本地填写>'` 与 `DOUBAO_MODEL='Doubao-Seed-2.1-lite'`（也可按接口配置 `DOUBAO_ENDPOINT_ID`）；真实凭据不写入仓库。
 
 ## 原生桌面瞄准调参
 
@@ -47,7 +47,7 @@ export SHOOT_PULSE_MS=180
 
 ## 雷达与音频
 
-- RPLIDAR S2 优先使用 `/dev/rplidar`；未提供时按 `/dev/serial/by-id/` 选择设备。实车 `laser_yaw` 为 `+176.64°`（约 `3.08295` rad）；Nav2 前由 `scan_box_filter` 过滤指定扫描区域。
+- RPLIDAR S2 优先使用 `/dev/rplidar`；未提供时按 `/dev/serial/by-id/` 选择设备。车端记录的安装偏航校准参考为 `laser_yaw=+176.64°`（约 `3.08295` rad）；Nav2 前由 `scan_box_filter` 过滤指定扫描区域。当前 URDF `laser_joint` yaw 为 0°，launch 未声明 `laser_yaw` 参数；实际 TF 是否应用了该校准值需现场核对。
 - `run_real_car.sh` 在宿主机建立临时 `/tmp/shoot_audio_*` 请求/应答 FIFO，并挂载到容器。容器将音频文件相对路径写入请求 FIFO；宿主机校验路径后由 ffmpeg 播放，多个文件以单进程 concat 连播。宿主机有 `paplay` 时通过 WAV 管道播放并等待完整 drain；否则使用 ffmpeg PulseAudio 输出。脚本退出时清理 FIFO 和桥接进程。
 
 ## 部署与现场流程

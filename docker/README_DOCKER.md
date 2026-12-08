@@ -1,84 +1,64 @@
-# ROS 2 Jazzy 实车镜像
+# ROS 2 Jazzy Docker 实车运行
 
-目标架构为 `linux/amd64`，基础镜像使用 `ros:jazzy-ros-base`。注意：当前 ROS apt 仓库的 `ros-jazzy-nav2-bringup` 硬依赖 `ros-jazzy-ros-gz-sim` 与 Gazebo Sim vendor 包，因此当前依赖清单无法保证镜像完全不含 Gazebo 组件。Docker 可用的 amd64 构建机上，在仓库根目录执行：
+本仓库使用离线镜像 `shoot_zhou_real:jazzy`。首次准备镜像的构建说明见 `docker/Dockerfile.real`；正常源码迭代优先使用下述只读热挂载，无需重建镜像。实车环境变量和现场流程见 [`REAL_CAR_DEPLOY.md`](../REAL_CAR_DEPLOY.md)，已测数据与验证边界见 [`docs/REAL_CAR_AUDIT_AND_FIXES.md`](../docs/REAL_CAR_AUDIT_AND_FIXES.md)。
 
-仓库快速上手见 [根 README](../README.md)，完整目录导航见 [项目结构文档](../docs/PROJECT_STRUCTURE.md)。Docker 相关文件包括 `docker/Dockerfile.real`、`docker/run_real_car.sh`、`docker/entrypoint.sh`、`docker/99-shoot-car.rules` 与本说明。
+## 运行入口
 
 ```bash
-docker build --platform=linux/amd64 -f docker/Dockerfile.real -t shoot_zhou_real:jazzy .
-docker save shoot_zhou_real:jazzy | gzip > shoot_zhou_real_jazzy.tar.gz
+./docker/run_real_car.sh shell   # 进入镜像 shell
+./docker/run_real_car.sh slam    # 在线建图
+./docker/run_real_car.sh start   # 完整实车流程：硬件、感知、Nav2+MPPI 与比赛控制
+./docker/run_real_car.sh shoot   # 射击器测试入口，同时提供相机/视觉与遥测
+./docker/run_real_car.sh imu-cal # IMU 静止校准
+./docker/aim_shoot_tune.sh       # 专用相机、目标检测与原生 GTK 3 调参窗口
 ```
 
-将 `shoot_zhou_real_jazzy.tar.gz` 复制到实车主机后导入：
+完整实车导航默认 `fast_omni_executor:=false`，由 Nav2+MPPI 控制。`slam` 启动在线 `slam_toolbox` 建图，不启动 Nav2 规划/控制。调参快捷方式为 `~/Desktop/Abot瞄准调参.desktop`；`aim_shoot_tuner.py` 的容器节点与宿主机 GTK 窗口分属 `--mode node` 和 `--mode host-ui`。
+
+## 当前实车基线
+
+| 子系统 | 当前默认行为 |
+|---|---|
+| 雷达 | RPLIDAR S2；脚本优先使用 `/dev/rplidar`，否则按 `/dev/serial/by-id/` 自动解析设备；DenseBoost、10 Hz。车端记录的安装偏航校准参考为 `laser_yaw=+176.64°`；`scan_box_filter` 在 `/scan_raw` 到 `/scan` 之间裁剪车体区域。 |
+| 相机 | Orbbec 第一代 Gemini 以 UVC 接入，`opencv_uvc`、640×480 MJPG、60 Hz；默认旋转 180° 并同步翻转 CameraInfo 光心；硬件 sharpness=3、contrast=32（设备支持控件时设置）。Soft AE 目标亮度 110，优先曝光至 70 后调增益，曝光硬上限 140、增益上限 75。 |
+| AR 目标 | 实车 tag 边长 0.05 m，`alvar_5x5`；2× 放大解码，局部模板块可接力最多 8 帧（`ARUCO_LK_MAX_MISS`），HUD 使用固定 ID 槽位。仿真仍使用原 `aruco_4x4` 路径。 |
+| 环形靶 | 实车使用从 `templates/52.png` 截取的 80×80 纯圆盘；模板中心由同心椭圆层精修，模板未命中时以整帧同心椭圆检测回退。 |
+| 线索识别 | 本地 ONNX 识别水果；RapidOCR 提取数学题文字后优先请求豆包文本 API，未配置或请求失败时使用本地算术解析。模型名为 `Doubao-Seed-2.1-lite`。 |
+| 音频 | 容器经临时请求/应答 FIFO 将相对 MP3 路径交给宿主机；宿主机校验路径后由 ffmpeg 播放，多个文件单进程 concat。检测到 paplay 时通过 WAV 管道并等待播放完成，否则走 ffmpeg PulseAudio 输出；退出时清理临时 FIFO 与桥接进程。 |
+
+更多实车默认参数（`FIXED_TARGET_DISTANCE=1.35`、`TARGET_RATE=120.0`、准星、脉冲等）以 `REAL_CAR_DEPLOY.md` 表格为准。真实 API 凭据只配置在车端 `real_maps/car_env.sh`；不要写入仓库。示例只使用占位符：
 
 ```bash
-docker load -i shoot_zhou_real_jazzy.tar.gz
-mkdir -p real_maps
+export DOUBAO_API_KEY='<在车端本地填写>'
+export DOUBAO_MODEL='Doubao-Seed-2.1-lite'
 ```
 
-IMU 首次启动会在底盘静止、水平放置时自动进行 60 秒校准并持久化到 `./real_maps/imu_calibration.yaml`；后续启动读取该文件。需要重新校准时运行 `./docker/run_real_car.sh imu-cal`。各模块日志分别写到 `./real_logs/{hardware,nav,vision,control,bridge}.log`。
+雷达角度值是现场参考而非当前仓库 launch 参数：URDF `laser_joint` yaw 仍为 0°，`real_car.launch.py` 没有 `laser_yaw` 参数。需现场核实该角度是否已通过实际 TF/设备配置施加，避免只更新文档值。
 
-默认相机为 Orbbec `640x480 @ 60fps`（`CAMERA_BACKEND=orbbec`、`ORBBEC_LAUNCH_FILE=gemini2.launch.py`），视觉处理率为 60 Hz。目标检测与线索识别节点订阅 CameraInfo，对非零畸变图像实时去畸变；仿真模式保持原始图像路径。当前实车未插入奥比中光，实际帧率与 CameraInfo 待现场确认。V4L2 可通过 `CAMERA_BACKEND=v4l2` 选择；该镜像对 MJPG 的既有兼容限制仍适用。需要检查或调整 V4L2 USB 相机时：
+## `run_real_car.sh` 热挂载
+
+默认 `SHOOT_MOUNT_SRC=1` 时，脚本将下列仓库源文件以 `:ro` 覆盖镜像安装位置；文件不存在时跳过：
+
+- `shoot_bringup/config/`：`nav2_params_real.yaml`、`real_waypoints.yaml`、`slam_toolbox.yaml`、`real_car.rviz`
+- `shoot_bringup/launch/real_car.launch.py`、`shoot_bringup/scripts/scan_box_filter.py`
+- `abot_model/urdf/abot_model.urdf`
+- `abot_driver_ros2/config/driver.yaml`、`hardware_ekf.yaml`
+- `abot_driver_ros2/launch/hardware.launch.py`、`rplidar_ros2_template.launch.py`
+- `shoot_control_ros2/shoot_control_ros2/competition_node.py`、`shoot_control_ros2/scripts/aim_shoot_tuner.py`（挂载至 `/tmp`，仅供调参入口使用）、`shoot_control_ros2/launch/shoot_control.launch.py`
+- `shoot_vision_ros2/scripts/opencv_uvc_camera_node.py`、`target_detector_node.py`、`clue_detection_node.py`
+- `shoot_vision_ros2/config/camera_calibration.yaml`
+
+设置 `SHOOT_MOUNT_SRC=0` 可关闭以上覆盖。调参入口还只读挂载 `shoot_vision_ros2/scripts/illumination.py`，并使用 `real_maps/car_env.sh` 作为本地运行配置。普通运行流程不调用 `/tmp/aim_shoot_tuner.py`。C++ 源文件、构建清单和未挂载资源不会因上述 Python/launch/YAML 热挂载而更新。
+
+## 部署与诊断
 
 ```bash
+docker image inspect shoot_zhou_real:jazzy
 ./docker/run_real_car.sh shell
 v4l2-ctl -d /dev/video0 --list-formats-ext
 v4l2-ctl -d /dev/video0 --list-ctrls
-v4l2-ctl -d /dev/video0 --set-fmt-video=width=640,height=480,pixelformat=YUYV
-exit
 ```
 
-上述 `v4l2-ctl` 格式与曝光设置仅在 `CAMERA_BACKEND=v4l2` 且 `CAMERA_APPLY_V4L2=1` 时由启动脚本应用；`docker/run_real_car.sh` 会先读取 `--list-ctrls`，兼容 `auto_exposure` / `exposure_auto`、`exposure_time_absolute` / `exposure_absolute` 两组名称。默认相机后端为 Orbbec（`CAMERA_BACKEND=orbbec`、`ORBBEC_LAUNCH_FILE=gemini2.launch.py`、`CAMERA_FPS=60`）；V4L2 作为备选可设置 `CAMERA_BACKEND=v4l2`、`CAMERA_PIXEL_FORMAT=YUYV`。控件不支持或设置失败时启动脚本会记录 `WARNING` 并继续启动视觉节点。实车地图默认保存并读取 `./real_maps/field_map.yaml`（配套 `field_map.pgm`），并确认雷达软链接 `/dev/rplidar`、底盘 `/dev/abot` 和射击器 `/dev/shoot` 存在且容器映射可见。
+相机实际可用格式/控件依设备而定；启动时读取控件并仅在存在时应用可选硬件参数。当前默认摄像头为 UVC MJPG；除非用户明确要求，不安装宿主机驱动或修改 udev/系统配置。
 
-完整实车入口会在同一容器中启动底盘/IMU/EKF、A1 雷达、相机（默认 Orbbec 640×480@60fps；V4L2 可选）、Nav2、默认 60Hz 的视觉目标检测以及 `8766` 遥测桥；等待 `/bt_navigator` 进入 active 后，前台启动比赛控制并停在“输入 1 起跑”。在仓库根目录运行：
-
-```bash
-./docker/run_real_car.sh start
-```
-
-## 实车命令行运行与 RViz2
-
-实车仅通过命令行脚本启动各模式：
-
-```bash
-./docker/run_real_car.sh slam      # 在线建图；交互终端中自动启用键盘遥控
-./docker/run_real_car.sh start     # 完整实车流程
-./docker/run_real_car.sh shoot     # 射击驱动测试
-./docker/run_real_car.sh imu-cal   # IMU 静止校准
-```
-
-无需重建镜像即可覆盖实车仓库中的 YAML、Launch 和指定 Python 核心文件：脚本默认只读挂载这些源文件到镜像安装路径，源文件缺失时跳过；设置 `SHOOT_MOUNT_SRC=0` 可关闭覆盖。可选的 `real_maps/car_env.sh` 会在脚本启动时自动 source，可用 `export NAME=value` 固定 `SHOOT_PULSE_MS`、`TAG_SIZE`、`SHOOT_CONTROL_ARGS` 等现场参数；修改后重新运行对应子命令即可生效。
-
-运行 `./docker/run_real_car.sh slam` 即可启动建图流程；等待 `/slam_toolbox` active 后，有 `DISPLAY` 时自动启动容器内 RViz2，交互终端中以前台启动 `teleop_twist_keyboard`。退出键盘遥控或按 Ctrl+C 后会进入 cleanup，保存 `field_map.yaml` 与 `field_map.pgm` 并停止后台进程。宿主机同时存在 `DISPLAY` 和 `/tmp/.X11-unix` 时，脚本会尝试 `xhost +local:docker` 并向容器透传显示变量和 socket。主容器运行后，也可在另一终端检查并运行 RViz2：
-
-```bash
-docker exec -it shoot_zhou_real_active bash -lc 'command -v rviz2 || echo NO_RVIZ2'
-docker exec -it shoot_zhou_real_active bash -lc 'rviz2'
-```
-
-若检查为 `NO_RVIZ2`，当前镜像没有 RViz2 可执行文件；本说明不要求在实车宿主机安装桌面依赖。地图和 IMU 标定保存在 `real_maps/`，日志保存在 `real_logs/`。
-
-FastDDS 配置 `ros2_ws/src/shoot_bringup/config/fastdds_local_shm.xml` 将 UDP 接口白名单限制到 `127.0.0.1`，节点间通信使用本机共享内存；此配置不用于跨主机 ROS 2 DDS 通信。`slam` 模式直接启动 `slam_toolbox/launch/online_async_launch.py`，不启动 Nav2 规划与控制器。
-
-`docker/99-shoot-car.rules` 是设备 udev 规则文件，安装或修改规则需要管理员权限。
-
-开始在线建图并在按 Ctrl+C 时保存或覆盖为 `real_maps/field_map.yaml` 与 `real_maps/field_map.pgm`：
-
-```bash
-./docker/run_real_car.sh slam
-```
-
-停止建图时地图保存到 `./real_maps/field_map.yaml` 与 `field_map.pgm`。
-
-`start` 和单独导航 `nav` 会自动加载 `./real_maps/field_map.yaml`；地图尚未生成时会提示并使用包内默认地图。单独测试射击器时不启动底盘、雷达或 Nav2，但会自动拉起相机、视觉目标检测和 `8766` 遥测桥（便于同步核对准星和 ArUco 测距）；发射器默认串口为 `/dev/shoot`、波特率为 `9600`，可按位置参数覆盖：
-
-```bash
-./docker/run_real_car.sh shoot
-./docker/run_real_car.sh shoot /dev/ttyUSB1 9600
-```
-
-驱动就绪后按回车或输入 `1` 发射一发，输入 `q` 退出并清理驱动。
-
-仿真一键入口也在仓库根目录：`./run_sim.sh` 无头运行，`./run_sim.sh gui` 显示 Gazebo；Nav2 就绪后均以前台控制节点等待输入 `1`，Ctrl+C 会结束整套启动进程。
-
-单独调试仍可使用 `./docker/run_real_car.sh nav`、`lidar`、`control` 或 `shell`。Docker 容器使用 host 网络/IPC、设备映射和 `--privileged`；`start`、`slam`、`nav` 的额外 launch 参数可追加在子命令后。
+在线建图在 Ctrl+C 时保存 `real_maps/field_map.yaml` 与配套图像；IMU 校准写入 `real_maps/imu_calibration.yaml`。这些是现场数据文件，运行前确认其用途；常规代码同步不覆盖它们。容器网络/设备/显示透传细节以及实车检查项见 `REAL_CAR_DEPLOY.md`。

@@ -15,8 +15,10 @@ shoot_zhou_ws/
 ├── docs/
 │   ├── PROJECT_STRUCTURE.md
 │   ├── SIMULATION_JAZZY.md
+│   ├── REAL_CAR_AUDIT_AND_FIXES.md
 │   └── reports/
 │       ├── OVERNIGHT_REPORT.md
+│       ├── REAL_CAR_HISTORICAL_MEASUREMENTS.md
 │       ├── overnight_comparison.png
 │       └── overnight_stability.png
 ├── docker/
@@ -57,14 +59,15 @@ shoot_zhou_ws/
 
 ## Docker 文件职责与实车导入
 
-- `docker/Dockerfile.real`：目标平台 `linux/amd64`；安装 ROS Jazzy 导航、驱动、视觉依赖，优先安装 apt 的 `ros-jazzy-rplidar-ros`（ROS 包名 `rplidar_ros`），若不可用则构建 Slamtec 官方 `sllidar_ros2`；复制 `ros2_ws/src` 并执行非软链全量 `colcon build`，预缓存 RapidOCR 模型。
+- `docker/Dockerfile.real`：目标平台 `linux/amd64`；安装 ROS Jazzy 导航、相机和视觉依赖；从仓库内 vendored 的 `ros2_ws/src/rplidar_ros` 构建 S2 驱动；复制 `ros2_ws/src` 并执行全量 `colcon build`，验证并预热 RapidOCR 模型。
 - `docker/entrypoint.sh`：source ROS Jazzy 与 overlay，并设置 `FASTRTPS_DEFAULT_PROFILES_FILE`。
-- `docker/run_real_car.sh`：host 网络/IPC、设备访问、地图和日志挂载；支持 `shell`、`slam`、`start`、`shoot`、`imu-cal` 等子命令。选定源码、launch 与 YAML 以只读热挂载覆盖，无需重建镜像；UVC 默认 640×480 MJPG/60 Hz、旋转 180°，锐度/对比度为 3/32，Soft AE 目标亮度 110、曝光上限 140；实车码边长 0.05 m、字典 `alvar_5x5`、固定相机靶距 1.35 m、检测频率参数 120 Hz。实车完整导航流程默认 Nav2+MPPI，`fast_omni_executor:=false`；日志按模块存于 `real_logs/`。
+- `docker/run_real_car.sh`：host 网络/IPC、设备访问、地图和日志挂载；支持 `shell`、`slam`、`start`、`shoot`、`imu-cal` 等子命令。选定源码、launch 与 YAML 以只读热挂载覆盖，无需重建镜像；UVC 默认 640×480 MJPG/60 Hz、旋转 180°，锐度/对比度为 3/32，Soft AE 目标亮度 110、曝光上限 140；实车码边长 0.05 m、字典 `alvar_5x5`、固定相机靶距 1.35 m、检测处理率参数 120 Hz。实车完整导航流程默认 Nav2+MPPI，`fast_omni_executor:=false`；日志按模块存于 `real_logs/`。
 - `docker/aim_shoot_tune.sh`：以热挂载启动实车相机、目标检测和调参节点，再打开宿主机 GTK 3 瞄准调参窗口；快捷方式为 `~/Desktop/Abot瞄准调参.desktop`。
 - `shoot_control_ros2/scripts/aim_shoot_tuner.py`：`--mode node` 负责容器内 ROS 2 参数、遥测和预览传输，`--mode host-ui` 负责宿主机 GTK 3 控制台及准星/射击参数调整。
 - `shoot_bringup/scripts/web_telemetry_bridge.py`：8766 端口提供地图、扫描、路径、TF 位姿 JSON 和优先目标检测图像的 MJPEG 遥测流。
 - `run_sim.sh`：本地一键仿真，默认无头，传入 `gui` 显示 Gazebo；等待 Nav2 active 后前台等待比赛输入，Ctrl+C 清理启动进程。
-- `docker/README_DOCKER.md`：镜像构建、相机参数、命令行子命令及容器内 RViz2 的 X11 透传说明。
+- `docker/README_DOCKER.md`：当前实车架构、热挂载文件清单和 Docker 运行入口。
+- `docs/REAL_CAR_AUDIT_AND_FIXES.md`：提交 `89d52f0` 的实车基线、带条件的历史测量与赛前检查项；历史数据不等同当前实时状态。
 
 离线镜像包导入与运行（假设仓库和镜像包已复制到实车主机）：
 

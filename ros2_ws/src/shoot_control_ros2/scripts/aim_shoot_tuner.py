@@ -141,12 +141,13 @@ def run_ros_node(port):
             self.detections_wall = 0.0
             self.marker_velocities = {}
             self.marker_history = {}
-            self.rotating_angle_history = deque(maxlen=15)
+            self.rotating_angle_history = deque(maxlen=40)
             self.rotating_angle_raw = None
             self.rotating_angle_unwrapped = None
             self.rotating_angle_stamp = 0.0
             self.rotating_status = None
             self.rotating_omega = 0.0
+            self.rotating_fit_smooth = None
             self.locked_rotating_side = None
             self.odom_pose = None
             self.odom_wall = 0.0
@@ -184,6 +185,7 @@ def run_ros_node(port):
             self.auto_mode = ""
             self.auto_phase = ""
             self.auto_settled_since = None
+            self.auto_ready_count = 0
             self.jog_direction = ""
             self.auto_start_pose = None
             self.auto_started = 0.0
@@ -346,15 +348,24 @@ def run_ros_node(port):
                 position = marker.pose.position
                 pose = (float(position.x), float(position.y), float(position.z))
                 current[target_id] = pose
-                previous = self.marker_history.get(target_id)
-                if previous is not None:
-                    dt = now - previous[0]
-                    if 0.01 <= dt <= 0.5:
-                        velocities[target_id] = (
-                            (pose[0] - previous[1][0]) / dt,
-                            (pose[1] - previous[1][1]) / dt,
-                        )
-                self.marker_history[target_id] = (now, pose)
+                history = self.marker_history.get(target_id)
+                if history is None:
+                    history = deque(maxlen=20)
+                    self.marker_history[target_id] = history
+                history.append((now, pose[0], pose[1], pose[2]))
+                slopes_x = []
+                slopes_y = []
+                samples = list(history)
+                for index, first in enumerate(samples):
+                    for second in samples[index + 1:]:
+                        dt = second[0] - first[0]
+                        if 0.08 <= dt <= 0.60:
+                            slopes_x.append((second[1] - first[1]) / dt)
+                            slopes_y.append((second[2] - first[2]) / dt)
+                velocities[target_id] = (
+                    median(slopes_x) if slopes_x else 0.0,
+                    median(slopes_y) if slopes_y else 0.0,
+                )
             self.markers = current
             self.marker_velocities = velocities
             self.detections_wall = now
@@ -552,6 +563,17 @@ def run_ros_node(port):
             scale = max(0.4, min(1.5, math.hypot(cosine_sum, sine_sum) / local_norm2))
             hub_x = mean_observed_x - cosine * (scale * mean_local_x) + sine * (scale * mean_local_y)
             hub_y = mean_observed_y - sine * (scale * mean_local_x) - cosine * (scale * mean_local_y)
+            if self.rotating_fit_smooth is None:
+                self.rotating_fit_smooth = (hub_x, hub_y, scale)
+            else:
+                alpha = 0.25
+                old_x, old_y, old_scale = self.rotating_fit_smooth
+                self.rotating_fit_smooth = (
+                    old_x + alpha * (hub_x - old_x),
+                    old_y + alpha * (hub_y - old_y),
+                    old_scale + alpha * (scale - old_scale),
+                )
+            hub_x, hub_y, scale = self.rotating_fit_smooth
             median_z = median(item[3][2] for item in visible)
             hub = (hub_x, hub_y, median_z)
             frame_stamp = self.detections_wall
@@ -609,6 +631,7 @@ def run_ros_node(port):
             self.rotating_angle_stamp = 0.0
             self.rotating_status = None
             self.rotating_omega = 0.0
+            self.rotating_fit_smooth = None
 
         @staticmethod
         def _wrap_angle(angle):
@@ -617,12 +640,17 @@ def run_ros_node(port):
         @staticmethod
         def _robust_scalar_velocity(history):
             values = list(history)
-            slopes = []
+            preferred = []
+            fallback = []
             for index, first in enumerate(values):
                 for second in values[index + 1:]:
                     elapsed = second[0] - first[0]
                     if elapsed > 1e-6:
-                        slopes.append((second[1] - first[1]) / elapsed)
+                        slope = (second[1] - first[1]) / elapsed
+                        fallback.append(slope)
+                        if 0.08 <= elapsed <= 0.80:
+                            preferred.append(slope)
+            slopes = preferred if preferred else fallback
             return median(slopes) if slopes else 0.0
 
         def _current_metrics(self):
@@ -634,6 +662,7 @@ def run_ros_node(port):
             if pose is None:
                 return None
             dx, dy, distance, source = pose
+            age = max(0.0, min(0.15, time.monotonic() - self.detections_wall))
             rotating = (
                 self._infer_rotating_target(self.target_id)
                 if self.kind == "rotating" else None
@@ -644,7 +673,7 @@ def run_ros_node(port):
                 source = "hub"
                 predict_sec = max(
                     0.0,
-                    marker[2] / self.projectile_speed + self.rotating_lead / 1000.0,
+                    age + marker[2] / self.projectile_speed + self.rotating_lead / 1000.0,
                 )
                 predicted_angle = rotating["angle"] + rotating["omega"] * predict_sec
                 local_x, local_y = ROTATING_TAG_LAYOUT[self.target_id]
@@ -667,7 +696,10 @@ def run_ros_node(port):
                 vx, vy = self.marker_velocities.get(self.target_id, (0.0, 0.0))
                 lead_ms = self.rotating_lead if self.kind == "rotating" else self.moving_lead
                 if marker is not None:
-                    predict_sec = max(0.0, marker[2] / self.projectile_speed + lead_ms / 1000.0)
+                    predict_sec = max(
+                        0.0,
+                        age + marker[2] / self.projectile_speed + lead_ms / 1000.0,
+                    )
                     pred_x = marker[0] + vx * predict_sec
                     pred_y = marker[1] + vy * predict_sec
                 else:
@@ -721,6 +753,7 @@ def run_ros_node(port):
             self.auto_mode = ""
             self.auto_phase = ""
             self.auto_settled_since = None
+            self.auto_ready_count = 0
 
         def _begin_auto(self, mode):
             self._clear_auto()
@@ -954,17 +987,31 @@ def run_ros_node(port):
                 elif self.auto_phase == "waiting_window":
                     self._publish_stop()
                     stopped = self.odom_speed <= 0.015 and self.odom_wz <= 0.025
-                    if stopped:
+                    target_ready = metrics is not None and metrics[6]
+                    if self.kind == "rotating":
+                        history = self.rotating_angle_history
+                        history_ready = (
+                            len(history) >= 8
+                            and history[-1][0] - history[0][0] >= 0.20
+                        )
+                        target_ready = target_ready and metrics[7] == "hub" and history_ready
+                    elif self.kind == "moving":
+                        history = self.marker_history.get(self.target_id, ())
+                        history_ready = (
+                            len(history) >= 6
+                            and history[-1][0] - history[0][0] >= 0.20
+                        )
+                        target_ready = target_ready and history_ready
+                    if stopped and target_ready:
                         if self.auto_settled_since is None:
                             self.auto_settled_since = now
-                        target_ready = metrics is not None and metrics[6]
-                        if self.kind == "rotating":
-                            target_ready = target_ready and metrics[7] == "hub"
-                        if now - self.auto_settled_since >= 0.20 and target_ready:
+                        self.auto_ready_count += 1
+                        if now - self.auto_settled_since >= 0.20 and self.auto_ready_count >= 2:
                             if self._fire_once():
                                 self._clear_auto()
                     else:
                         self.auto_settled_since = None
+                        self.auto_ready_count = 0
                     if metrics is None or (
                         self.kind == "rotating" and metrics[7] != "hub"
                     ):

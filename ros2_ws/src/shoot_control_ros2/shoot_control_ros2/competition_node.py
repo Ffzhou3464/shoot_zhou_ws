@@ -241,7 +241,7 @@ class ShootControlNode(Node):
         self.latest_rotating_codes_wall = None
         self.create_subscription(MarkerArray, "/target/detections", self._target_callback, 10)
         self.rotating_history = deque(maxlen=8)
-        self.rotating_angle_history = deque(maxlen=8)
+        self.rotating_angle_history = deque(maxlen=40)
         self.rotating_history_source = None
         self.rotating_angle_raw = None
         self.rotating_angle_unwrapped = None
@@ -700,15 +700,24 @@ class ShootControlNode(Node):
     @staticmethod
     def _regression_velocity(history):
         values = list(history)
-        slopes_x = []
-        slopes_y = []
+        preferred_x = []
+        preferred_y = []
+        fallback_x = []
+        fallback_y = []
         for index, first in enumerate(values):
             for second in values[index + 1:]:
                 elapsed = second[0] - first[0]
                 if elapsed <= 1e-6:
                     continue
-                slopes_x.append((second[1] - first[1]) / elapsed)
-                slopes_y.append((second[2] - first[2]) / elapsed)
+                slope_x = (second[1] - first[1]) / elapsed
+                slope_y = (second[2] - first[2]) / elapsed
+                fallback_x.append(slope_x)
+                fallback_y.append(slope_y)
+                if elapsed >= 0.08:
+                    preferred_x.append(slope_x)
+                    preferred_y.append(slope_y)
+        slopes_x = preferred_x if preferred_x else fallback_x
+        slopes_y = preferred_y if preferred_y else fallback_y
         if not slopes_x:
             return 0.0, 0.0
         return median(slopes_x), median(slopes_y)
@@ -730,12 +739,17 @@ class ShootControlNode(Node):
     @staticmethod
     def _robust_scalar_velocity(history):
         values = list(history)
-        slopes = []
+        preferred = []
+        fallback = []
         for index, first in enumerate(values):
             for second in values[index + 1:]:
                 elapsed = second[0] - first[0]
                 if elapsed > 1e-6:
-                    slopes.append((second[1] - first[1]) / elapsed)
+                    slope = (second[1] - first[1]) / elapsed
+                    fallback.append(slope)
+                    if elapsed >= 0.08:
+                        preferred.append(slope)
+        slopes = preferred if preferred else fallback
         return median(slopes) if slopes else 0.0
     def _settle_robot(self, label, timeout_sec=2.0):
         self._publish_stop()
@@ -1185,17 +1199,29 @@ class ShootControlNode(Node):
                             if self.use_sim_time else 0.025
                         )
                         fire_tolerance = ROTATING_X_TOLERANCE if self.use_sim_time else 0.018
+                        angle_history_ready = (
+                            self.use_sim_time
+                            or (
+                                source == "fit"
+                                and len(self.rotating_angle_history) >= 8
+                                and self.rotating_angle_history[-1][0]
+                                - self.rotating_angle_history[0][0] >= 0.20
+                            )
+                        )
                         x_confirm = abs(predicted_x - ROTATING_X_AIM) <= confirm_tolerance
                         x_fire = abs(predicted_x - ROTATING_X_AIM) <= fire_tolerance
                         y_ok = (
                             not self.rotating_use_y
                             or self.rotating_y_low <= predicted_y <= self.rotating_y_high
                         )
-                        if x_confirm and y_ok:
+                        if x_confirm and y_ok and angle_history_ready:
                             if stamp_ns != last_stamp:
                                 stable += 1
                                 last_stamp = stamp_ns
-                            if stable >= self.rotating_stable_frames and x_fire:
+                            stable_required = (
+                                self.rotating_stable_frames if self.use_sim_time else 2
+                            )
+                            if stable >= stable_required and x_fire:
                                 if not self._robot_is_stopped():
                                     stable = 0
                                     last_stamp = stamp_ns

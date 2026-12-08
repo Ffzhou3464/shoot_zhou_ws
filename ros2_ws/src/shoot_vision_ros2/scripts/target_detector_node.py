@@ -538,9 +538,14 @@ class TargetDetector(Node):
             y0 = max(0, int(np.floor(points[:, 1].min())) - 3)
             x1 = min(width, int(np.ceil(points[:, 0].max())) + 4)
             y1 = min(height, int(np.ceil(points[:, 1].max())) + 4)
+            if x1 - x0 < 10:
+                x0 = max(0, min(x0, width - 10))
+                x1 = x0 + 10
+            if y1 - y0 < 10:
+                y0 = max(0, min(y0, height - 10))
+                y1 = y0 + 10
             patch = gray[y0:y1, x0:x1].copy()
-            if patch.shape[0] >= 10 and patch.shape[1] >= 10:
-                next_tracked[target_id] = (points, patch, (x0, y0), 0)
+            next_tracked[target_id] = (points, patch, (x0, y0), 0)
 
         elapsed = now_wall - self._prev_gray_wall
         if (

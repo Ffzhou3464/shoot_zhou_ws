@@ -196,9 +196,11 @@ def run_ros_node(port):
                     fit = None
                 if fit is not None:
                     hub_x, hub_y, z = fit["hub"]
+                    aim_u = self.aim_x if self.aim_x > 0.0 else self.cx
+                    aim_v = self.aim_y if self.aim_y > 0.0 else self.cy
                     center = (
-                        int(round(self.cx + self.fx * hub_x / z)),
-                        int(round(self.cy + self.fy * hub_y / z)),
+                        int(round(aim_u + self.fx * hub_x / z)),
+                        int(round(aim_v + self.fy * hub_y / z)),
                     )
                     radius = int(round(
                         0.5 * (self.fx + self.fy) * 0.15 * fit["scale"] / z
@@ -213,13 +215,14 @@ def run_ros_node(port):
                         "HUB  omega={:+.3f}  R x {:.3f}".format(
                             fit["omega"], fit["scale"]
                         ),
-                        (8, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.55, cyan, 1, cv2.LINE_AA,
+                        (8, frame.shape[0] - 12), cv2.FONT_HERSHEY_SIMPLEX,
+                        0.55, cyan, 1, cv2.LINE_AA,
                     )
                     predicted = fit.get("predicted_pose")
                     if predicted is not None and predicted[2] > 0.1:
                         point = (
-                            int(round(self.cx + self.fx * predicted[0] / predicted[2])),
-                            int(round(self.cy + self.fy * predicted[1] / predicted[2])),
+                            int(round(aim_u + self.fx * predicted[0] / predicted[2])),
+                            int(round(aim_v + self.fy * predicted[1] / predicted[2])),
                         )
                         color = (0, 255, 0) if fit.get("ready") else (0, 165, 255)
                         cv2.circle(frame, point, 7, color, 2, cv2.LINE_AA)

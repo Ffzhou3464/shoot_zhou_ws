@@ -159,11 +159,21 @@ def run_ros_node(port):
             self.last_preview_sent_wall = 0.0
             self.last_state_sent_wall = 0.0
             self.fx, self.fy = 671.38664, 668.23485
-            self.aim_x = float(os.environ.get("AIM_PIXEL_X", "0") or 0.0)
-            self.aim_y = float(os.environ.get("AIM_PIXEL_Y", "0") or 0.0)
             self.cx, self.cy = 332.71825, 274.53603
             self.distance = float(os.environ.get("FIXED_TARGET_DISTANCE", "1.35") or 1.35)
             self.kind, self.target_id = "ring", 0
+            fallback_x = (os.environ.get("AIM_PIXEL_X", "") or "").strip()
+            fallback_y = (os.environ.get("AIM_PIXEL_Y", "") or "").strip()
+            self.aim_centers = {}
+            for kind in ("ring", "rotating", "moving"):
+                kind_name = kind.upper()
+                raw_x = (os.environ.get("{}_AIM_PIXEL_X".format(kind_name), "") or "").strip()
+                raw_y = (os.environ.get("{}_AIM_PIXEL_Y".format(kind_name), "") or "").strip()
+                self.aim_centers[kind] = [
+                    float(raw_x or fallback_x or 0.0),
+                    float(raw_y or fallback_y or 0.0),
+                ]
+            self.aim_x, self.aim_y = self.aim_centers[self.kind]
             self.rotating_lead = 0.0
             self.moving_lead = 0.0
             self.rotating_y_low = -0.04
@@ -273,8 +283,7 @@ def run_ros_node(port):
                     fit = None
                 if fit is not None:
                     hub_x, hub_y, z = fit["hub"]
-                    aim_u = self.aim_x if self.aim_x > 0.0 else self.cx
-                    aim_v = self.aim_y if self.aim_y > 0.0 else self.cy
+                    aim_u, aim_v = self._active_aim_center()
                     center = (
                         int(round(aim_u + self.fx * hub_x / z)),
                         int(round(aim_v + self.fy * hub_y / z)),
@@ -435,6 +444,24 @@ def run_ros_node(port):
 
             future.add_done_callback(completed)
             return True
+
+        def _active_aim_center(self):
+            center = self.aim_centers[self.kind]
+            return (
+                center[0] if center[0] > 0.0 else self.cx,
+                center[1] if center[1] > 0.0 else self.cy,
+            )
+
+        def _set_active_aim(self, aim_x, aim_y):
+            center = self.aim_centers[self.kind]
+            center[0], center[1] = float(aim_x), float(aim_y)
+            self.aim_x, self.aim_y = center
+            return self._set_detector_parameters(
+                **{
+                    "{}_aim_pixel_x".format(self.kind): center[0],
+                    "{}_aim_pixel_y".format(self.kind): center[1],
+                }
+            )
 
         def _selected_pose(self):
             if self.kind == "rotating":
@@ -719,8 +746,7 @@ def run_ros_node(port):
             op = fields[0]
             try:
                 if op == "click" and len(fields) == 3:
-                    self.aim_x, self.aim_y = float(fields[1]), float(fields[2])
-                    self._set_detector_parameters(aim_pixel_x=self.aim_x, aim_pixel_y=self.aim_y)
+                    self._set_active_aim(float(fields[1]), float(fields[2]))
                 elif op == "target" and len(fields) == 3:
                     kind, target_id = fields[1], int(fields[2])
                     ranges = {"ring": range(0, 1), "rotating": range(1, 6), "moving": range(6, 9)}
@@ -731,6 +757,7 @@ def run_ros_node(port):
                         if kind != self.kind:
                             self._reset_rotating_fit()
                         self.kind, self.target_id = kind, target_id
+                        self.aim_x, self.aim_y = self.aim_centers[self.kind]
                         self.target_id_pub.publish(UInt8(data=self.target_id))
                         self._clear_auto()
                         self._publish_stop()
@@ -750,23 +777,22 @@ def run_ros_node(port):
                 elif op == "snap":
                     pose = self.markers.get(self.target_id)
                     if pose and pose[2] > 0.1:
-                        cur_u = self.aim_x if self.aim_x > 0.0 else self.cx
-                        cur_v = self.aim_y if self.aim_y > 0.0 else self.cy
-                        self.aim_x = cur_u + self.fx * pose[0] / pose[2]
-                        self.aim_y = cur_v + self.fy * pose[1] / pose[2]
-                        self._set_detector_parameters(aim_pixel_x=self.aim_x, aim_pixel_y=self.aim_y)
+                        cur_u, cur_v = self._active_aim_center()
+                        self._set_active_aim(
+                            cur_u + self.fx * pose[0] / pose[2],
+                            cur_v + self.fy * pose[1] / pose[2],
+                        )
                 elif op == "adjust" and len(fields) == 3:
                     dx_cm, dy_cm = float(fields[1]), float(fields[2])
                     distance = self._current_metrics()
                     z = distance[2] if distance else self.distance
-                    cur_u = self.aim_x if self.aim_x > 0.0 else self.cx
-                    cur_v = self.aim_y if self.aim_y > 0.0 else self.cy
-                    self.aim_x = cur_u + self.fx * dx_cm / 100.0 / max(0.1, z)
-                    self.aim_y = cur_v + self.fy * dy_cm / 100.0 / max(0.1, z)
-                    self._set_detector_parameters(aim_pixel_x=self.aim_x, aim_pixel_y=self.aim_y)
+                    cur_u, cur_v = self._active_aim_center()
+                    self._set_active_aim(
+                        cur_u + self.fx * dx_cm / 100.0 / max(0.1, z),
+                        cur_v + self.fy * dy_cm / 100.0 / max(0.1, z),
+                    )
                 elif op == "reset":
-                    self.aim_x = self.aim_y = 0.0
-                    self._set_detector_parameters(aim_pixel_x=0.0, aim_pixel_y=0.0)
+                    self._set_active_aim(self.cx, self.cy)
                 elif op == "lead" and len(fields) == 3:
                     delta = float(fields[2])
                     if fields[1] == "rotating":
@@ -800,12 +826,22 @@ def run_ros_node(port):
 
         def _save_car_env(self):
             path = Path("/ws/real_maps/car_env.sh")
+            active_aim_x, active_aim_y = self._active_aim_center()
             updates = {
-                "AIM_PIXEL_X": "{:.2f}".format(self.aim_x) if self.aim_x > 0.0 else "",
-                "AIM_PIXEL_Y": "{:.2f}".format(self.aim_y) if self.aim_y > 0.0 else "",
+                "AIM_PIXEL_X": "{:.2f}".format(active_aim_x),
+                "AIM_PIXEL_Y": "{:.2f}".format(active_aim_y),
                 "FIXED_TARGET_DISTANCE": "{:.3f}".format(self.distance),
                 "SHOOT_PULSE_MS": str(self.pulse_ms),
             }
+            for kind in ("ring", "rotating", "moving"):
+                kind_name = kind.upper()
+                center = self.aim_centers[kind]
+                updates["{}_AIM_PIXEL_X".format(kind_name)] = (
+                    "{:.2f}".format(center[0]) if center[0] > 0.0 else ""
+                )
+                updates["{}_AIM_PIXEL_Y".format(kind_name)] = (
+                    "{:.2f}".format(center[1]) if center[1] > 0.0 else ""
+                )
             args = shlex.split(os.environ.get("SHOOT_CONTROL_ARGS", ""))
             desired = {
                 "rotating_fire_lead": "{:.3f}".format(self.rotating_lead / 1000.0),
@@ -855,9 +891,10 @@ def run_ros_node(port):
                 lines = updated_lines
             path.write_text("\n".join(lines) + "\n", encoding="utf-8")
             os.environ.update(updates)
-            self.status_text = "已保存 car_env.sh：aim=({:.0f},{:.0f}) z={:.2f}m rot={:.0f}ms move={:.0f}ms pulse={}ms".format(
-                self.aim_x if self.aim_x > 0.0 else self.cx,
-                self.aim_y if self.aim_y > 0.0 else self.cy,
+            self.status_text = "已保存 car_env.sh：{} aim=({:.0f},{:.0f}) z={:.2f}m rot={:.0f}ms move={:.0f}ms pulse={}ms".format(
+                self.kind,
+                active_aim_x,
+                active_aim_y,
                 self.distance,
                 self.rotating_lead,
                 self.moving_lead,
@@ -992,11 +1029,12 @@ def run_ros_node(port):
                 source = "none"
             fit_status = self.rotating_status if source in ("fit", "hub") else None
             display_source = "fit" if source == "hub" else source
+            aim_x, aim_y = self._active_aim_center()
             fields = (
                 "STATE", "{:.1f}".format(fps), "{:.1f}".format(self.mean_luma),
                 "1" if chassis_online else "0", "1" if shooter_online else "0",
                 "1" if camera_online else "0", self.kind, str(self.target_id),
-                "{:.1f}".format(self.aim_x), "{:.1f}".format(self.aim_y),
+                "{:.1f}".format(aim_x), "{:.1f}".format(aim_y),
                 "{:.2f}".format(distance), "{:+.3f}".format(dx),
                 "{:+.3f}".format(dy), "{:+.3f}".format(vx),
                 "{:+.3f}".format(pred_x), "1" if ready else "0",

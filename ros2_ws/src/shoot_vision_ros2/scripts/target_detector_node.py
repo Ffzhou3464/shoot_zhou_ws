@@ -261,6 +261,15 @@ class TargetDetector(Node):
         raw_aim_y = os.environ.get("AIM_PIXEL_Y", "").strip()
         self.declare_parameter("aim_pixel_x", float(raw_aim_x) if raw_aim_x else 0.0)
         self.declare_parameter("aim_pixel_y", float(raw_aim_y) if raw_aim_y else 0.0)
+        for kind in ("ring", "rotating", "moving"):
+            kind_name = kind.upper()
+            for axis, fallback in (("x", raw_aim_x), ("y", raw_aim_y)):
+                env_value = os.environ.get("{}_AIM_PIXEL_{}".format(kind_name, axis.upper()), "").strip()
+                value = env_value or fallback
+                self.declare_parameter(
+                    "{}_aim_pixel_{}".format(kind, axis),
+                    float(value) if value else 0.0,
+                )
         self.bridge = CvBridge()
         self.fx, self.fy, self.cx, self.cy = 671.38664, 668.23485, 332.71825, 274.53603
         self.distortion = np.asarray([-0.496545, 0.234349, -0.012381, -0.004793, 0.0], dtype=np.float64)
@@ -280,6 +289,15 @@ class TargetDetector(Node):
         self.aruco_max_side_px = float(self.get_parameter("aruco_max_side_px").value)
         self.aim_pixel_x = float(self.get_parameter("aim_pixel_x").value)
         self.aim_pixel_y = float(self.get_parameter("aim_pixel_y").value)
+        for kind in ("ring", "rotating", "moving"):
+            setattr(
+                self, "{}_aim_pixel_x".format(kind),
+                float(self.get_parameter("{}_aim_pixel_x".format(kind)).value),
+            )
+            setattr(
+                self, "{}_aim_pixel_y".format(kind),
+                float(self.get_parameter("{}_aim_pixel_y".format(kind)).value),
+            )
         self.ring_diameter = float(self.get_parameter("ring_diameter").value)
         self.ring_min_score = float(self.get_parameter("ring_min_score").value)
         self.ring_max_distance = float(self.get_parameter("ring_max_distance").value)
@@ -420,8 +438,14 @@ class TargetDetector(Node):
 
     def _on_parameters_change(self, parameters):
         updates = {}
+        aim_parameters = {
+            "aim_pixel_x", "aim_pixel_y",
+            "ring_aim_pixel_x", "ring_aim_pixel_y",
+            "rotating_aim_pixel_x", "rotating_aim_pixel_y",
+            "moving_aim_pixel_x", "moving_aim_pixel_y",
+        }
         for parameter in parameters:
-            if parameter.name not in ("aim_pixel_x", "aim_pixel_y", "fixed_target_distance"):
+            if parameter.name not in aim_parameters and parameter.name != "fixed_target_distance":
                 continue
             value = float(parameter.value)
             if not np.isfinite(value):
@@ -435,6 +459,9 @@ class TargetDetector(Node):
 
         self.aim_pixel_x = updates.get("aim_pixel_x", self.aim_pixel_x)
         self.aim_pixel_y = updates.get("aim_pixel_y", self.aim_pixel_y)
+        for name in aim_parameters:
+            if name in updates:
+                setattr(self, name, updates[name])
         self.fixed_target_distance = updates.get(
             "fixed_target_distance", self.fixed_target_distance
         )
@@ -691,7 +718,7 @@ class TargetDetector(Node):
             return None
         return rvec, tvec, float(tx), float(ty), float(tz), reprojection_rms
 
-    def _solve_real_marker_pose_fixed_distance(self, image_points):
+    def _solve_real_marker_pose_fixed_distance(self, image_points, target_id):
         pts = np.asarray(image_points, dtype=np.float64).reshape(4, 2)
         sides = np.linalg.norm(np.roll(pts, -1, axis=0) - pts, axis=1)
         avg_side = float(np.mean(sides))
@@ -703,7 +730,7 @@ class TargetDetector(Node):
         u = float(np.mean(pts[:, 0]))
         v = float(np.mean(pts[:, 1]))
         tz = self.fixed_target_distance
-        aim_u, aim_v = self._aim_center()
+        aim_u, aim_v = self._aim_center_for_target(target_id)
         tx = (u - aim_u) * tz / self.fx
         ty = (v - aim_v) * tz / self.fy
         return None, None, float(tx), float(ty), float(tz), 0.0
@@ -714,6 +741,28 @@ class TargetDetector(Node):
         aim_u = self.aim_pixel_x if self.aim_pixel_x > 0.0 else self.cx
         aim_v = self.aim_pixel_y if self.aim_pixel_y > 0.0 else self.cy
         return aim_u, aim_v
+
+    def _aim_center_for_target(self, target_id):
+        if self.simulation_mode:
+            return self.cx, self.cy
+        if target_id is None:
+            target_id = 0
+        if target_id == 0:
+            x_name, y_name = "ring_aim_pixel_x", "ring_aim_pixel_y"
+        elif 1 <= target_id <= 5:
+            x_name, y_name = "rotating_aim_pixel_x", "rotating_aim_pixel_y"
+        elif 6 <= target_id <= 8:
+            x_name, y_name = "moving_aim_pixel_x", "moving_aim_pixel_y"
+        else:
+            x_name = y_name = None
+        target_x = getattr(self, x_name, 0.0) if x_name else 0.0
+        target_y = getattr(self, y_name, 0.0) if y_name else 0.0
+        aim_u = target_x if target_x > 0.0 else self.aim_pixel_x
+        aim_v = target_y if target_y > 0.0 else self.aim_pixel_y
+        return (
+            aim_u if aim_u > 0.0 else self.cx,
+            aim_v if aim_v > 0.0 else self.cy,
+        )
 
     def _marker(self, marker_id, stamp, x, y, z, size, color):
         marker = Marker()
@@ -808,7 +857,7 @@ class TargetDetector(Node):
         return center_x + offset_x, center_y + offset_y, outer_radius, layer_count
 
     def _ring_detection(self, gray, image, roi_hint=None):
-        aim_u, aim_v = self._aim_center()
+        aim_u, aim_v = self._aim_center_for_target(0)
         match_scale = 0.5
         best_any = None
         best_valid = None
@@ -1098,7 +1147,9 @@ class TargetDetector(Node):
             for index, raw_id in enumerate(ids.flatten()):
                 target_id = int(raw_id)
                 if self.aruco_pose_mode == "fixed_distance":
-                    pose = self._solve_real_marker_pose_fixed_distance(corners[index])
+                    pose = self._solve_real_marker_pose_fixed_distance(
+                        corners[index], target_id
+                    )
                 else:
                     pose = self._solve_real_marker_pose(corners[index])
                 if pose is None:
@@ -1158,7 +1209,8 @@ class TargetDetector(Node):
         if (self.image_pub.get_subscription_count() > 0
                 and now_wall - self._last_preview_wall >= self._preview_period):
             preview = self._prepare_undistort(raw_image).copy()
-            aim_u, aim_v = self._aim_center()
+            aim_target_id = self.active_target_id if self.active_target_id is not None else 0
+            aim_u, aim_v = self._aim_center_for_target(aim_target_id)
             preview_items = [(c, marker_id, tx, ty, tz) for c, marker_id, tx, ty, tz, _r, _t in aruco_items]
             draw_detection_overlay(
                 preview, aim_u, aim_v, preview_items, ring, self.draw_top_left_hud

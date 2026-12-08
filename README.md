@@ -36,7 +36,9 @@ source ros2_ws/install/setup.bash
 
 ## 实车命令行部署
 
-将仓库和离线镜像包复制到实车后，在仓库根目录导入镜像：
+实车部署使用 `docker/run_real_car.sh` 热挂载选定的 ROS 2 源码、launch 与 YAML，无需因这些文件改动重建镜像。UVC 相机默认 60 Hz，Soft AE 默认开启；目标码默认 5 cm `alvar_5x5`，检测频率参数为 120 Hz。实车完整流程默认使用 Nav2+MPPI，`fast_omni_executor:=false`。具体环境变量、雷达/音频接入和现场验收步骤见[实车部署文档](REAL_CAR_DEPLOY.md)。
+
+首次部署时，将仓库和离线镜像包复制到实车并导入镜像：
 
 ```bash
 sudo docker load -i shoot_zhou_real_jazzy.tar.gz
@@ -51,6 +53,8 @@ docker image inspect shoot_zhou_real:jazzy
 ./docker/run_real_car.sh shoot     # 射击驱动测试
 ./docker/run_real_car.sh imu-cal   # IMU 静止校准
 ```
+
+可在 `real_maps/car_env.sh` 用 `export NAME=value` 保存本机参数；该文件和现场地图/IMU 标定不提交到 Git。源码改动后再次运行对应子命令即可通过只读热挂载加载。
 
 ## 容器内 RViz2
 

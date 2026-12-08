@@ -1247,11 +1247,17 @@ class ShootControlNode(Node):
             return False
         if not self.use_sim_time:
             try:
-                self.audio_process.wait(timeout=8.0)
+                rc = self.audio_process.wait(timeout=8.0)
             except subprocess.TimeoutExpired:
                 self.get_logger().error("Audio playback exceeded 8.0 s")
                 self._stop_audio_process()
                 return False
+            if rc != 0:
+                self.get_logger().warning(
+                    "Audio player exited with code {} for {}".format(
+                        rc, ", ".join(str(path.name) for path in valid_paths)
+                    )
+                )
             self.audio_process = None
         return True
 

@@ -41,12 +41,12 @@ shoot_zhou_ws/
 | `abot_model` | 车体 URDF、STL 网格及仿真使用的 SDF 生成脚本。 |
 | `shoot_bringup` | 仿真世界/场地、传感器与真值节点、Nav2/SLAM 启动、地图和仿真配置；`real_car.launch.py` 组织实车硬件、定位导航和视觉。 |
 | `shoot_control_ros2` | 比赛状态机、导航/底盘控制、瞄准发射与语音播报；launch 暴露控制参数。 |
-| `shoot_vision_ros2` | 线索 OCR/服务、视觉目标检测、相机标定与分类模型资源。 |
+| `shoot_vision_ros2` | UVC 相机采集与 Soft AE、ArUco/环形靶检测、RapidOCR 线索识别、本地 ONNX 分类模型。 |
 
 ## 启动与配置职责
 
 - `abot_driver_ros2/launch/hardware.launch.py`：真实底盘串口、IMU 和硬件 EKF；支持 60 秒静止校准、校准文件复用，以及单独关闭射击器/EKF；`rplidar_ros2_template.launch.py`：RPLIDAR 串口驱动模板。
-- `shoot_bringup/launch/sim.launch.py`：Gazebo 仿真世界与车体；`nav.launch.py`：仿真导航；`slam.launch.py`：仿真建图；`real_car.launch.py`：实车硬件、A1 雷达、USB 相机、Nav2/SLAM 与视觉组合入口（雷达/相机可关，`use_slam:=true` 时直接启动 `slam_toolbox/launch/online_async_launch.py`，不启动 Nav2 规划/控制器或 AMCL）。
+- `shoot_bringup/launch/sim.launch.py`：Gazebo 仿真世界与车体；`nav.launch.py`：仿真导航；`slam.launch.py`：仿真建图；`real_car.launch.py`：实车硬件、RPLIDAR S2、UVC 相机、Nav2/SLAM 与视觉组合入口。实车导航默认使用 Nav2+MPPI；`use_slam:=true` 时启动 `slam_toolbox/launch/online_async_launch.py`，不启动 Nav2 规划/控制器或 AMCL。
 - `shoot_control_ros2/launch/shoot_control.launch.py`：比赛控制节点及自动开始、实/仿真时间和控制参数。
 - `shoot_vision_ros2/launch/vision.launch.py`：相机、线索识别和目标检测节点。
 - `abot_driver_ros2/config/driver.yaml`：底盘/IMU驱动参数；`hardware_ekf.yaml`：实车里程计融合。
@@ -58,7 +58,7 @@ shoot_zhou_ws/
 
 - `docker/Dockerfile.real`：目标平台 `linux/amd64`；安装 ROS Jazzy 导航、驱动、视觉依赖，优先安装 apt 的 `ros-jazzy-rplidar-ros`（ROS 包名 `rplidar_ros`），若不可用则构建 Slamtec 官方 `sllidar_ros2`；复制 `ros2_ws/src` 并执行非软链全量 `colcon build`，预缓存 RapidOCR 模型。
 - `docker/entrypoint.sh`：source ROS Jazzy 与 overlay，并设置 `FASTRTPS_DEFAULT_PROFILES_FILE`。
-- `docker/run_real_car.sh`：host 网络/IPC、设备访问、地图和日志挂载；支持 `slam`、`start`、`shoot`、`imu-cal` 等命令行子命令。宿主机存在 `DISPLAY` 与 `/tmp/.X11-unix` 时自动透传 X11；默认相机为 V4L2、YUYV、30fps；日志按模块存于 `real_logs/`。
+- `docker/run_real_car.sh`：host 网络/IPC、设备访问、地图和日志挂载；支持 `shell`、`slam`、`start`、`shoot`、`imu-cal` 等子命令。选定源码、launch 与 YAML 以只读热挂载覆盖，无需重建镜像；UVC 默认 640×480 MJPG/60 Hz，Soft AE 开启，实车码边长默认为 0.05 m、字典为 `alvar_5x5`、检测频率参数为 120 Hz。实车完整导航流程默认 Nav2+MPPI，`fast_omni_executor:=false`；日志按模块存于 `real_logs/`。
 - `shoot_bringup/scripts/web_telemetry_bridge.py`：8766 端口提供地图、扫描、路径、TF 位姿 JSON 和优先目标检测图像的 MJPEG 遥测流。
 - `run_sim.sh`：本地一键仿真，默认无头，传入 `gui` 显示 Gazebo；等待 Nav2 active 后前台等待比赛输入，Ctrl+C 清理启动进程。
 - `docker/README_DOCKER.md`：镜像构建、相机参数、命令行子命令及容器内 RViz2 的 X11 透传说明。

@@ -62,6 +62,55 @@ ROTATING_TAG_LAYOUT = {
     4: (0.121353, 0.088168),
     5: (-0.046353, 0.142658),
 }
+
+
+def choose_rotating_intersection_side(
+    fit, target_id, omega, lead_sec=0.10, max_shift=0.25
+):
+    hub_x = fit.get("hub_x")
+    hub_y = fit.get("hub_y")
+    if hub_x is None or hub_y is None:
+        return 0
+    radius = 0.15 * fit.get("scale", 1.0)
+    if abs(hub_y) >= radius:
+        return 0
+
+    offset_x = math.sqrt(radius * radius - hub_y * hub_y)
+    x_left = hub_x - offset_x
+    x_right = hub_x + offset_x
+    left_ok = abs(x_left) <= max_shift
+    right_ok = abs(x_right) <= max_shift
+    if left_ok and not right_ok:
+        return -1
+    if right_ok and not left_ok:
+        return 1
+    if not left_ok and not right_ok:
+        return -1 if abs(x_left) <= abs(x_right) else 1
+    if abs(omega) <= 0.15:
+        return -1 if abs(x_left) <= abs(x_right) else 1
+
+    target_x = fit["x"]
+    target_y = fit["y"]
+    cur_phi = math.atan2(target_y - hub_y, target_x - hub_x)
+    lead = max(0.0, lead_sec)
+
+    def arrival_time(side, x_side):
+        target_phi = math.atan2(-hub_y, side * offset_x)
+        delta_phi = (
+            (target_phi - cur_phi) % (2.0 * math.pi)
+            if omega > 0.0
+            else (cur_phi - target_phi) % (2.0 * math.pi)
+        )
+        t_tag = delta_phi / abs(omega)
+        t_car = abs(x_side) / 0.05 + 0.25
+        t_ready = t_car + lead + 0.40
+        if t_tag < t_ready:
+            t_tag += 2.0 * math.pi / abs(omega)
+        return t_tag
+
+    left_time = arrival_time(-1, x_left)
+    right_time = arrival_time(1, x_right)
+    return -1 if left_time <= right_time else 1
 VISION_LOST_TIMEOUT_SEC = 6.0
 MOVING_AIM = 0.0
 MOVING_AIM_TOLERANCE = 0.015
@@ -939,22 +988,61 @@ class ShootControlNode(Node):
             "source": "direct",
             "inferred": False,
         }
-    def _rotating_intersection_dx(self, observation):
+    def _rotating_intersection_dx(self, observation, side=None):
         hub_x = observation.get("hub_x")
         hub_y = observation.get("hub_y")
         if hub_x is None or hub_y is None:
             return None
         radius = 0.15 * observation.get("scale", 1.0)
+        if side == 0:
+            return hub_x, hub_y - math.copysign(radius, hub_y)
         if abs(hub_y) < radius:
             offset_x = math.sqrt(radius * radius - hub_y * hub_y)
+            if side in (-1, 1):
+                return hub_x + side * offset_x, 0.0
             intersections = (hub_x + offset_x, hub_x - offset_x)
             return min(intersections, key=abs), 0.0
         return hub_x, hub_y - math.copysign(radius, hub_y)
 
     def _center_rotating_hub(self, target_id):
         observation = self._rotating_observation(target_id)
+        omega = None
+        if len(self.rotating_angle_history) >= 3:
+            omega = self._robust_scalar_velocity(self.rotating_angle_history)
+        if omega is None:
+            self._publish_stop()
+            angle_samples = deque(maxlen=15)
+            last_stamp_ns = None
+            sample_deadline = time.monotonic() + 0.20
+            while rclpy.ok() and time.monotonic() < sample_deadline:
+                sample = self._rotating_observation(target_id)
+                if (
+                    sample is not None
+                    and sample.get("source") == "fit"
+                    and sample.get("stamp_ns", 0) > 0
+                    and sample["stamp_ns"] != last_stamp_ns
+                ):
+                    angle_samples.append((time.monotonic(), sample["angle"]))
+                    last_stamp_ns = sample["stamp_ns"]
+                    observation = sample
+                self._spin_once(0.02)
+            if len(angle_samples) >= 3:
+                omega = self._robust_scalar_velocity(angle_samples)
+            else:
+                omega = 0.0
+        if observation is None or observation.get("source") != "fit":
+            observation = self._rotating_observation(target_id)
+        locked_side = 0
+        if observation is not None and observation.get("source") == "fit":
+            locked_side = choose_rotating_intersection_side(
+                observation,
+                target_id,
+                omega,
+                lead_sec=self._flight_time(observation["z"]) + self.rotating_fire_lead,
+                max_shift=0.22,
+            )
         intersection = (
-            self._rotating_intersection_dx(observation)
+            self._rotating_intersection_dx(observation, locked_side)
             if observation is not None else None
         )
         if intersection is None:
@@ -973,7 +1061,7 @@ class ShootControlNode(Node):
         while rclpy.ok() and time.monotonic() < deadline:
             observation = self._rotating_observation(target_id)
             intersection = (
-                self._rotating_intersection_dx(observation)
+                self._rotating_intersection_dx(observation, locked_side)
                 if observation is not None else None
             )
             if intersection is None:

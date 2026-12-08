@@ -27,15 +27,71 @@ ROTATING_TAG_LAYOUT = {
 }
 
 
-def rotating_intersection_dx(fit):
+def rotating_intersection_dx(fit, side=None):
     hub_x = fit["hub_x"] if "hub_x" in fit else fit["hub"][0]
     hub_y = fit["hub_y"] if "hub_y" in fit else fit["hub"][1]
     radius = 0.15 * fit["scale"]
+    if side == 0:
+        return hub_x, hub_y - math.copysign(radius, hub_y)
     if abs(hub_y) < radius:
         offset_x = math.sqrt(radius * radius - hub_y * hub_y)
+        if side in (-1, 1):
+            return hub_x + side * offset_x, 0.0
         intersections = (hub_x + offset_x, hub_x - offset_x)
         return min(intersections, key=abs), 0.0
     return hub_x, hub_y - math.copysign(radius, hub_y)
+
+
+def choose_rotating_intersection_side(
+    fit, target_id, omega, lead_sec=0.10, max_shift=0.25
+):
+    hub_x = fit["hub_x"] if "hub_x" in fit else fit["hub"][0]
+    hub_y = fit["hub_y"] if "hub_y" in fit else fit["hub"][1]
+    radius = 0.15 * fit.get("scale", 1.0)
+    if abs(hub_y) >= radius:
+        return 0
+
+    offset_x = math.sqrt(radius * radius - hub_y * hub_y)
+    x_left = hub_x - offset_x
+    x_right = hub_x + offset_x
+    left_ok = abs(x_left) <= max_shift
+    right_ok = abs(x_right) <= max_shift
+    if left_ok and not right_ok:
+        return -1
+    if right_ok and not left_ok:
+        return 1
+    if not left_ok and not right_ok:
+        return -1 if abs(x_left) <= abs(x_right) else 1
+    if abs(omega) <= 0.15:
+        return -1 if abs(x_left) <= abs(x_right) else 1
+
+    target_pose = fit.get("target_poses", {}).get(target_id)
+    if target_pose is None:
+        target_pose = fit.get("pose")
+    if target_pose is None:
+        target_x, target_y = fit["x"], fit["y"]
+    else:
+        target_x, target_y = target_pose[0], target_pose[1]
+    cur_phi = math.atan2(target_y - hub_y, target_x - hub_x)
+    lead = max(0.0, lead_sec)
+
+    def arrival_time(side, x_side):
+        target_phi = math.atan2(-hub_y, side * offset_x)
+        delta_phi = (
+            (target_phi - cur_phi) % (2.0 * math.pi)
+            if omega > 0.0
+            else (cur_phi - target_phi) % (2.0 * math.pi)
+        )
+        t_tag = delta_phi / abs(omega)
+        t_car = abs(x_side) / 0.05 + 0.25
+        t_ready = t_car + lead + 0.40
+        if t_tag < t_ready:
+            t_tag += 2.0 * math.pi / abs(omega)
+        return t_tag
+
+    left_time = arrival_time(-1, x_left)
+    right_time = arrival_time(1, x_right)
+    return -1 if left_time <= right_time else 1
 
 
 def run_ros_node(port):
@@ -90,6 +146,8 @@ def run_ros_node(port):
             self.rotating_angle_unwrapped = None
             self.rotating_angle_stamp = 0.0
             self.rotating_status = None
+            self.rotating_omega = 0.0
+            self.locked_rotating_side = None
             self.odom_pose = None
             self.odom_wall = 0.0
             self.camera_wall_times = deque(maxlen=120)
@@ -229,7 +287,9 @@ def run_ros_node(port):
                     cv2.drawMarker(
                         frame, center, cyan, cv2.MARKER_CROSS, 18, 2, cv2.LINE_AA
                     )
-                    align_dx, target_y = rotating_intersection_dx(fit)
+                    align_dx, target_y = rotating_intersection_dx(
+                        fit, self.locked_rotating_side
+                    )
                     intersection = (
                         int(round(aim_u + self.fx * align_dx / z)),
                         int(round(aim_v + self.fy * target_y / z)),
@@ -382,7 +442,9 @@ def run_ros_node(port):
                 if observation is None:
                     return None
                 if observation["source"] == "fit":
-                    align_dx, _target_y = rotating_intersection_dx(observation)
+                    align_dx, _target_y = rotating_intersection_dx(
+                        observation, self.locked_rotating_side
+                    )
                     return (
                         align_dx, observation["hub_y"], observation["z"], "hub"
                     )
@@ -479,6 +541,7 @@ def run_ros_node(port):
                     (frame_stamp, self.rotating_angle_unwrapped)
                 )
             omega = self._robust_scalar_velocity(self.rotating_angle_history)
+            self.rotating_omega = omega
             local_x, local_y = ROTATING_TAG_LAYOUT[target_id]
             pose = (
                 hub_x + scale * (cosine * local_x - sine * local_y),
@@ -518,6 +581,7 @@ def run_ros_node(port):
             self.rotating_angle_unwrapped = None
             self.rotating_angle_stamp = 0.0
             self.rotating_status = None
+            self.rotating_omega = 0.0
 
         @staticmethod
         def _wrap_angle(angle):
@@ -633,6 +697,7 @@ def run_ros_node(port):
 
         def _begin_auto(self, mode):
             self._clear_auto()
+            self.locked_rotating_side = None
             if self.odom_pose is None or time.monotonic() - self.odom_wall > 1.0:
                 self.status_text = "No fresh /odom; auto aim unavailable"
                 self._publish_stop()
@@ -662,6 +727,7 @@ def run_ros_node(port):
                     if kind in ranges and target_id in ranges[kind]:
                         if kind != self.kind or target_id != self.target_id:
                             self._clear_auto()
+                            self.locked_rotating_side = None
                         if kind != self.kind:
                             self._reset_rotating_fit()
                         self.kind, self.target_id = kind, target_id
@@ -677,6 +743,7 @@ def run_ros_node(port):
                     self._begin_auto(fields[1])
                 elif op == "stop":
                     self._clear_auto()
+                    self.locked_rotating_side = None
                     self.jog_direction = ""
                     self._publish_stop(repeats=10)
                     self.status_text = "Emergency stop: zero velocity sent"
@@ -812,6 +879,19 @@ def run_ros_node(port):
                     break
             if self.auto_mode:
                 self.jog_direction = ""
+            if (
+                self.auto_mode
+                and self.auto_phase == "aligning"
+                and self.kind == "rotating"
+                and self.locked_rotating_side is None
+            ):
+                fit = self._infer_rotating_target(self.target_id)
+                if fit is not None and fit["source"] == "fit":
+                    lead_sec = fit["z"] / self.projectile_speed + self.rotating_lead / 1000.0
+                    self.locked_rotating_side = choose_rotating_intersection_side(
+                        fit, self.target_id, self.rotating_omega,
+                        lead_sec=lead_sec, max_shift=0.30,
+                    )
             if self.jog_direction:
                 command = Twist()
                 command.linear.y = 0.04 if self.jog_direction == "left" else -0.04
@@ -953,6 +1033,7 @@ def run_ros_node(port):
 
         def close(self):
             self._clear_auto()
+            self.locked_rotating_side = None
             self.jog_direction = ""
             self._publish_stop(repeats=10)
             self._stop_shooter()

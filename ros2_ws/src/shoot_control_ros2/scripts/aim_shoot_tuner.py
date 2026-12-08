@@ -1,0 +1,931 @@
+#!/usr/bin/env python3
+"""Host GTK window and container ROS node for real-car aim tuning."""
+
+import argparse
+import base64
+import math
+import os
+import queue
+import shlex
+import signal
+import socket
+import subprocess
+import threading
+import time
+from collections import deque
+from pathlib import Path
+from statistics import median
+
+
+UI_PORT = 18765
+
+
+def run_ros_node(port):
+    import cv2
+    import rclpy
+    from cv_bridge import CvBridge
+    from geometry_msgs.msg import Twist
+    from nav_msgs.msg import Odometry
+    from rcl_interfaces.srv import SetParameters
+    from rclpy.node import Node
+    from rclpy.parameter import Parameter
+    from sensor_msgs.msg import CameraInfo, Image
+    from std_msgs.msg import String
+    from visualization_msgs.msg import MarkerArray
+
+    class AimShootTuner(Node):
+        def __init__(self):
+            super().__init__("aim_shoot_tuner")
+            self.bridge = CvBridge()
+            self.cmd_pub = self.create_publisher(Twist, "/cmd_vel", 10)
+            self.shoot_pub = self.create_publisher(String, "/shoot", 10)
+            self.create_subscription(Odometry, "/odom", self._odom_cb, 10)
+            self.create_subscription(MarkerArray, "/target/detections", self._detections_cb, 10)
+            self.create_subscription(Image, "/camera/image_raw", self._camera_cb, 1)
+            self.create_subscription(Image, "/target/detection_image", self._preview_cb, 1)
+            self.create_subscription(CameraInfo, "/camera/camera_info", self._camera_info_cb, 10)
+            self.detector_params = self.create_client(
+                SetParameters, "/shoot_target_detector/set_parameters"
+            )
+            self.commands = queue.Queue()
+            self.client_lock = threading.Lock()
+            self.clients = []
+            self.server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self.server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            self.server.bind(("127.0.0.1", int(port)))
+            self.server.listen(2)
+            self.server.setblocking(False)
+            self.server_thread = threading.Thread(target=self._serve_ui, daemon=True)
+            self.server_thread.start()
+
+            self.markers = {}
+            self.detections_wall = 0.0
+            self.marker_velocities = {}
+            self.marker_history = {}
+            self.odom_pose = None
+            self.odom_wall = 0.0
+            self.camera_wall_times = deque(maxlen=120)
+            self.camera_wall = 0.0
+            self.mean_luma = 0.0
+            self.preview_b64 = ""
+            self.preview_seq = 0
+            self.sent_preview_seq = 0
+            self.fx, self.fy = 671.38664, 668.23485
+            self.aim_x = float(os.environ.get("AIM_PIXEL_X", "0") or 0.0)
+            self.aim_y = float(os.environ.get("AIM_PIXEL_Y", "0") or 0.0)
+            self.cx, self.cy = 332.71825, 274.53603
+            self.distance = float(os.environ.get("FIXED_TARGET_DISTANCE", "1.50") or 1.50)
+            self.kind, self.target_id = "ring", 0
+            self.rotating_lead = 0.0
+            self.moving_lead = 0.0
+            self.rotating_y_low = -0.50
+            self.rotating_y_high = 0.50
+            self.lateral_tolerance = 0.010
+            self.pulse_ms = int(os.environ.get("SHOOT_PULSE_MS", "180") or 180)
+            self.projectile_speed = 15.0
+            self.auto_mode = ""
+            self.jog_direction = ""
+            self.auto_start_pose = None
+            self.auto_started = 0.0
+            self.last_fire = 0.0
+            self.last_shot_text = "--"
+            self.status_text = "Waiting for ROS topics"
+            self._load_control_args()
+            self.shooter = None
+            self._start_shooter()
+            self.ui_timer = self.create_timer(0.05, self._tick)
+
+        def _load_control_args(self):
+            tokens = shlex.split(os.environ.get("SHOOT_CONTROL_ARGS", ""))
+            for token in tokens:
+                if ":=" not in token:
+                    continue
+                name, value = token.split(":=", 1)
+                try:
+                    if name == "rotating_fire_lead":
+                        self.rotating_lead = float(value) * 1000.0
+                    elif name == "moving_fire_lead":
+                        self.moving_lead = float(value) * 1000.0
+                    elif name == "rotating_y_low":
+                        self.rotating_y_low = float(value)
+                    elif name == "rotating_y_high":
+                        self.rotating_y_high = float(value)
+                    elif name == "vision_lateral_tolerance":
+                        self.lateral_tolerance = float(value)
+                except ValueError:
+                    self.get_logger().warning("Ignoring invalid SHOOT_CONTROL_ARGS value for {}".format(name))
+
+        def _start_shooter(self):
+            port_name = os.environ.get("SHOOT_PORT", "/dev/shoot") or "/dev/shoot"
+            baud = os.environ.get("SHOOT_BAUD", "9600") or "9600"
+            self.shooter = subprocess.Popen(
+                [
+                    "ros2", "run", "abot_driver_ros2", "abot_shoot_driver",
+                    "--ros-args", "-p", "use_sim_time:=false", "-p",
+                    "serial_port:={}".format(port_name), "-p", "baud_rate:={}".format(baud),
+                    "-p", "fire_pulse_ms:={}".format(self.pulse_ms),
+                ],
+                stdout=None,
+                stderr=None,
+            )
+
+        def _stop_shooter(self):
+            if self.shooter is None or self.shooter.poll() is not None:
+                self.shooter = None
+                return
+            self.shooter.terminate()
+            try:
+                self.shooter.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                self.shooter.kill()
+                self.shooter.wait()
+            self.shooter = None
+
+        def _restart_shooter(self):
+            self._stop_shooter()
+            self._start_shooter()
+
+        def _odom_cb(self, message):
+            self.odom_pose = (
+                float(message.pose.pose.position.x),
+                float(message.pose.pose.position.y),
+            )
+            self.odom_wall = time.monotonic()
+
+        def _camera_info_cb(self, message):
+            if len(message.k) >= 5 and message.k[0] > 0.0 and message.k[4] > 0.0:
+                self.fx, self.fy = float(message.k[0]), float(message.k[4])
+
+        def _camera_cb(self, message):
+            try:
+                frame = self.bridge.imgmsg_to_cv2(message, desired_encoding="bgr8")
+                self.mean_luma = float(cv2.cvtColor(frame[::4, ::4], cv2.COLOR_BGR2GRAY).mean())
+                now = time.monotonic()
+                self.camera_wall = now
+                self.camera_wall_times.append(now)
+            except (ValueError, RuntimeError) as exc:
+                self.get_logger().warning("Camera status decode failed: {}".format(exc))
+
+        def _preview_cb(self, message):
+            try:
+                frame = self.bridge.imgmsg_to_cv2(message, desired_encoding="bgr8")
+                ok, encoded = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 72])
+                if ok:
+                    self.preview_b64 = base64.b64encode(encoded.tobytes()).decode("ascii")
+                    self.preview_seq += 1
+            except (ValueError, RuntimeError) as exc:
+                self.get_logger().warning("Preview decode failed: {}".format(exc))
+
+        def _detections_cb(self, message):
+            now = time.monotonic()
+            current = {}
+            velocities = {}
+            for marker in message.markers:
+                target_id = int(marker.id)
+                if target_id not in range(0, 9):
+                    continue
+                position = marker.pose.position
+                pose = (float(position.x), float(position.y), float(position.z))
+                current[target_id] = pose
+                previous = self.marker_history.get(target_id)
+                if previous is not None:
+                    dt = now - previous[0]
+                    if 0.01 <= dt <= 0.5:
+                        velocities[target_id] = (
+                            (pose[0] - previous[1][0]) / dt,
+                            (pose[1] - previous[1][1]) / dt,
+                        )
+                self.marker_history[target_id] = (now, pose)
+            self.markers = current
+            self.marker_velocities = velocities
+            self.detections_wall = now
+
+        def _serve_ui(self):
+            buffers = {}
+            connections = []
+            while rclpy.ok():
+                try:
+                    readable, _, _ = __import__("select").select(
+                        [self.server] + connections, [], [], 0.1
+                    )
+                except (OSError, ValueError):
+                    break
+                for ready in readable:
+                    if ready is self.server:
+                        try:
+                            connection, _ = self.server.accept()
+                            connection.setblocking(False)
+                            connections.append(connection)
+                            buffers[connection] = b""
+                            with self.client_lock:
+                                self.clients.append(connection)
+                        except OSError:
+                            continue
+                        continue
+                    try:
+                        chunk = ready.recv(16384)
+                        if not chunk:
+                            raise OSError("client disconnected")
+                        buffers[ready] += chunk
+                        while b"\n" in buffers[ready]:
+                            raw, buffers[ready] = buffers[ready].split(b"\n", 1)
+                            self.commands.put(raw.decode("utf-8", "replace"))
+                    except OSError:
+                        connections.remove(ready)
+                        buffers.pop(ready, None)
+                        with self.client_lock:
+                            if ready in self.clients:
+                                self.clients.remove(ready)
+                        try:
+                            ready.close()
+                        except OSError:
+                            pass
+
+        def _send(self, message):
+            payload = (message + "\n").encode("utf-8")
+            failed = []
+            with self.client_lock:
+                for client in self.clients:
+                    try:
+                        client.sendall(payload)
+                    except OSError:
+                        failed.append(client)
+                for client in failed:
+                    self.clients.remove(client)
+                    try:
+                        client.close()
+                    except OSError:
+                        pass
+
+        def _set_detector_parameters(self, **values):
+            if not self.detector_params.service_is_ready():
+                self.status_text = "Target detector parameter service offline"
+                return False
+            request = SetParameters.Request()
+            request.parameters = [
+                Parameter(name=name, value=float(value)).to_parameter_msg()
+                for name, value in values.items()
+            ]
+            future = self.detector_params.call_async(request)
+
+            def completed(result):
+                try:
+                    response = result.result()
+                    rejected = [item.reason for item in response.results if not item.successful]
+                    if rejected:
+                        self.status_text = "Parameter rejected: {}".format("; ".join(rejected))
+                    else:
+                        self.status_text = "Detector parameters updated"
+                except Exception as exc:
+                    self.status_text = "Parameter update failed: {}".format(exc)
+
+            future.add_done_callback(completed)
+            return True
+
+        def _selected_pose(self):
+            ids = [self.target_id]
+            if self.kind == "rotating":
+                visible = [target_id for target_id in range(1, 6) if target_id in self.markers]
+                moving = any(
+                    math.hypot(*self.marker_velocities.get(target_id, (0.0, 0.0))) > 0.035
+                    for target_id in visible
+                )
+                if moving and len(visible) >= 3:
+                    return (
+                        median(self.markers[target_id][0] for target_id in visible),
+                        median(self.markers[target_id][1] for target_id in visible),
+                        median(self.markers[target_id][2] for target_id in visible),
+                        "hub",
+                    )
+            if self.kind == "moving":
+                visible = [target_id for target_id in range(6, 9) if target_id in self.markers]
+                if visible:
+                    return (
+                        median(self.markers[target_id][0] for target_id in visible),
+                        median(self.markers[target_id][1] for target_id in visible),
+                        median(self.markers[target_id][2] for target_id in visible),
+                        "center",
+                    )
+            pose = self.markers.get(ids[0])
+            if pose is None:
+                return None
+            return (*pose, "direct")
+
+        def _current_metrics(self):
+            if self.detections_wall <= 0.0 or time.monotonic() - self.detections_wall > 0.5:
+                return None
+            pose = self._selected_pose()
+            if pose is None:
+                return None
+            dx, dy, distance, source = pose
+            velocities = [self.marker_velocities.get(self.target_id, (0.0, 0.0))]
+            if source in ("hub", "center"):
+                ids = range(1, 6) if self.kind == "rotating" else range(6, 9)
+                velocities = [self.marker_velocities[target_id] for target_id in ids if target_id in self.marker_velocities]
+            vx = median(value[0] for value in velocities) if velocities else 0.0
+            lead_ms = self.rotating_lead if self.kind == "rotating" else self.moving_lead
+            predict_sec = max(0.0, distance / self.projectile_speed + lead_ms / 1000.0)
+            pred_x = dx + vx * predict_sec
+            pred_y = dy
+            if self.kind == "rotating" and self.target_id in self.markers:
+                pred_y = self.markers[self.target_id][1] + self.marker_velocities.get(
+                    self.target_id, (0.0, 0.0)
+                )[1] * predict_sec
+            height_ok = (
+                self.kind != "rotating"
+                or self.rotating_y_low <= pred_y <= self.rotating_y_high
+            )
+            ready = abs(pred_x) <= 0.03 and height_ok
+            return dx, dy, distance, vx, pred_x, height_ok, ready, source
+
+        def _fire_once(self):
+            now = time.monotonic()
+            if now - self.last_fire < 1.0:
+                self.status_text = "Fire cooldown: wait {:.1f}s".format(1.0 - (now - self.last_fire))
+                return False
+            self.shoot_pub.publish(String(data="fire"))
+            self.last_fire = now
+            metrics = self._current_metrics()
+            if metrics:
+                dx, dy, _distance, vx, pred_x, _height_ok, _ready, _source = metrics
+                self.last_shot_text = "ID{} dx={:+.2f} dy={:+.2f} vx={:+.2f} pred_x={:+.2f}".format(
+                    self.target_id, dx, dy, vx, pred_x
+                )
+            self.status_text = "Fire command sent"
+            return True
+
+        def _jog(self, direction):
+            self.jog_direction = direction if direction in ("left", "right") else ""
+            if not self.jog_direction:
+                self._publish_stop()
+
+        def _begin_auto(self, mode):
+            if self.odom_pose is None or time.monotonic() - self.odom_wall > 1.0:
+                self.status_text = "No fresh /odom; auto aim unavailable"
+                self._publish_stop()
+                return
+            self.auto_mode = mode
+            self.auto_start_pose = self.odom_pose
+            self.auto_started = time.monotonic()
+            self.jog_direction = ""
+            self.status_text = "Auto aiming; firing disabled" if mode == "aim" else "Auto aim and fire armed"
+
+        def _handle_command(self, command):
+            fields = command.split("|")
+            op = fields[0]
+            try:
+                if op == "click" and len(fields) == 3:
+                    self.aim_x, self.aim_y = float(fields[1]), float(fields[2])
+                    self._set_detector_parameters(aim_pixel_x=self.aim_x, aim_pixel_y=self.aim_y)
+                elif op == "target" and len(fields) == 3:
+                    kind, target_id = fields[1], int(fields[2])
+                    ranges = {"ring": range(0, 1), "rotating": range(1, 6), "moving": range(6, 9)}
+                    if kind in ranges and target_id in ranges[kind]:
+                        self.kind, self.target_id = kind, target_id
+                        self.auto_mode = ""
+                        self._publish_stop()
+                elif op == "jog" and len(fields) == 2:
+                    self._jog(fields[1])
+                elif op == "fire":
+                    self._fire_once()
+                elif op == "auto" and len(fields) == 2 and fields[1] in ("aim", "shoot"):
+                    self._begin_auto(fields[1])
+                elif op == "stop":
+                    self.auto_mode = ""
+                    self.jog_direction = ""
+                    self._publish_stop(repeats=10)
+                    self.status_text = "Emergency stop: zero velocity sent"
+                elif op == "snap":
+                    pose = self.markers.get(self.target_id)
+                    if pose and pose[2] > 0.1:
+                        self.aim_x = self.cx + self.fx * pose[0] / pose[2]
+                        self.aim_y = self.cy + self.fy * pose[1] / pose[2]
+                        self._set_detector_parameters(aim_pixel_x=self.aim_x, aim_pixel_y=self.aim_y)
+                elif op == "adjust" and len(fields) == 3:
+                    dx_cm, dy_cm = float(fields[1]), float(fields[2])
+                    distance = self._current_metrics()
+                    z = distance[2] if distance else self.distance
+                    self.aim_x += self.fx * dx_cm / 100.0 / max(0.1, z)
+                    self.aim_y += self.fy * dy_cm / 100.0 / max(0.1, z)
+                    self._set_detector_parameters(aim_pixel_x=self.aim_x, aim_pixel_y=self.aim_y)
+                elif op == "reset":
+                    self.aim_x = self.aim_y = 0.0
+                    self._set_detector_parameters(aim_pixel_x=0.0, aim_pixel_y=0.0)
+                elif op == "lead" and len(fields) == 3:
+                    delta = float(fields[2])
+                    if fields[1] == "rotating":
+                        self.rotating_lead = max(-500.0, min(500.0, self.rotating_lead + delta))
+                    elif fields[1] == "moving":
+                        self.moving_lead = max(-500.0, min(500.0, self.moving_lead + delta))
+                elif op == "window" and len(fields) == 3:
+                    name, value = fields[1], float(fields[2])
+                    if name == "low" and value < self.rotating_y_high:
+                        self.rotating_y_low = value
+                    elif name == "high" and value > self.rotating_y_low:
+                        self.rotating_y_high = value
+                elif op == "tolerance" and len(fields) == 2:
+                    self.lateral_tolerance = max(0.002, min(0.05, self.lateral_tolerance + float(fields[1])))
+                elif op == "distance" and len(fields) == 2:
+                    value = float(fields[1])
+                    if value <= 0.1 or not math.isfinite(value):
+                        raise ValueError("fixed target distance must be greater than 0.1 m")
+                    self.distance = value
+                    self._set_detector_parameters(fixed_target_distance=value)
+                elif op == "pulse" and len(fields) == 2:
+                    updated = max(40, min(500, self.pulse_ms + int(fields[1])))
+                    if updated != self.pulse_ms:
+                        self.pulse_ms = updated
+                        self._restart_shooter()
+                elif op == "save":
+                    self._save_car_env()
+            except (ValueError, OSError) as exc:
+                self.status_text = "Command failed: {}".format(exc)
+                self.get_logger().warning(self.status_text)
+
+        def _save_car_env(self):
+            path = Path("/ws/real_maps/car_env.sh")
+            updates = {
+                "AIM_PIXEL_X": "{:.2f}".format(self.aim_x) if self.aim_x > 0.0 else "",
+                "AIM_PIXEL_Y": "{:.2f}".format(self.aim_y) if self.aim_y > 0.0 else "",
+                "SHOOT_PULSE_MS": str(self.pulse_ms),
+            }
+            args = shlex.split(os.environ.get("SHOOT_CONTROL_ARGS", ""))
+            desired = {
+                "rotating_fire_lead": "{:.3f}".format(self.rotating_lead / 1000.0),
+                "moving_fire_lead": "{:.3f}".format(self.moving_lead / 1000.0),
+                "rotating_y_low": "{:.3f}".format(self.rotating_y_low),
+                "rotating_y_high": "{:.3f}".format(self.rotating_y_high),
+                "vision_lateral_tolerance": "{:.3f}".format(self.lateral_tolerance),
+            }
+            output = []
+            found = set()
+            index = 0
+            while index < len(args):
+                token = args[index]
+                if token in ("-p", "--param") and index + 1 < len(args) and ":=" in args[index + 1]:
+                    name, value = args[index + 1].split(":=", 1)
+                    if name in desired:
+                        value = desired[name]
+                        found.add(name)
+                    output.extend((token, "{}:={}".format(name, value)))
+                    index += 2
+                    continue
+                output.append(token)
+                index += 1
+            for name, value in desired.items():
+                if name not in found:
+                    output.extend(("-p", "{}:={}".format(name, value)))
+            updates["SHOOT_CONTROL_ARGS"] = shlex.join(output)
+
+            if not path.is_file():
+                raise OSError("car_env.sh is missing")
+            lines = path.read_text(encoding="utf-8").splitlines()
+            import re
+            for name, value in updates.items():
+                assignment = "export {}={}".format(name, shlex.quote(value))
+                pattern = re.compile(r"^\s*(?:export\s+)?{}\s*=".format(re.escape(name)))
+                for index, line in enumerate(lines):
+                    if pattern.match(line):
+                        lines[index] = assignment
+                        break
+                else:
+                    lines.append(assignment)
+            path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            self.status_text = "Saved aim and fire parameters to car_env.sh"
+
+        def _publish_stop(self, repeats=1):
+            zero = Twist()
+            for _ in range(repeats):
+                self.cmd_pub.publish(zero)
+                if repeats > 1:
+                    time.sleep(0.05)
+
+        def _tick(self):
+            while True:
+                try:
+                    self._handle_command(self.commands.get_nowait())
+                except queue.Empty:
+                    break
+            if self.jog_direction:
+                command = Twist()
+                command.linear.y = 0.04 if self.jog_direction == "left" else -0.04
+                self.cmd_pub.publish(command)
+            metrics = self._current_metrics()
+            if self.auto_mode:
+                if time.monotonic() - self.auto_started > 15.0:
+                    self.auto_mode = ""
+                    self._publish_stop()
+                    self.status_text = "Auto aim timed out"
+                elif self.odom_pose is None or time.monotonic() - self.odom_wall > 1.0:
+                    self.auto_mode = ""
+                    self._publish_stop()
+                    self.status_text = "Lost /odom; auto aim stopped"
+                elif self.auto_start_pose is not None and math.hypot(
+                    self.odom_pose[0] - self.auto_start_pose[0],
+                    self.odom_pose[1] - self.auto_start_pose[1],
+                ) >= 0.35:
+                    self.auto_mode = ""
+                    self._publish_stop()
+                    self.status_text = "Auto aim stopped at 0.35 m odom limit"
+                elif metrics is None:
+                    self.auto_mode = ""
+                    self._publish_stop()
+                    self.status_text = "Target lost; auto aim stopped"
+                else:
+                    dx, _dy, _distance, _vx, _pred_x, _height_ok, ready, _source = metrics
+                    if abs(dx) > self.lateral_tolerance:
+                        command = Twist()
+                        speed = max(-0.06, min(0.06, -1.2 * dx))
+                        if 0.0 < abs(speed) < 0.035:
+                            speed = math.copysign(0.035, speed)
+                        command.linear.y = speed
+                        self.cmd_pub.publish(command)
+                    else:
+                        self._publish_stop()
+                        if self.auto_mode == "aim":
+                            self.auto_mode = ""
+                            self.status_text = "Target centered; no shot sent"
+                        elif ready:
+                            self.auto_mode = ""
+                            self._fire_once()
+                        else:
+                            self.status_text = "Centered; waiting for firing window"
+
+            fps = 0.0
+            if len(self.camera_wall_times) >= 2:
+                elapsed = self.camera_wall_times[-1] - self.camera_wall_times[0]
+                fps = (len(self.camera_wall_times) - 1) / elapsed if elapsed > 0 else 0.0
+            camera_online = self.camera_wall > 0.0 and time.monotonic() - self.camera_wall < 1.0
+            chassis_online = self.odom_wall > 0.0 and time.monotonic() - self.odom_wall < 1.0
+            shooter_online = self.shooter is not None and self.shooter.poll() is None
+            if metrics:
+                dx, dy, distance, vx, pred_x, _height_ok, ready, _source = metrics
+            else:
+                dx = dy = distance = vx = pred_x = 0.0
+                ready = False
+            fields = (
+                "STATE", "{:.1f}".format(fps), "{:.1f}".format(self.mean_luma),
+                "1" if chassis_online else "0", "1" if shooter_online else "0",
+                "1" if camera_online else "0", self.kind, str(self.target_id),
+                "{:.1f}".format(self.aim_x), "{:.1f}".format(self.aim_y),
+                "{:.2f}".format(distance), "{:+.3f}".format(dx),
+                "{:+.3f}".format(dy), "{:+.3f}".format(vx),
+                "{:+.3f}".format(pred_x), "1" if ready else "0",
+                self.status_text.replace("|", "/"), self.last_shot_text.replace("|", "/"),
+                "{:.2f}".format(self.rotating_lead), "{:.2f}".format(self.moving_lead),
+                "{:.3f}".format(self.rotating_y_low), "{:.3f}".format(self.rotating_y_high),
+                "{:.3f}".format(self.lateral_tolerance), str(self.pulse_ms),
+                "{:.3f}".format(self.distance),
+            )
+            self._send("|".join(fields))
+            if self.preview_seq != self.sent_preview_seq:
+                self._send("FRAME|" + self.preview_b64)
+                self.sent_preview_seq = self.preview_seq
+
+        def close(self):
+            self.auto_mode = ""
+            self.jog_direction = ""
+            self._publish_stop(repeats=10)
+            self._stop_shooter()
+            try:
+                self.server.close()
+            except OSError:
+                pass
+
+    rclpy.init()
+    def handle_sigterm(_signum, _frame):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, handle_sigterm)
+    node = AimShootTuner(port)
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.close()
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+def run_host_ui(port):
+    import gi
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import Gdk, GdkPixbuf, GLib, Gtk
+
+    css = b"""
+    window, dialog { background: #0F141B; color: #E7EDF5; }
+    label { color: #E7EDF5; }
+    frame { border: 1px solid #263142; border-radius: 8px; padding: 8px; }
+    frame > label { color: #85B8FF; font-weight: bold; }
+    button { background: #202B39; color: #F3F6FA; border: 1px solid #35445A; border-radius: 7px; padding: 9px 12px; }
+    button:hover { background: #2C3B4F; }
+    button.shoot { background: #245CB5; font-weight: bold; }
+    button.emergency { background: #B32632; color: #FFFFFF; font-weight: bold; }
+    button.auto { background: #236A50; font-weight: bold; }
+    entry, spinbutton { background: #111923; color: #E7EDF5; border: 1px solid #35445A; padding: 5px; }
+    """
+    provider = Gtk.CssProvider()
+    provider.load_from_data(css)
+    Gtk.StyleContext.add_provider_for_screen(
+        Gdk.Screen.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+    )
+
+    class TunerWindow(Gtk.Window):
+        def __init__(self):
+            super().__init__(title="Abot 瞄准射击控制台")
+            self.set_default_size(1360, 820)
+            self.set_resizable(True)
+            self.sock = socket.create_connection(("127.0.0.1", int(port)), timeout=5.0)
+            self.sock.setblocking(False)
+            self.rx_buffer = b""
+            self.state = {}
+            self.kind = "ring"
+            self.target_id = 0
+            self.fire_available = True
+            self.last_shot_request = 0.0
+            self._build_ui()
+            GLib.io_add_watch(self.sock, GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, self._read_socket)
+            self.connect("destroy", self._close)
+
+        def _send(self, text):
+            try:
+                self.sock.sendall((text + "\n").encode("utf-8"))
+            except OSError:
+                self.status.set_text("连接断开；请关闭并重新打开调参工具")
+
+        def _button(self, label, callback, css_class=None):
+            button = Gtk.Button(label=label)
+            if css_class:
+                button.get_style_context().add_class(css_class)
+            button.connect("clicked", callback)
+            return button
+
+        def _frame(self, title):
+            box = Gtk.Frame(label=title)
+            box.set_shadow_type(Gtk.ShadowType.NONE)
+            return box
+
+        def _build_ui(self):
+            root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+            root.set_border_width(14)
+            self.add(root)
+            top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=20)
+            title = Gtk.Label()
+            title.set_markup('<span size="large" weight="bold">Abot 瞄准射击控制台</span>')
+            top.pack_start(title, False, False, 0)
+            self.camera_status = Gtk.Label(label="相机 -- Hz | 亮度 --")
+            top.pack_start(self.camera_status, True, True, 0)
+            self.link_status = Gtk.Label(label="底盘离线 | 发射器离线")
+            top.pack_end(self.link_status, False, False, 0)
+            root.pack_start(top, False, False, 0)
+
+            content = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
+            root.pack_start(content, True, True, 0)
+            left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            content.pack_start(left, False, False, 0)
+            self.preview = Gtk.Image()
+            self.preview.set_size_request(640, 480)
+            event_box = Gtk.EventBox()
+            event_box.add_events(int(Gdk.EventMask.BUTTON_PRESS_MASK))
+            event_box.add(self.preview)
+            event_box.connect("button-press-event", self._preview_click)
+            left.pack_start(event_box, False, False, 0)
+            self.readiness = Gtk.Label(label="击发窗未就绪")
+            self.readiness.set_xalign(0.0)
+            left.pack_start(self.readiness, False, False, 0)
+            self.last_shot = Gtk.Label(label="最近一发：--")
+            self.last_shot.set_xalign(0.0)
+            left.pack_start(self.last_shot, False, False, 0)
+
+            right = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=9)
+            content.pack_start(right, True, True, 0)
+            self._build_target_card(right)
+            self._build_control_card(right)
+            self._build_calibration_card(right)
+            self._build_parameter_card(right)
+
+            save = self._button("保存参数到 car_env.sh", lambda _b: self._send("save"), "shoot")
+            root.pack_end(save, False, False, 0)
+            self.status = Gtk.Label(label="正在连接 ROS 2 调参服务…")
+            self.status.set_xalign(0.0)
+            root.pack_end(self.status, False, False, 0)
+
+        def _build_target_card(self, parent):
+            frame = self._frame("目标选择")
+            grid = Gtk.Grid(column_spacing=8, row_spacing=8, margin=8)
+            frame.add(grid)
+            parent.pack_start(frame, False, False, 0)
+            self.target_spin = Gtk.SpinButton.new_with_range(0, 8, 1)
+            self.target_spin.set_value(0)
+            self.target_spin.connect("value-changed", self._target_changed)
+            self.target_radios = {}
+            group = None
+            for column, (kind, title) in enumerate((("ring", "0 环靶"), ("rotating", "1–5 旋转"), ("moving", "6–8 移动"))):
+                radio = Gtk.RadioButton.new_with_label_from_widget(group, title)
+                if group is None:
+                    group = radio
+                radio.connect("toggled", self._kind_changed, kind)
+                grid.attach(radio, column, 0, 1, 1)
+                self.target_radios[kind] = radio
+            grid.attach(Gtk.Label(label="靶号"), 0, 1, 1, 1)
+            grid.attach(self.target_spin, 1, 1, 1, 1)
+            snap = self._button("吸附当前靶心 (Snap IDx)", lambda _b: self._send("snap"))
+            grid.attach(snap, 2, 1, 1, 1)
+
+        def _build_control_card(self, parent):
+            frame = self._frame("对准与点动")
+            grid = Gtk.Grid(column_spacing=7, row_spacing=7, margin=8)
+            frame.add(grid)
+            parent.pack_start(frame, False, False, 0)
+            left = Gtk.Button(label="底盘左移 · 按住")
+            right = Gtk.Button(label="底盘右移 · 按住")
+            left.connect("button-press-event", lambda *_: self._send("jog|left"))
+            left.connect("button-release-event", lambda *_: self._send("jog|stop"))
+            right.connect("button-press-event", lambda *_: self._send("jog|right"))
+            right.connect("button-release-event", lambda *_: self._send("jog|stop"))
+            grid.attach(left, 0, 0, 1, 1)
+            grid.attach(self._button("点射 1 发", lambda _b: self._fire_with_cooldown("fire"), "shoot"), 1, 0, 1, 1)
+            grid.attach(right, 2, 0, 1, 1)
+            grid.attach(self._button("仅自动对准目标", lambda _b: self._send("auto|aim"), "auto"), 0, 1, 2, 1)
+            grid.attach(self._button("自动对准并射击", lambda _b: self._fire_with_cooldown("auto|shoot"), "shoot"), 2, 1, 1, 1)
+            grid.attach(self._button("紧急停止", lambda _b: self._send("stop"), "emergency"), 0, 2, 3, 1)
+
+        def _build_calibration_card(self, parent):
+            frame = self._frame("静止准星校准")
+            grid = Gtk.Grid(column_spacing=7, row_spacing=7, margin=8)
+            frame.add(grid)
+            parent.pack_start(frame, False, False, 0)
+            grid.attach(self._button("← 1 cm", lambda _b: self._send("adjust|-1|0")), 0, 0, 1, 1)
+            grid.attach(self._button("→ 1 cm", lambda _b: self._send("adjust|1|0")), 1, 0, 1, 1)
+            grid.attach(self._button("↑ 1 cm", lambda _b: self._send("adjust|0|-1")), 2, 0, 1, 1)
+            grid.attach(self._button("↓ 1 cm", lambda _b: self._send("adjust|0|1")), 3, 0, 1, 1)
+            grid.attach(self._button("重置光心", lambda _b: self._send("reset")), 4, 0, 1, 1)
+
+        def _build_parameter_card(self, parent):
+            frame = self._frame("动态参数")
+            grid = Gtk.Grid(column_spacing=6, row_spacing=6, margin=8)
+            frame.add(grid)
+            parent.pack_start(frame, True, True, 0)
+            for col, text in enumerate(("参数", "-20", "-10", "+10", "+20")):
+                grid.attach(Gtk.Label(label=text), col, 0, 1, 1)
+            self.rot_lead = Gtk.Label(label="0 ms")
+            self.move_lead = Gtk.Label(label="0 ms")
+            for row, (kind, label, value_label) in enumerate((("rotating", "旋转靶提前量", self.rot_lead), ("moving", "移动靶提前量", self.move_lead)), start=1):
+                grid.attach(Gtk.Label(label=label), 0, row, 1, 1)
+                grid.attach(value_label, 1, row, 1, 1)
+                for col, delta in enumerate((-20, -10, 10, 20), start=2):
+                    button = self._button("{:+d} ms".format(delta), lambda _b, k=kind, d=delta: self._send("lead|{}|{}".format(k, d)))
+                    grid.attach(button, col, row, 1, 1)
+            row = 3
+            grid.attach(Gtk.Label(label="旋转高度窗 low / high"), 0, row, 2, 1)
+            self.low_spin = Gtk.SpinButton.new_with_range(-2.0, 2.0, 0.01)
+            self.high_spin = Gtk.SpinButton.new_with_range(-2.0, 2.0, 0.01)
+            self.low_spin.set_value(-0.50)
+            self.high_spin.set_value(0.50)
+            self.low_spin.connect("value-changed", lambda widget: self._send("window|low|{:.3f}".format(widget.get_value())))
+            self.high_spin.connect("value-changed", lambda widget: self._send("window|high|{:.3f}".format(widget.get_value())))
+            grid.attach(self.low_spin, 2, row, 1, 1)
+            grid.attach(self.high_spin, 3, row, 1, 1)
+            grid.attach(Gtk.Label(label="环靶容差"), 0, 4, 1, 1)
+            self.tolerance = Gtk.Label(label="0.010 m")
+            grid.attach(self.tolerance, 1, 4, 1, 1)
+            grid.attach(Gtk.Label(label="固定靶距"), 0, 6, 1, 1)
+            self.distance_spin = Gtk.SpinButton.new_with_range(0.2, 4.0, 0.05)
+            self.distance_spin.set_value(1.50)
+            self.distance_spin.connect(
+                "value-changed",
+                lambda widget: self._send("distance|{:.3f}".format(widget.get_value())),
+            )
+            grid.attach(self.distance_spin, 1, 6, 2, 1)
+            grid.attach(Gtk.Label(label="准星坐标"), 3, 6, 1, 1)
+            self.aim_label = Gtk.Label(label="(0, 0)")
+            grid.attach(self.aim_label, 4, 6, 1, 1)
+            grid.attach(self._button("-0.005 m", lambda _b: self._send("tolerance|-0.005")), 2, 4, 1, 1)
+            grid.attach(self._button("+0.005 m", lambda _b: self._send("tolerance|0.005")), 3, 4, 1, 1)
+            grid.attach(Gtk.Label(label="发射脉宽"), 0, 5, 1, 1)
+            self.pulse = Gtk.Label(label="180 ms")
+            grid.attach(self.pulse, 1, 5, 1, 1)
+            grid.attach(self._button("-20 ms", lambda _b: self._send("pulse|-20")), 2, 5, 1, 1)
+            grid.attach(self._button("+20 ms", lambda _b: self._send("pulse|20")), 3, 5, 1, 1)
+
+        def _kind_changed(self, radio, kind):
+            if not radio.get_active():
+                return
+            self.kind = kind
+            value = {"ring": 0, "rotating": 1, "moving": 6}[kind]
+            self.target_spin.set_range(*({"ring": (0, 0), "rotating": (1, 5), "moving": (6, 8)}[kind]))
+            self.target_spin.set_value(value)
+
+        def _target_changed(self, widget):
+            self.target_id = int(widget.get_value())
+            self._send("target|{}|{}".format(self.kind, self.target_id))
+
+        def _fire_with_cooldown(self, command):
+            now = time.monotonic()
+            if now - self.last_shot_request < 1.0:
+                self.status.set_text("点射冷却中，请等待 1 秒")
+                return
+            self.last_shot_request = now
+            self._send(command)
+
+        def _preview_click(self, _widget, event):
+            x = max(0.0, min(639.0, event.x))
+            y = max(0.0, min(479.0, event.y))
+            self._send("click|{:.1f}|{:.1f}".format(x, y))
+            return True
+
+        def _read_socket(self, source, condition):
+            if condition & (GLib.IO_HUP | GLib.IO_ERR):
+                self.status.set_text("ROS 2 调参服务连接已断开")
+                return False
+            try:
+                chunk = self.sock.recv(262144)
+                if not chunk:
+                    self.status.set_text("ROS 2 调参服务连接已关闭")
+                    return False
+                self.rx_buffer += chunk
+                while b"\n" in self.rx_buffer:
+                    raw, self.rx_buffer = self.rx_buffer.split(b"\n", 1)
+                    self._handle_packet(raw.decode("ascii", "replace"))
+            except BlockingIOError:
+                pass
+            except OSError:
+                return False
+            return True
+
+        def _handle_packet(self, packet):
+            if packet.startswith("FRAME|"):
+                encoded = packet[6:]
+                try:
+                    loader = GdkPixbuf.PixbufLoader.new_with_type("jpeg")
+                    loader.write(base64.b64decode(encoded))
+                    loader.close()
+                    self.preview.set_from_pixbuf(loader.get_pixbuf())
+                except Exception as exc:
+                    self.status.set_text("画面解码失败：{}".format(exc))
+                return
+            fields = packet.split("|")
+            if len(fields) < 25 or fields[0] != "STATE":
+                return
+            fps, luma = float(fields[1]), float(fields[2])
+            self.camera_status.set_text("相机 {:.1f} Hz | mean_luma {:.1f}".format(fps, luma))
+            self.camera_status.get_style_context().remove_class("warning")
+            if luma < 40.0:
+                self.camera_status.override_color(Gtk.StateFlags.NORMAL, Gdk.RGBA(1.0, 0.73, 0.16, 1.0))
+            else:
+                self.camera_status.override_color(Gtk.StateFlags.NORMAL, Gdk.RGBA(0.88, 0.92, 0.97, 1.0))
+            self.link_status.set_text(
+                ("底盘在线" if fields[3] == "1" else "底盘离线")
+                + " | " + ("发射器在线" if fields[4] == "1" else "发射器离线")
+                + " | " + ("相机在线" if fields[5] == "1" else "相机离线")
+            )
+            self.readiness.set_text(
+                "击发窗就绪 · ID{} · pred_x {} m · dx {} m · dy {} m · vx {} m/s · z {} m".format(
+                    fields[7], fields[14], fields[11], fields[12], fields[13], fields[10]
+                ) if fields[15] == "1" else
+                "击发窗未就绪 · ID{} · pred_x {} m · dx {} m · dy {} m · vx {} m/s · z {} m".format(
+                    fields[7], fields[14], fields[11], fields[12], fields[13], fields[10]
+                )
+            )
+            self.last_shot.set_text("最近一发：" + fields[17])
+            self.status.set_text(fields[16])
+            self.aim_label.set_text("({}, {})".format(fields[8], fields[9]))
+            self.rot_lead.set_text("{} ms".format(fields[18]))
+            self.move_lead.set_text("{} ms".format(fields[19]))
+            if abs(self.low_spin.get_value() - float(fields[20])) > 0.005:
+                self.low_spin.set_value(float(fields[20]))
+            if abs(self.high_spin.get_value() - float(fields[21])) > 0.005:
+                self.high_spin.set_value(float(fields[21]))
+            self.tolerance.set_text("{} m".format(fields[22]))
+            self.pulse.set_text("{} ms".format(fields[23]))
+            if abs(self.distance_spin.get_value() - float(fields[24])) > 0.01:
+                self.distance_spin.set_value(float(fields[24]))
+
+        def _close(self, *_args):
+            try:
+                self._send("stop")
+                self.sock.close()
+            except OSError:
+                pass
+            Gtk.main_quit()
+
+    window = TunerWindow()
+    window.show_all()
+    Gtk.main()
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--mode", choices=("node", "host-ui"), default="node")
+    parser.add_argument("--port", type=int, default=UI_PORT)
+    args = parser.parse_args()
+    if args.mode == "host-ui":
+        run_host_ui(args.port)
+    else:
+        run_ros_node(args.port)
+
+
+if __name__ == "__main__":
+    main()

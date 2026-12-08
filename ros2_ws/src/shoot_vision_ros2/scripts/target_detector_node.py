@@ -11,6 +11,7 @@ import numpy as np
 import rclpy
 from ament_index_python.packages import get_package_share_directory
 from cv_bridge import CvBridge
+from rcl_interfaces.msg import SetParametersResult
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import CameraInfo, Image
@@ -342,6 +343,7 @@ class TargetDetector(Node):
         self._preview_period = 1.0 / 15.0
         self.detections_pub = self.create_publisher(MarkerArray, "/target/detections", 10)
         self.image_pub = self.create_publisher(Image, "/target/detection_image", 10)
+        self.add_on_set_parameters_callback(self._on_parameters_change)
         self.create_subscription(CameraInfo, self.camera_info_topic, self.camera_info, 10)
         self.create_subscription(
             Image,
@@ -359,6 +361,28 @@ class TargetDetector(Node):
                 self.aruco_pose_mode, self.fixed_target_distance, aim_u, aim_v, aim_source
             )
         )
+
+    def _on_parameters_change(self, parameters):
+        updates = {}
+        for parameter in parameters:
+            if parameter.name not in ("aim_pixel_x", "aim_pixel_y", "fixed_target_distance"):
+                continue
+            value = float(parameter.value)
+            if not np.isfinite(value):
+                return SetParametersResult(successful=False, reason="{} must be finite".format(parameter.name))
+            if parameter.name == "fixed_target_distance" and value <= 0.1:
+                return SetParametersResult(
+                    successful=False,
+                    reason="fixed_target_distance must be greater than 0.1 m",
+                )
+            updates[parameter.name] = value
+
+        self.aim_pixel_x = updates.get("aim_pixel_x", self.aim_pixel_x)
+        self.aim_pixel_y = updates.get("aim_pixel_y", self.aim_pixel_y)
+        self.fixed_target_distance = updates.get(
+            "fixed_target_distance", self.fixed_target_distance
+        )
+        return SetParametersResult(successful=True)
 
     def target_callback(self, message):
         self.active_target_id = int(message.data)

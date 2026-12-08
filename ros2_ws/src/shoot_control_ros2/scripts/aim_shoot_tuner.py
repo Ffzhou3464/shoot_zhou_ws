@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Host GTK window and container ROS node for real-car aim tuning."""
+"""Two modes: --mode node runs the container ROS 2 node; --mode host-ui runs the host GTK 3 console."""
 
 import argparse
 import base64
@@ -75,6 +75,7 @@ def run_ros_node(port):
             self.preview_b64 = ""
             self.preview_seq = 0
             self.sent_preview_seq = 0
+            self.last_preview_sent_wall = 0.0
             self.fx, self.fy = 671.38664, 668.23485
             self.aim_x = float(os.environ.get("AIM_PIXEL_X", "0") or 0.0)
             self.aim_y = float(os.environ.get("AIM_PIXEL_Y", "0") or 0.0)
@@ -177,7 +178,7 @@ def run_ros_node(port):
         def _preview_cb(self, message):
             try:
                 frame = self.bridge.imgmsg_to_cv2(message, desired_encoding="bgr8")
-                ok, encoded = cv2.imencode(".bmp", frame)
+                ok, encoded = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 92])
                 if ok:
                     self.preview_b64 = base64.b64encode(encoded.tobytes()).decode("ascii")
                     self.preview_seq += 1
@@ -596,9 +597,14 @@ def run_ros_node(port):
                 "{:.3f}".format(self.distance),
             )
             self._send("|".join(fields))
-            if self.preview_seq != self.sent_preview_seq:
+            now = time.monotonic()
+            if (
+                self.preview_seq != self.sent_preview_seq
+                and now - self.last_preview_sent_wall >= 0.033
+            ):
                 self._send("FRAME|" + self.preview_b64)
                 self.sent_preview_seq = self.preview_seq
+                self.last_preview_sent_wall = now
 
         def close(self):
             self.auto_mode = ""
@@ -884,16 +890,25 @@ def run_host_ui(port):
                 self.status.set_text("ROS 2 调参服务连接已断开")
                 return False
             try:
-                chunk = self.sock.recv(262144)
-                if not chunk:
-                    self.status.set_text("ROS 2 调参服务连接已关闭")
-                    return False
-                self.rx_buffer += chunk
+                while True:
+                    try:
+                        chunk = self.sock.recv(262144)
+                    except BlockingIOError:
+                        break
+                    if not chunk:
+                        self.status.set_text("ROS 2 调参服务连接已关闭")
+                        return False
+                    self.rx_buffer += chunk
+                latest_frame = None
                 while b"\n" in self.rx_buffer:
                     raw, self.rx_buffer = self.rx_buffer.split(b"\n", 1)
-                    self._handle_packet(raw.decode("utf-8", "replace"))
-            except BlockingIOError:
-                pass
+                    packet = raw.decode("utf-8", "replace")
+                    if packet.startswith("FRAME|"):
+                        latest_frame = packet
+                    else:
+                        self._handle_packet(packet)
+                if latest_frame is not None:
+                    self._handle_packet(latest_frame)
             except OSError:
                 return False
             return True
@@ -902,7 +917,7 @@ def run_host_ui(port):
             if packet.startswith("FRAME|"):
                 encoded = packet[6:]
                 try:
-                    loader = GdkPixbuf.PixbufLoader.new_with_type("bmp")
+                    loader = GdkPixbuf.PixbufLoader.new_with_type("jpeg")
                     loader.write(base64.b64decode(encoded))
                     loader.close()
                     self.preview.set_from_pixbuf(loader.get_pixbuf())

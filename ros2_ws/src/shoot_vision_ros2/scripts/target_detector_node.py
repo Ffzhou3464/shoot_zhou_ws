@@ -133,7 +133,6 @@ def draw_detection_overlay(image, cx, cy, aruco_items, ring=None):
         cv2.polylines(image, [polygon], True, green, 2, cv2.LINE_AA)
         min_x = int(np.floor(points[:, 0].min()))
         min_y = int(np.floor(points[:, 1].min()))
-        max_x = int(np.ceil(points[:, 0].max()))
         max_y = int(np.ceil(points[:, 1].max()))
         label = str(target_id)
         (text_width, text_height), baseline = cv2.getTextSize(label, font, 0.45, 1)
@@ -170,7 +169,7 @@ def draw_detection_overlay(image, cx, cy, aruco_items, ring=None):
             hud_y = min(8, max(0, height - hud_height))
             cv2.rectangle(image, (hud_x, hud_y), (hud_x + hud_width, hud_y + hud_height), dark, -1)
             text_y = hud_y + padding
-            for (_, text, color), ((text_width, text_height), baseline) in zip(hud_rows, row_sizes):
+            for (_, text, color), ((_, text_height), baseline) in zip(hud_rows, row_sizes):
                 text_y += text_height
                 cv2.putText(image, text, (hud_x + padding, text_y), font, 0.42, color, 1, cv2.LINE_AA)
                 text_y += baseline + row_gap
@@ -355,7 +354,7 @@ class TargetDetector(Node):
             self._y_band_streak = 0
             self._y_band_refresh = 8
             self._y_band_margin = 80
-            self._lk_max_miss = max(0, int(os.environ.get("ARUCO_LK_MAX_MISS", "4") or "4"))
+            self._lk_max_miss = max(0, int(os.environ.get("ARUCO_LK_MAX_MISS", "8") or "8"))
             self._prev_gray_wall = 0.0
             self._tracked_markers = {}
         self._last_preview_wall = 0.0
@@ -496,6 +495,8 @@ class TargetDetector(Node):
         self._last_aruco_roi = (x0, y0, x1, y1)
 
     def _detect_real_markers(self, gray):
+        # 实车先以 2× 图像解码，再用局部模板块接力短暂漏检。
+        # 检出与接力结果共同更新固定槽位 HUD。
         now_wall = time.monotonic()
 
         def _run_upscaled_detect(sub_gray, y_offset=0):
@@ -571,7 +572,7 @@ class TargetDetector(Node):
                     continue
                 match = cv2.matchTemplate(search_roi, patch, cv2.TM_CCOEFF_NORMED)
                 _min_score, score, _min_loc, max_loc = cv2.minMaxLoc(match)
-                if score < 0.75:
+                if score < 0.72:
                     continue
                 new_px0 = sx0 + max_loc[0]
                 new_py0 = sy0 + max_loc[1]

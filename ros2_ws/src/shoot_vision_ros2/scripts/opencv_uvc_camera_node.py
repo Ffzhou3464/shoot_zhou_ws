@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Lightweight OpenCV V4L2/UVC camera node publishing raw frames and CameraInfo."""
+"""UVC camera defaults: rotate 180° and flip principal point; sharpness 3/contrast 32; Soft AE luma 110, exposure capped at 140."""
 
 from pathlib import Path
 import os

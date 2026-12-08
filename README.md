@@ -36,7 +36,7 @@ source ros2_ws/install/setup.bash
 
 ## 实车命令行部署
 
-实车部署使用 `docker/run_real_car.sh` 热挂载选定的 ROS 2 源码、launch 与 YAML，无需因这些文件改动重建镜像。UVC 相机默认 60 Hz，Soft AE 默认开启；目标码默认 5 cm `alvar_5x5`，检测频率参数为 120 Hz。实车完整流程默认使用 Nav2+MPPI，`fast_omni_executor:=false`。具体环境变量、雷达/音频接入和现场验收步骤见[实车部署文档](REAL_CAR_DEPLOY.md)。
+实车部署使用 `docker/run_real_car.sh` 热挂载选定的 ROS 2 源码、launch 与 YAML，无需因这些文件改动重建镜像。UVC 相机默认 60 Hz、旋转 180°，Soft AE 目标亮度为 110；目标码默认 5 cm `alvar_5x5`，固定相机靶距 1.35 m。实车完整流程默认使用 Nav2+MPPI，`fast_omni_executor:=false`。`docker/aim_shoot_tune.sh` 启动车端 ROS 2 调参节点和宿主机原生 GTK 瞄准界面，界面逻辑位于 `aim_shoot_tuner.py`。具体环境变量、雷达/音频接入和现场验收步骤见[实车部署文档](REAL_CAR_DEPLOY.md)。
 
 首次部署时，将仓库和离线镜像包复制到实车并导入镜像：
 

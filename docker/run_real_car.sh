@@ -262,6 +262,7 @@ if [[ "$mode" == slam ]]; then
     fi
 elif [[ "$mode" == start ]]; then
     wait_for_active /bt_navigator
+    launch_logged overlay python3 /tmp/field_overlay_publisher.py
     if [[ "${ENABLE_RVIZ:-1}" == 1 && -n "${DISPLAY:-}" ]] && command -v rviz2 >/dev/null 2>&1; then
         launch_logged rviz rviz2 -d /ws/ros2_ws/install/shoot_bringup/share/shoot_bringup/config/real_car.rviz
     fi
@@ -284,6 +285,7 @@ elif [[ "$mode" == start ]]; then
         "${control_args[@]}" > >(tee -a /ws/real_logs/control.log) 2>&1
 else
     wait_for_active /bt_navigator
+    launch_logged overlay python3 /tmp/field_overlay_publisher.py
     echo "Navigation is active. Press Ctrl+C to stop all modules."
     wait "$nav_pid"
 fi'
@@ -596,6 +598,7 @@ if [[ "${SHOOT_MOUNT_SRC:-1}" != 0 ]]; then
         "$ROOT/ros2_ws/src/shoot_bringup/launch/real_car.launch.py"
         "$ROOT/ros2_ws/src/abot_model/urdf/abot_model.urdf"
         "$ROOT/ros2_ws/src/shoot_bringup/scripts/scan_box_filter.py"
+        "$ROOT/ros2_ws/src/shoot_bringup/scripts/field_overlay_publisher.py"
         "$ROOT/ros2_ws/src/abot_driver_ros2/config/driver.yaml"
         "$ROOT/ros2_ws/src/abot_driver_ros2/config/hardware_ekf.yaml"
         "$ROOT/ros2_ws/src/abot_driver_ros2/launch/hardware.launch.py"
@@ -616,6 +619,7 @@ if [[ "${SHOOT_MOUNT_SRC:-1}" != 0 ]]; then
         "/ws/ros2_ws/install/shoot_bringup/share/shoot_bringup/launch/real_car.launch.py"
         "/ws/ros2_ws/install/abot_model/share/abot_model/urdf/abot_model.urdf"
         "/ws/ros2_ws/install/shoot_bringup/lib/shoot_bringup/scan_box_filter.py"
+        "/tmp/field_overlay_publisher.py"
         "/ws/ros2_ws/install/abot_driver_ros2/share/abot_driver_ros2/config/driver.yaml"
         "/ws/ros2_ws/install/abot_driver_ros2/share/abot_driver_ros2/config/hardware_ekf.yaml"
         "/ws/ros2_ws/install/abot_driver_ros2/share/abot_driver_ros2/launch/hardware.launch.py"

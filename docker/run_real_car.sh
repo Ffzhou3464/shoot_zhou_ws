@@ -262,6 +262,9 @@ if [[ "$mode" == slam ]]; then
     fi
 elif [[ "$mode" == start ]]; then
     wait_for_active /bt_navigator
+    if [[ "${ENABLE_RVIZ:-1}" == 1 && -n "${DISPLAY:-}" ]] && command -v rviz2 >/dev/null 2>&1; then
+        launch_logged rviz rviz2 -d /ws/ros2_ws/install/shoot_bringup/share/shoot_bringup/config/real_car.rviz
+    fi
     ros2 topic pub --once /shoot_sim/target_id std_msgs/msg/UInt8 "{data: 255}" >/dev/null 2>&1 || true
     while true; do
         read -r -p "输入 1 起跑（q 退出）：" start_key || exit 1
@@ -568,6 +571,7 @@ docker_args=(
     -e "CAMERA_GAIN=${CAMERA_GAIN:-}"
     -e "CAMERA_SOFT_AE=${CAMERA_SOFT_AE:-1}"
     -e "CAMERA_ROTATE_180=${CAMERA_ROTATE_180:-1}"
+    -e "ENABLE_RVIZ=${ENABLE_RVIZ:-1}"
 )
 if [[ "${SHOOT_MOUNT_SRC:-1}" != 0 ]]; then
     host_paths=(

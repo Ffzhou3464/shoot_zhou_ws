@@ -378,11 +378,28 @@ def run_ros_node(port):
             buffers = {}
             connections = []
             while rclpy.ok():
+                closed = [connection for connection in connections if connection.fileno() < 0]
+                for connection in closed:
+                    connections.remove(connection)
+                    buffers.pop(connection, None)
+                    with self.client_lock:
+                        if connection in self.ui_clients:
+                            self.ui_clients.remove(connection)
                 try:
                     readable, _, _ = __import__("select").select(
                         [self.server] + connections, [], [], 0.1
                     )
-                except (OSError, ValueError):
+                except ValueError:
+                    closed = [connection for connection in connections if connection.fileno() < 0]
+                    for connection in closed:
+                        connections.remove(connection)
+                        buffers.pop(connection, None)
+                        with self.client_lock:
+                            if connection in self.ui_clients:
+                                self.ui_clients.remove(connection)
+                    time.sleep(0.1)
+                    continue
+                except OSError:
                     break
                 for ready in readable:
                     if ready is self.server:
@@ -405,7 +422,8 @@ def run_ros_node(port):
                             raw, buffers[ready] = buffers[ready].split(b"\n", 1)
                             self.commands.put(raw.decode("utf-8", "replace"))
                     except OSError:
-                        connections.remove(ready)
+                        if ready in connections:
+                            connections.remove(ready)
                         buffers.pop(ready, None)
                         with self.client_lock:
                             if ready in self.ui_clients:
@@ -422,6 +440,8 @@ def run_ros_node(port):
                 for client in self.ui_clients:
                     try:
                         client.sendall(payload)
+                    except BlockingIOError:
+                        continue
                     except OSError:
                         failed.append(client)
                 for client in failed:
@@ -778,9 +798,7 @@ def run_ros_node(port):
             fields = command.split("|")
             op = fields[0]
             try:
-                if op == "click" and len(fields) == 3:
-                    self._set_active_aim(float(fields[1]), float(fields[2]))
-                elif op == "target" and len(fields) == 3:
+                if op == "target" and len(fields) == 3:
                     kind, target_id = fields[1], int(fields[2])
                     ranges = {"ring": range(0, 1), "rotating": range(1, 6), "moving": range(6, 9)}
                     if kind in ranges and target_id in ranges[kind]:
@@ -1206,6 +1224,8 @@ def run_host_ui(port):
             self.marker_values = {}
             self.fire_available = True
             self.last_shot_request = 0.0
+            self._syncing_controls = False
+            self.cal_step_cm = 0.2
             self._build_ui()
             self.connect("destroy", self._close)
             GLib.timeout_add(200, self._try_connect)
@@ -1292,11 +1312,7 @@ def run_host_ui(port):
             self.preview.set_size_request(640, 480)
             self.preview.set_halign(Gtk.Align.START)
             self.preview.set_valign(Gtk.Align.START)
-            event_box = Gtk.EventBox()
-            event_box.add_events(int(Gdk.EventMask.BUTTON_PRESS_MASK))
-            event_box.add(self.preview)
-            event_box.connect("button-press-event", self._preview_click)
-            left.pack_start(event_box, False, False, 0)
+            left.pack_start(self.preview, False, False, 0)
             self.readiness = Gtk.Label(label="击发窗未就绪")
             self.readiness.set_size_request(640, -1)
             self.readiness.set_ellipsize(Pango.EllipsizeMode.END)
@@ -1338,7 +1354,7 @@ def run_host_ui(port):
             grid = Gtk.Grid(column_spacing=6, row_spacing=6, margin=6)
             frame.add(grid)
             parent.pack_start(frame, False, False, 0)
-            self.target_spin = Gtk.SpinButton.new_with_range(0, 8, 1)
+            self.target_spin = Gtk.SpinButton.new_with_range(0, 0, 1)
             self.target_spin.set_value(0)
             self.target_spin.connect("value-changed", self._target_changed)
             self.target_radios = {}
@@ -1411,8 +1427,12 @@ def run_host_ui(port):
             right = Gtk.Button(label="底盘右移 · 按住")
             left.connect("button-press-event", lambda *_: self._send("jog|left"))
             left.connect("button-release-event", lambda *_: self._send("jog|stop"))
+            left.connect("leave-notify-event", self._stop_jog_on_focus_loss)
+            left.connect("focus-out-event", self._stop_jog_on_focus_loss)
             right.connect("button-press-event", lambda *_: self._send("jog|right"))
             right.connect("button-release-event", lambda *_: self._send("jog|stop"))
+            right.connect("leave-notify-event", self._stop_jog_on_focus_loss)
+            right.connect("focus-out-event", self._stop_jog_on_focus_loss)
             grid.attach(left, 0, 0, 1, 1)
             grid.attach(self._button("点射 1 发", lambda _b: self._fire_with_cooldown("fire"), "shoot"), 1, 0, 1, 1)
             grid.attach(right, 2, 0, 1, 1)
@@ -1425,11 +1445,65 @@ def run_host_ui(port):
             grid = Gtk.Grid(column_spacing=6, row_spacing=6, margin=6)
             frame.add(grid)
             parent.pack_start(frame, False, False, 0)
-            grid.attach(self._button("← 1 cm", lambda _b: self._send("adjust|-1|0")), 0, 0, 1, 1)
-            grid.attach(self._button("→ 1 cm", lambda _b: self._send("adjust|1|0")), 1, 0, 1, 1)
-            grid.attach(self._button("↑ 1 cm", lambda _b: self._send("adjust|0|-1")), 2, 0, 1, 1)
-            grid.attach(self._button("↓ 1 cm", lambda _b: self._send("adjust|0|1")), 3, 0, 1, 1)
+            self.cal_direction_buttons = {}
+            steps = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            step_group = None
+            for label, step in (("0.2 cm", 0.2), ("0.5 cm", 0.5), ("1 cm", 1.0)):
+                radio = Gtk.RadioButton.new_with_label_from_widget(step_group, label)
+                if step_group is None:
+                    step_group = radio
+                radio.connect("toggled", self._cal_step_changed, step)
+                steps.pack_start(radio, False, False, 0)
+                if step == self.cal_step_cm:
+                    radio.set_active(True)
+            steps.set_hexpand(True)
+            grid.attach(steps, 0, 0, 4, 1)
             grid.attach(self._button("重置光心", lambda _b: self._send("reset")), 4, 0, 1, 1)
+
+            directions = (
+                ("left", "←", -1.0, 0.0),
+                ("right", "→", 1.0, 0.0),
+                ("up", "↑", 0.0, -1.0),
+                ("down", "↓", 0.0, 1.0),
+            )
+            for column, (name, arrow, dx, dy) in enumerate(directions):
+                button = self._button(
+                    "{} {:.1f} cm".format(arrow, self.cal_step_cm),
+                    lambda _button, x=dx, y=dy: self._adjust_calibration(x, y),
+                )
+                self.cal_direction_buttons[name] = (button, arrow)
+                grid.attach(button, column, 1, 1, 1)
+
+        def _cal_step_changed(self, radio, step):
+            if not radio.get_active():
+                return
+            self.cal_step_cm = step
+            for button, arrow in self.cal_direction_buttons.values():
+                label = "{} {} cm".format(
+                    arrow, "1" if self.cal_step_cm == 1.0 else "{:.1f}".format(self.cal_step_cm)
+                )
+                button.set_label(label)
+
+        def _adjust_calibration(self, dx_sign, dy_sign):
+            dx_cm = dx_sign * self.cal_step_cm
+            dy_cm = dy_sign * self.cal_step_cm
+            self._send("adjust|{}|{}".format(dx_cm, dy_cm))
+
+        def _stop_jog_on_focus_loss(self, *_args):
+            self._send("jog|stop")
+            return False
+
+        def _low_spin_changed(self, widget):
+            if not self._syncing_controls:
+                self._send("window|low|{:.3f}".format(widget.get_value()))
+
+        def _high_spin_changed(self, widget):
+            if not self._syncing_controls:
+                self._send("window|high|{:.3f}".format(widget.get_value()))
+
+        def _distance_spin_changed(self, widget):
+            if not self._syncing_controls:
+                self._send("distance|{:.3f}".format(widget.get_value()))
 
         def _build_parameter_card(self, parent):
             frame = self._frame("动态参数")
@@ -1450,8 +1524,8 @@ def run_host_ui(port):
             self.high_spin = Gtk.SpinButton.new_with_range(-2.0, 2.0, 0.01)
             self.low_spin.set_value(-0.04)
             self.high_spin.set_value(0.04)
-            self.low_spin.connect("value-changed", lambda widget: self._send("window|low|{:.3f}".format(widget.get_value())))
-            self.high_spin.connect("value-changed", lambda widget: self._send("window|high|{:.3f}".format(widget.get_value())))
+            self.low_spin.connect("value-changed", self._low_spin_changed)
+            self.high_spin.connect("value-changed", self._high_spin_changed)
             grid.attach(self.low_spin, 2, row, 1, 1)
             grid.attach(self.high_spin, 3, row, 1, 1)
             grid.attach(Gtk.Label(label="环靶容差"), 0, 4, 1, 1)
@@ -1460,10 +1534,7 @@ def run_host_ui(port):
             grid.attach(Gtk.Label(label="固定靶距"), 0, 6, 1, 1)
             self.distance_spin = Gtk.SpinButton.new_with_range(0.2, 4.0, 0.05)
             self.distance_spin.set_value(1.35)
-            self.distance_spin.connect(
-                "value-changed",
-                lambda widget: self._send("distance|{:.3f}".format(widget.get_value())),
-            )
+            self.distance_spin.connect("value-changed", self._distance_spin_changed)
             grid.attach(self.distance_spin, 1, 6, 2, 1)
             grid.attach(Gtk.Label(label="准星坐标"), 3, 6, 1, 1)
             self.aim_label = Gtk.Label(label="(0, 0)")
@@ -1496,12 +1567,6 @@ def run_host_ui(port):
                 return
             self.last_shot_request = now
             self._send(command)
-
-        def _preview_click(self, _widget, event):
-            x = max(0.0, min(639.0, event.x))
-            y = max(0.0, min(479.0, event.y))
-            self._send("click|{:.1f}|{:.1f}".format(x, y))
-            return True
 
         def _read_socket(self, source, condition):
             if condition & (GLib.IO_HUP | GLib.IO_ERR):
@@ -1596,14 +1661,18 @@ def run_host_ui(port):
             self.aim_label.set_text("({}, {})".format(fields[8], fields[9]))
             self.rot_lead.set_text("{} ms".format(fields[18]))
             self.move_lead.set_text("{} ms".format(fields[19]))
-            if abs(self.low_spin.get_value() - float(fields[20])) > 0.005:
-                self.low_spin.set_value(float(fields[20]))
-            if abs(self.high_spin.get_value() - float(fields[21])) > 0.005:
-                self.high_spin.set_value(float(fields[21]))
+            self._syncing_controls = True
+            try:
+                if abs(self.low_spin.get_value() - float(fields[20])) > 0.005:
+                    self.low_spin.set_value(float(fields[20]))
+                if abs(self.high_spin.get_value() - float(fields[21])) > 0.005:
+                    self.high_spin.set_value(float(fields[21]))
+                if abs(self.distance_spin.get_value() - float(fields[24])) > 0.01:
+                    self.distance_spin.set_value(float(fields[24]))
+            finally:
+                self._syncing_controls = False
             self.tolerance.set_text("{} m".format(fields[22]))
             self.pulse.set_text("{} ms".format(fields[23]))
-            if abs(self.distance_spin.get_value() - float(fields[24])) > 0.01:
-                self.distance_spin.set_value(float(fields[24]))
 
         def _close(self, *_args):
             try:

@@ -252,6 +252,32 @@ def _bilinear(array, x, y):
     )
 
 
+def _nearest_sdf_safe_point(point, clearance, resolution, minimum=0.30, max_shift=0.15):
+    point = np.asarray(point, dtype=float)
+    if clearance(*point) >= minimum:
+        return tuple(point)
+    max_steps = int(math.floor(max_shift / resolution))
+    offsets = np.arange(-max_steps, max_steps + 1, dtype=float) * resolution
+    candidates = []
+    for du in offsets:
+        for dv in offsets:
+            shift = math.hypot(float(du), float(dv))
+            if shift > max_shift + 1e-9:
+                continue
+            candidate = point + np.asarray([du, dv])
+            value = clearance(*candidate)
+            if value >= minimum:
+                candidates.append((shift, -value, candidate))
+    if not candidates:
+        raise ValueError(
+            "route via point at ({:.2f}, {:.2f}) cannot reach {:.2f} m SDF within {:.2f} m".format(
+                point[0], point[1], minimum, max_shift
+            )
+        )
+    candidates.sort(key=lambda item: (item[0], item[1]))
+    return tuple(candidates[0][2])
+
+
 def _morphological_baffles(local_occ, u0, vtop, resolution, bounds):
     u_min, u_max, v_min, v_max = bounds
     max_gap = max(2, int(round(0.08 / resolution)))
@@ -385,6 +411,11 @@ def generate(map_yaml):
         col, row = _map_to_grid(x, y, origin_x, origin_y, origin_yaw, resolution, width, height)
         return _bilinear(sdf, col, row)
 
+    def route_clearance_local(u, v):
+        x, y = _to_map(np.asarray([[u, v]]), theta)[0]
+        col, row = _map_to_grid(x, y, origin_x, origin_y, origin_yaw, resolution, width, height)
+        return _bilinear(route_sdf, col, row)
+
     corridor_low = back_u + 0.25
     corridor_high = max(corridor_low, baffle_min_u - 0.02)
     corridor_candidates = np.arange(corridor_low, corridor_high + resolution * 0.5, resolution)
@@ -473,6 +504,109 @@ def generate(map_yaml):
             ])
             virtual_baffles.append(_to_map(local_ends, theta).tolist())
     waypoints["virtual_baffles"] = virtual_baffles
+
+    # Build the same synthetic wall geometry consumed by competition_node,
+    # then include it and the published baffle rails in a route-check SDF.
+    ring_local = local_points["ring"]
+    rotating_local = local_points["rotating"]
+    moving_local = local_points["moving"]
+    lane_delta = np.asarray(moving_local) - np.asarray(ring_local)
+    lane_length = float(np.linalg.norm(lane_delta))
+    rotating_yaw_local = math.radians(waypoints["rotating"][2] - theta_yaw)
+    if lane_length < 0.05:
+        tangent = np.asarray([-math.sin(rotating_yaw_local), math.cos(rotating_yaw_local)])
+    else:
+        tangent = lane_delta / lane_length
+    normal = np.asarray([-tangent[1], tangent[0]])
+    facing = np.asarray([math.cos(rotating_yaw_local), math.sin(rotating_yaw_local)])
+    if float(np.dot(normal, facing)) <= 0.0:
+        normal = -normal
+    stations = np.asarray([ring_local, rotating_local, moving_local], dtype=float)
+    p_base = float(np.max(stations @ normal)) + float(waypoints["no_go_offset"])
+    along = stations @ tangent
+    s_start, s_end = float(along.min() - 1.2), float(along.max() + 1.2)
+    no_go_local = []
+    for offset in (0.0, 0.04):
+        p = p_base + offset
+        no_go_local.append((tangent * s_start + normal * p, tangent * s_end + normal * p))
+
+    route_free = component.copy()
+
+    def mark_local_segment(start_point, end_point):
+        start_point, end_point = np.asarray(start_point), np.asarray(end_point)
+        length = float(np.linalg.norm(end_point - start_point))
+        samples = max(1, int(math.ceil(length / (resolution * 0.5))))
+        for fraction in np.linspace(0.0, 1.0, samples + 1):
+            local_xy = start_point + (end_point - start_point) * fraction
+            map_xy = _to_map(np.asarray([local_xy]), theta)[0]
+            col, row = _map_to_grid(
+                float(map_xy[0]), float(map_xy[1]), origin_x, origin_y, origin_yaw,
+                resolution, width, height,
+            )
+            col_index, row_index = int(round(col)), int(round(row))
+            if 0 <= col_index < width and 0 <= row_index < height:
+                route_free[row_index, col_index] = False
+
+    for start_point, end_point in no_go_local:
+        mark_local_segment(start_point, end_point)
+    for segment in virtual_baffles:
+        local_segment = _to_local(np.asarray(segment, dtype=float), theta)
+        dx, dy = local_segment[1] - local_segment[0]
+        length = float(math.hypot(dx, dy))
+        if length <= 1e-9:
+            continue
+        baffle_normal = np.asarray([-dy / length, dx / length])
+        for offset in (-0.01, 0.01):
+            shift = baffle_normal * offset
+            mark_local_segment(local_segment[0] + shift, local_segment[1] + shift)
+    route_sdf = euclidean_distance_field(route_free) * resolution
+
+    dy = local_points["clue"][1] - local_points["start"][1]
+    escape_v = local_points["start"][1] + (
+        math.copysign(min(0.25, abs(dy) * 0.5), dy) if dy != 0.0 else 0.0
+    )
+    via_local = {
+        "start_to_clue": [
+            _nearest_sdf_safe_point((corridor_u, escape_v), route_clearance_local, resolution)
+        ],
+        "ring_to_rotating": [
+            _nearest_sdf_safe_point((corridor_u, b1_v), route_clearance_local, resolution)
+        ],
+        "rotating_to_moving": [
+            _nearest_sdf_safe_point((corridor_u, b2_v), route_clearance_local, resolution)
+        ],
+    }
+
+    def map_route_pose(local_point, yaw):
+        x, y = _to_map(np.asarray([local_point], dtype=float), theta)[0]
+        return [float(x), float(y), float(yaw)]
+
+    waypoints["route_via"] = {
+        "start_to_clue": [map_route_pose(via_local["start_to_clue"][0], waypoints["start"][2])],
+        "ring_to_rotating": [map_route_pose(via_local["ring_to_rotating"][0], waypoints["rotating"][2])],
+        "rotating_to_moving": [map_route_pose(via_local["rotating_to_moving"][0], waypoints["moving"][2])],
+        "moving_to_finish": [],
+    }
+    moving_to_finish_length = float(np.linalg.norm(
+        np.asarray(local_points["finish"]) - np.asarray(moving_local)
+    ))
+    moving_to_finish_steps = max(1, int(math.ceil(moving_to_finish_length / 0.02)))
+    moving_to_finish_clearance = min(
+        route_clearance_local(*(np.asarray(moving_local) +
+                                (np.asarray(local_points["finish"]) - np.asarray(moving_local)) * fraction))
+        for fraction in np.linspace(0.0, 1.0, moving_to_finish_steps + 1)
+    )
+    if moving_to_finish_clearance < 0.28:
+        detour = _nearest_sdf_safe_point(
+            (corridor_u, moving_local[1]), route_clearance_local, resolution, minimum=0.30
+        )
+        via_local["moving_to_finish"] = [detour]
+        waypoints["route_via"]["moving_to_finish"] = [
+            map_route_pose(detour, waypoints["finish"][2])
+        ]
+    else:
+        via_local["moving_to_finish"] = []
+
     waypoints = {
         key: _round_waypoint_value(value)
         for key, value in waypoints.items()
@@ -508,11 +642,29 @@ def generate(map_yaml):
         "component": component,
         "world_centers": world_centers.reshape(height, width, 2),
         "occupied_local": occupied_local,
+        "route_via_local": via_local,
+        "route_via_clearances": {
+            "start_to_clue": [route_clearance_local(*point) for point in via_local["start_to_clue"]],
+            "ring_to_rotating": [route_clearance_local(*point) for point in via_local["ring_to_rotating"]],
+            "rotating_to_moving": [route_clearance_local(*point) for point in via_local["rotating_to_moving"]],
+            "moving_to_finish": [route_clearance_local(*point) for point in via_local["moving_to_finish"]],
+        },
+        "route_via_min_direct_clearance": moving_to_finish_clearance,
     }
     return waypoints, checks, metadata
 
 
 def format_yaml(waypoints):
+    route_via_lines = ["  # Nav2 中继点；map 坐标 [x, y, yaw_deg]，空列表表示直达。", "  route_via:"]
+    for stage in ("start_to_clue", "ring_to_rotating", "rotating_to_moving", "moving_to_finish"):
+        poses = waypoints["route_via"].get(stage, [])
+        if not poses:
+            route_via_lines.append("    {}: []".format(stage))
+        else:
+            route_via_lines.append("    {}:".format(stage))
+            route_via_lines.extend(
+                "      - [{:.2f}, {:.2f}, {:.2f}]".format(*pose) for pose in poses
+            )
     return "\n".join([
         "# 根据 field_map.yaml 自动生成的实车站位；地图或围挡变化后重新运行 auto-waypoints。",
         "# 坐标位于 map 坐标系，位置单位为米，yaw 单位为度。",
@@ -539,11 +691,14 @@ def format_yaml(waypoints):
             )
             for segment in waypoints["virtual_baffles"]
         ] or ["    []"]),
+        *route_via_lines,
         "",
     ])
 
 
 def _round_waypoint_value(value):
+    if isinstance(value, dict):
+        return {key: _round_waypoint_value(item) for key, item in value.items()}
     if isinstance(value, list):
         return [_round_waypoint_value(item) for item in value]
     return round(float(value), 2)
@@ -591,6 +746,50 @@ def _draw_preview(path, metadata, waypoints):
         col, row = _map_to_grid(x, y, origin_x, origin_y, origin_yaw, resolution, width, height)
         return int(round(col)), int(round(row))
 
+    route_via = waypoints.get("route_via")
+    if isinstance(route_via, dict):
+        start = tuple(waypoints["start"])
+        clue = tuple(waypoints["clue"])
+        ring = tuple(waypoints["ring"])
+        rotating = tuple(waypoints["rotating"])
+        moving = tuple(waypoints["moving"])
+        finish = tuple(waypoints["finish"])
+        local_points = metadata["local_points"]
+        dy = local_points["clue"][1] - local_points["start"][1]
+        escape_v = local_points["start"][1] + (
+            math.copysign(min(0.25, abs(dy) * 0.5), dy) if dy != 0.0 else 0.0
+        )
+        escape_xy = _to_map(np.asarray([[metadata["corridor_u"], escape_v]]), theta)[0]
+        ring_rotating_fallback = [
+            _to_map(np.asarray([[metadata["corridor_u"], local_points[key][1]]]), theta)[0]
+            for key in ("ring", "rotating")
+        ]
+        rotating_moving_fallback = [
+            _to_map(np.asarray([[metadata["corridor_u"], local_points[key][1]]]), theta)[0]
+            for key in ("rotating", "moving")
+        ]
+        moving_finish_fallback = [
+            _to_map(np.asarray([[metadata["corridor_u"], local_points["moving"][1]]]), theta)[0]
+        ]
+        route = [start[:2]]
+        route.extend([pose[:2] for pose in route_via.get(
+            "start_to_clue", [[float(escape_xy[0]), float(escape_xy[1]), start[2]]]
+        )])
+        route.extend([clue[:2], ring[:2]])
+        route.extend([pose[:2] for pose in route_via.get(
+            "ring_to_rotating", [[float(x), float(y), rotating[2]] for x, y in ring_rotating_fallback]
+        )])
+        route.append(rotating[:2])
+        route.extend([pose[:2] for pose in route_via.get(
+            "rotating_to_moving", [[float(x), float(y), moving[2]] for x, y in rotating_moving_fallback]
+        )])
+        route.append(moving[:2])
+        route.extend([pose[:2] for pose in route_via.get(
+            "moving_to_finish", [[float(x), float(y), finish[2]] for x, y in moving_finish_fallback]
+        )])
+        route.append(finish[:2])
+        draw.line([map_pixel(x, y) for x, y in route], fill=(0, 220, 255), width=4)
+
     for segment in waypoints.get("virtual_baffles", []):
         (x1, y1), (x2, y2) = segment
         dx, dy = x2 - x1, y2 - y1
@@ -606,7 +805,7 @@ def _draw_preview(path, metadata, waypoints):
 
     colors = {
         "start": (255, 255, 0), "clue": (0, 255, 100), "ring": (255, 160, 0),
-        "rotating": (255, 80, 80), "moving": (80, 160, 255), "finish": (255, 255, 255),
+        "rotating": (255, 80, 80), "moving": (80, 160, 255), "finish": (75, 0, 130),
     }
     for name in colors:
         u, v = metadata["local_points"][name]
@@ -643,6 +842,13 @@ def main():
         )
     )
     print("走廊：u={:.2f}m（整段最小净空最大）".format(metadata["corridor_u"]))
+    print("路线中继点 SDF（m）：{}；moving_to_finish 直线最小净空={:.2f}m".format(
+        ", ".join(
+            "{}={}".format(stage, "/".join("{:.2f}".format(value) for value in values) or "直达")
+            for stage, values in metadata["route_via_clearances"].items()
+        ),
+        metadata["route_via_min_direct_clearance"],
+    ))
     print("站位体检（SDF 中心净空；轮廓边距为距四面外墙的最小值）：")
     print("  {:<9} {:>7} {:>7} {:>9} {:>9} {:>9} {:>9}".format("站位", "x", "y", "微调前", "微调后", "墙边距", "扣车体"))
     for name, x, y, clearance, edge, body, before, after, moved in checks:

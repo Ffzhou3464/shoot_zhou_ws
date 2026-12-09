@@ -154,6 +154,28 @@ class FieldOverlayPublisher(Node):
         escape_y = start[1] + (
             math.copysign(min(0.25, abs(dy) * 0.5), dy) if dy != 0.0 else 0.0
         )
+        route_via = wp.get("route_via")
+        if isinstance(route_via, dict):
+            start_fallback = [(corridor_x, escape_y, start[2])]
+            ring_rotating_fallback = [
+                (corridor_x, ring[1], ring[2]),
+                (corridor_x, rotating[1], rotating[2]),
+            ]
+            rotating_moving_fallback = [
+                (corridor_x, rotating[1], rotating[2]),
+                (corridor_x, moving[1], moving[2]),
+            ]
+            moving_finish_fallback = [(corridor_x, moving[1], finish[2])]
+            route = [start]
+            route.extend(tuple(point) for point in route_via.get("start_to_clue", start_fallback))
+            route.extend((clue, ring))
+            route.extend(tuple(point) for point in route_via.get("ring_to_rotating", ring_rotating_fallback))
+            route.append(rotating)
+            route.extend(tuple(point) for point in route_via.get("rotating_to_moving", rotating_moving_fallback))
+            route.append(moving)
+            route.extend(tuple(point) for point in route_via.get("moving_to_finish", moving_finish_fallback))
+            route.append(finish)
+            return route
         return [
             start,
             (corridor_x, escape_y, start[2]),

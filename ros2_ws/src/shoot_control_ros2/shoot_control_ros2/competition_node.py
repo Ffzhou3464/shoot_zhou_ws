@@ -245,6 +245,7 @@ class ShootControlNode(Node):
         self.align_clue_board = bool(self.get_parameter("align_clue_board").value)
         self.real_waypoints = None
         self.virtual_baffles = []
+        self.route_via = {}
         if not self.use_sim_time:
             waypoint_path = Path(str(self.get_parameter("real_waypoints_file").value))
             if not waypoint_path.is_file():
@@ -324,6 +325,44 @@ class ShootControlNode(Node):
                             waypoint_path
                         )
                     )
+            raw_route_via = waypoint_data.get("route_via", {}) or {}
+            if not isinstance(raw_route_via, dict):
+                raise ValueError(
+                    "Invalid real waypoint file {}: 'route_via' must be a stage mapping".format(
+                        waypoint_path
+                    )
+                )
+            for stage in (
+                "start_to_clue", "ring_to_rotating", "rotating_to_moving", "moving_to_finish"
+            ):
+                if stage not in raw_route_via:
+                    continue
+                raw_points = raw_route_via[stage]
+                if not isinstance(raw_points, list):
+                    raise ValueError(
+                        "Invalid real waypoint file {}: route_via.{} must be a list".format(
+                            waypoint_path, stage
+                        )
+                    )
+                points = []
+                for point in raw_points:
+                    if (
+                        not isinstance(point, list)
+                        or len(point) != 3
+                        or any(
+                            isinstance(value, bool)
+                            or not isinstance(value, numbers.Real)
+                            or not math.isfinite(float(value))
+                            for value in point
+                        )
+                    ):
+                        raise ValueError(
+                            "Invalid real waypoint file {}: route_via.{} entries must be finite [x, y, yaw] lists".format(
+                                waypoint_path, stage
+                            )
+                        )
+                    points.append(tuple(float(value) for value in point))
+                self.route_via[stage] = points
             if "no_go_x" in waypoint_data and "no_go_offset" not in waypoint_data:
                 self.no_go_legacy_x = float(waypoint_data["no_go_x"])
                 if not math.isfinite(self.no_go_legacy_x):
@@ -2441,6 +2480,8 @@ class ShootControlNode(Node):
                 if not self.fast_omni_executor
                 else [clue]
             )
+            if not self.fast_omni_executor and "start_to_clue" in self.route_via:
+                clue_nav2 = [*self.route_via["start_to_clue"], clue]
         if self.use_sim_time:
             # input() blocks the executor; refresh the queued /clock before timing the match.
             self._spin_once(0.1)
@@ -2569,6 +2610,13 @@ class ShootControlNode(Node):
                         (1.05, CORRIDOR_Y, -90.0),
                         (x, station_y, yaw_deg),
                     ]
+            if (
+                not self.use_sim_time
+                and not self.fast_omni_executor
+                and route_name in self.route_via
+            ):
+                nav2_poses = [*self.route_via[route_name], (x, station_y, yaw_deg)]
+                fast_waypoints = nav2_poses
             if not self._navigate_route(route_name, fast_waypoints, nav2_poses):
                 self.get_logger().error("Competition aborted while navigating {}".format(name))
                 return False
@@ -2715,14 +2763,20 @@ class ShootControlNode(Node):
                 "end_translation", [tuple(finish_goal)]
             )
         elif not self.use_sim_time:
-            corridor_x = float(self.real_waypoints["corridor_x"])
+            if "moving_to_finish" in self.route_via:
+                finish_nav2_poses = [
+                    *self.route_via["moving_to_finish"], tuple(finish_goal)
+                ]
+            else:
+                corridor_x = float(self.real_waypoints["corridor_x"])
+                finish_nav2_poses = [
+                    (corridor_x, prev_y, finish_goal[2]),
+                    tuple(finish_goal),
+                ]
             end_arrived = self._navigate_route(
                 "end_translation",
                 [tuple(finish_goal)],
-                nav2_poses=[
-                    (corridor_x, prev_y, finish_goal[2]),
-                    tuple(finish_goal),
-                ],
+                nav2_poses=finish_nav2_poses,
             )
         else:
             end_arrived = self._navigate("end_translation", *finish_goal)

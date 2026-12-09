@@ -250,13 +250,18 @@ class FieldOverlayPublisher(Node):
 
 def main(args=None):
     rclpy.init(args=args)
-    node = FieldOverlayPublisher()
-    node.publish_overlay()
+    node = None
     try:
+        node = FieldOverlayPublisher()
+        node.publish_overlay()
         rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
     finally:
-        node.destroy_node()
-        rclpy.shutdown()
+        if node is not None:
+            node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
 
 
 if __name__ == "__main__":

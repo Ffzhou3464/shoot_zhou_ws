@@ -17,11 +17,11 @@ abot_base_driver:
     max_v_liner_x: 250
     max_v_liner_y: 250
     max_v_angular_z: 600
-    max_accel_x: 150.0
-    max_accel_y: 150.0
+    max_accel_x: 180.0
+    max_accel_y: 180.0
     max_accel_z: 300.0
-    max_decel_x: 200.0
-    max_decel_y: 200.0
+    max_decel_x: 250.0
+    max_decel_y: 250.0
     max_decel_z: 350.0
     cmd_vel_topic: /cmd_vel
     wheel_odom_topic: /wheel_odom

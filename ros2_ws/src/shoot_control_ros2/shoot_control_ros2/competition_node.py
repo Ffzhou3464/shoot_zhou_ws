@@ -4,6 +4,7 @@
 import math
 import numbers
 import os
+import re
 import select
 import shutil
 import signal
@@ -488,6 +489,8 @@ class ShootControlNode(Node):
         self.latest_moving_center = None
         self.latest_moving_center_wall = None
         self.latest_odom = None
+        self.last_clue_failure_math_id = None
+        self.last_clue_failure_fruit_id = None
         self.create_subscription(Odometry, "/odom", self._odom_callback, 10)
         self.bridge = CvBridge()
         self.latest_camera = None
@@ -1152,6 +1155,13 @@ class ShootControlNode(Node):
                 sine = math.sin(yaw)
                 local_x = cosine * error_x + sine * error_y
                 local_y = -sine * error_x + cosine * error_y
+                velocity = self.latest_odom
+                vx = 0.0 if velocity is None else float(velocity.linear.x)
+                vy = 0.0 if velocity is None else float(velocity.linear.y)
+                wz = 0.0 if velocity is None else float(velocity.angular.z)
+                eff_x = local_x - 0.10 * vx
+                eff_y = local_y - 0.10 * vy
+                eff_yaw = error_yaw - 0.08 * wz
                 command = Twist()
                 if distance < 0.05:
                     linear_gain = 1.8
@@ -1163,23 +1173,32 @@ class ShootControlNode(Node):
                     linear_limit = 0.22
                     angular_gain = 2.4
                     angular_limit = 0.60
-                command.linear.x = self._clamp(linear_gain * local_x, -linear_limit, linear_limit)
-                command.linear.y = self._clamp(linear_gain * local_y, -linear_limit, linear_limit)
+                command.linear.x = self._clamp(linear_gain * eff_x, -linear_limit, linear_limit)
+                command.linear.y = self._clamp(linear_gain * eff_y, -linear_limit, linear_limit)
                 if not self.use_sim_time and distance > position_tolerance:
                     minimum_speed = 0.035
-                    if position_tolerance < abs(local_x) and 0.0 < abs(command.linear.x) < minimum_speed:
-                        command.linear.x = math.copysign(minimum_speed, local_x)
-                    if position_tolerance < abs(local_y) and 0.0 < abs(command.linear.y) < minimum_speed:
-                        command.linear.y = math.copysign(minimum_speed, local_y)
+                    if (
+                        position_tolerance < abs(local_x)
+                        and eff_x * local_x > 0.0
+                        and 0.0 < abs(command.linear.x) < minimum_speed
+                    ):
+                        command.linear.x = math.copysign(minimum_speed, eff_x)
+                    if (
+                        position_tolerance < abs(local_y)
+                        and eff_y * local_y > 0.0
+                        and 0.0 < abs(command.linear.y) < minimum_speed
+                    ):
+                        command.linear.y = math.copysign(minimum_speed, eff_y)
                 command.angular.z = self._clamp(
-                    angular_gain * error_yaw, -angular_limit, angular_limit
+                    angular_gain * eff_yaw, -angular_limit, angular_limit
                 )
                 if (
                     not self.use_sim_time
                     and abs(error_yaw) > yaw_tolerance
+                    and eff_yaw * error_yaw > 0.0
                     and 0.0 < abs(command.angular.z) < 0.10
                 ):
-                    command.angular.z = math.copysign(0.10, error_yaw)
+                    command.angular.z = math.copysign(0.10, eff_yaw)
                 elif (
                     self.use_sim_time
                     and abs(error_yaw) > math.radians(0.5)
@@ -2407,7 +2426,22 @@ class ShootControlNode(Node):
             "/clue_detection response",
         )
         if response is None or not response.success:
-            self.get_logger().error("/clue_detection returned failure")
+            message = "<no response>" if response is None else str(response.message)
+            self.get_logger().error(
+                "/clue_detection returned failure: {}".format(message)
+            )
+            self.last_clue_failure_math_id = None
+            self.last_clue_failure_fruit_id = None
+            math_match = re.search(r"\bmath\s*=\s*(\d+)\b", message)
+            fruit_match = re.search(r"\bfruit\s*=\s*(\d+)\b", message)
+            if math_match:
+                candidate = int(math_match.group(1))
+                if candidate in range(1, 6):
+                    self.last_clue_failure_math_id = candidate
+            if fruit_match:
+                candidate = int(fruit_match.group(1))
+                if candidate in range(6, 9):
+                    self.last_clue_failure_fruit_id = candidate
             return None
 
         try:
@@ -2566,9 +2600,21 @@ class ShootControlNode(Node):
 
         target_ids = self._call_clue_service()
         if target_ids is None:
-            self._publish_stop()
-            return False
-        rotating_id, moving_id = target_ids
+            if self.use_sim_time:
+                self._publish_stop()
+                return False
+            rotating_id = self.last_clue_failure_math_id or 1
+            moving_id = self.last_clue_failure_fruit_id or 6
+            self.get_logger().warning(
+                "Clue recognition failed; continuing real-car run with rotating_id={}{} and moving_id={}{}".format(
+                    rotating_id,
+                    " (recognized)" if self.last_clue_failure_math_id else " (default)",
+                    moving_id,
+                    " (recognized)" if self.last_clue_failure_fruit_id else " (default)",
+                )
+            )
+        else:
+            rotating_id, moving_id = target_ids
         self._announce_targets(("rotating", rotating_id), ("moving", moving_id))
 
         if self.use_sim_time:

@@ -261,10 +261,16 @@ class ClueDetectionNode(Node):
                         response = client.chat.completions.create(**request)
                 else:
                     response = client.chat.completions.create(**request)
-                result = parse_json(response.choices[0].message.content)
+                raw_response = response.choices[0].message.content
+                result = parse_json(raw_response)
                 if result is not None:
                     return result
-                self.get_logger().warning("Doubao response did not contain a JSON object")
+                raw_excerpt = str(raw_response or "").replace("\r", " ").replace("\n", " ")[:200]
+                self.get_logger().warning(
+                    "Doubao response did not contain a JSON object; raw={!r}".format(
+                        raw_excerpt
+                    )
+                )
             except Exception as error:
                 self.get_logger().warning(
                     "Doubao attempt {}/{} failed: {}".format(attempt + 1, self.api_retry, error)
@@ -522,6 +528,12 @@ class ClueDetectionNode(Node):
             self.get_logger().error(response.message)
             return response
         image = self._undistort(image)
+        raw_image = image.copy()
+        try:
+            if not cv2.imwrite("/ws/real_logs/last_clue_raw.jpg", raw_image):
+                self.get_logger().warning("Could not write raw clue frame to /ws/real_logs/last_clue_raw.jpg")
+        except Exception as error:
+            self.get_logger().warning("Could not write raw clue frame: {}".format(error))
         preprocess_started = time.perf_counter()
         image = preprocess_illumination(
             image,
@@ -553,7 +565,7 @@ class ClueDetectionNode(Node):
                     self.get_logger().info("OCR clue-board fruit label={} target={}".format(name, code))
                     break
         if math_answer is None or fruit is None:
-            visual_math, visual_fruit = self._recognize_vlm(image)
+            visual_math, visual_fruit = self._recognize_vlm(raw_image)
             math_answer = math_answer or visual_math
             fruit = fruit or visual_fruit
         if math_answer not in range(1, 6) or fruit not in (6, 7, 8):

@@ -2,10 +2,28 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cli_ENABLE_RVIZ_set="${ENABLE_RVIZ+x}"; cli_ENABLE_RVIZ="${ENABLE_RVIZ-}"
+cli_ENABLE_RVIZ_CAMERA_set="${ENABLE_RVIZ_CAMERA+x}"; cli_ENABLE_RVIZ_CAMERA="${ENABLE_RVIZ_CAMERA-}"
+cli_CAMERA_DEBUG_PREVIEW_FPS_set="${CAMERA_DEBUG_PREVIEW_FPS+x}"; cli_CAMERA_DEBUG_PREVIEW_FPS="${CAMERA_DEBUG_PREVIEW_FPS-}"
+cli_CAMERA_SOFT_AE_set="${CAMERA_SOFT_AE+x}"; cli_CAMERA_SOFT_AE="${CAMERA_SOFT_AE-}"
+cli_CAMERA_ROTATE_180_set="${CAMERA_ROTATE_180+x}"; cli_CAMERA_ROTATE_180="${CAMERA_ROTATE_180-}"
+cli_DOUBAO_DISABLE_THINKING_set="${DOUBAO_DISABLE_THINKING+x}"; cli_DOUBAO_DISABLE_THINKING="${DOUBAO_DISABLE_THINKING-}"
 if [[ -f "$ROOT/real_maps/car_env.sh" ]]; then
     source "$ROOT/real_maps/car_env.sh"
 fi
-shoot_config="$ROOT/docker/shoot_config.yaml"
+[[ "$cli_ENABLE_RVIZ_set" != x ]] || ENABLE_RVIZ="$cli_ENABLE_RVIZ"
+[[ "$cli_ENABLE_RVIZ_CAMERA_set" != x ]] || ENABLE_RVIZ_CAMERA="$cli_ENABLE_RVIZ_CAMERA"
+[[ "$cli_CAMERA_DEBUG_PREVIEW_FPS_set" != x ]] || CAMERA_DEBUG_PREVIEW_FPS="$cli_CAMERA_DEBUG_PREVIEW_FPS"
+[[ "$cli_CAMERA_SOFT_AE_set" != x ]] || CAMERA_SOFT_AE="$cli_CAMERA_SOFT_AE"
+[[ "$cli_CAMERA_ROTATE_180_set" != x ]] || CAMERA_ROTATE_180="$cli_CAMERA_ROTATE_180"
+[[ "$cli_DOUBAO_DISABLE_THINKING_set" != x ]] || DOUBAO_DISABLE_THINKING="$cli_DOUBAO_DISABLE_THINKING"
+shoot_config=""
+for candidate in "${SHOOT_CONFIG_YAML:-}" "$HOME/Desktop/shoot_config.yaml" "$HOME/桌面/shoot_config.yaml" "$ROOT/docker/shoot_config.yaml"; do
+    if [[ -n "$candidate" && -f "$candidate" ]]; then
+        shoot_config="$candidate"
+        break
+    fi
+done
 if [[ -f "$shoot_config" ]]; then
     while IFS= read -r line || [[ -n "$line" ]]; do
         line="${line%%#*}"
@@ -13,14 +31,21 @@ if [[ -f "$shoot_config" ]]; then
         key="${line%%:*}"
         value="${line#*:}"
         key="${key//[[:space:]]/}"
-        value="${value//[[:space:]]/}"
+        value="${value%$'\r'}"
+        value="${value#"${value%%[![:space:]]*}"}"
+        value="${value%"${value##*[![:space:]]}"}"
+        if [[ ${#value} -ge 2 ]]; then
+            case "$value" in
+                \"*\"|\'*\') value="${value:1:${#value}-2}" ;;
+            esac
+        fi
         case "$key" in
-            enable_rviz) ENABLE_RVIZ="$value" ;;
-            enable_rviz_camera) ENABLE_RVIZ_CAMERA="$value" ;;
-            camera_debug_fps) CAMERA_DEBUG_PREVIEW_FPS="$value" ;;
-            camera_soft_ae) CAMERA_SOFT_AE="$value" ;;
-            camera_rotate_180) CAMERA_ROTATE_180="$value" ;;
-            doubao_disable_thinking) DOUBAO_DISABLE_THINKING="$value" ;;
+            enable_rviz) [[ "$cli_ENABLE_RVIZ_set" == x ]] || ENABLE_RVIZ="$value" ;;
+            enable_rviz_camera) [[ "$cli_ENABLE_RVIZ_CAMERA_set" == x ]] || ENABLE_RVIZ_CAMERA="$value" ;;
+            camera_debug_fps) [[ "$cli_CAMERA_DEBUG_PREVIEW_FPS_set" == x ]] || CAMERA_DEBUG_PREVIEW_FPS="$value" ;;
+            camera_soft_ae) [[ "$cli_CAMERA_SOFT_AE_set" == x ]] || CAMERA_SOFT_AE="$value" ;;
+            camera_rotate_180) [[ "$cli_CAMERA_ROTATE_180_set" == x ]] || CAMERA_ROTATE_180="$value" ;;
+            doubao_disable_thinking) [[ "$cli_DOUBAO_DISABLE_THINKING_set" == x ]] || DOUBAO_DISABLE_THINKING="$value" ;;
         esac
     done < "$shoot_config"
 fi
@@ -125,7 +150,7 @@ mode="$1"
 map_arg="$2"
 shift 2
 mkdir -p /ws/real_logs /ws/real_maps
-for name in hardware nav vision control; do : > "/ws/real_logs/${name}.log"; done
+for name in hardware nav vision control rviz overlay; do : > "/ws/real_logs/${name}.log"; done
 pids=()
 nav_pid=
 save_map_on_exit=false
@@ -348,6 +373,7 @@ else
     wait_for_active /bt_navigator
     if [[ "${ENABLE_RVIZ:-0}" == 1 && -n "${DISPLAY:-}" ]] && command -v rviz2 >/dev/null 2>&1; then
         launch_logged overlay python3 /tmp/field_overlay_publisher.py
+        launch_logged rviz rviz2 -d /ws/ros2_ws/install/shoot_bringup/share/shoot_bringup/config/real_car.rviz
     fi
     echo "Navigation is active. Press Ctrl+C to stop all modules."
     wait "$nav_pid"
@@ -557,7 +583,7 @@ done'
         container_command=(bash -lc "$container_script" bash "$shoot_port" "$shoot_baud")
         ;;
     control)
-        container_script='mkdir -p /ws/real_logs; control_args=(); if [[ -n "$SHOOT_CONTROL_ARGS" ]]; then read -r -a control_args <<< "$SHOOT_CONTROL_ARGS"; fi; exec ros2 launch shoot_control_ros2 shoot_control.launch.py use_sim_time:=false auto_start:=true mock_clue:=false fast_omni_executor:=false skip_moving_center_align:=true align_clue_board:=false "${control_args[@]}" 2>&1 | tee -a /ws/real_logs/control.log'
+        container_script='mkdir -p /ws/real_logs; control_args=(); if [[ -n "$SHOOT_CONTROL_ARGS" ]]; then read -r -a control_args <<< "$SHOOT_CONTROL_ARGS"; fi; exec ros2 launch shoot_control_ros2 shoot_control.launch.py use_sim_time:=false auto_start:=true mock_clue:=false fast_omni_executor:=false skip_moving_center_align:=true align_clue_board:=false "${control_args[@]}" "$@" 2>&1 | tee -a /ws/real_logs/control.log'
         container_command=(bash -lc "$container_script" bash "$@")
         ;;
     lidar)
@@ -679,6 +705,7 @@ if [[ "${SHOOT_MOUNT_SRC:-1}" != 0 ]]; then
         "$ROOT/ros2_ws/src/shoot_vision_ros2/scripts/opencv_uvc_camera_node.py"
         "$ROOT/ros2_ws/src/shoot_vision_ros2/scripts/target_detector_node.py"
         "$ROOT/ros2_ws/src/shoot_vision_ros2/scripts/clue_detection_node.py"
+        "$ROOT/ros2_ws/src/shoot_vision_ros2/scripts/illumination.py"
         "$ROOT/ros2_ws/src/shoot_vision_ros2/config/camera_calibration.yaml"
     )
     container_paths=(
@@ -702,6 +729,7 @@ if [[ "${SHOOT_MOUNT_SRC:-1}" != 0 ]]; then
         "/ws/ros2_ws/install/shoot_vision_ros2/lib/shoot_vision_ros2/opencv_uvc_camera_node.py"
         "/ws/ros2_ws/install/shoot_vision_ros2/lib/shoot_vision_ros2/target_detector_node.py"
         "/ws/ros2_ws/install/shoot_vision_ros2/lib/shoot_vision_ros2/clue_detection_node.py"
+        "/ws/ros2_ws/install/shoot_vision_ros2/lib/shoot_vision_ros2/illumination.py"
         "/ws/ros2_ws/install/shoot_vision_ros2/share/shoot_vision_ros2/config/camera_calibration.yaml"
     )
     for i in "${!host_paths[@]}"; do

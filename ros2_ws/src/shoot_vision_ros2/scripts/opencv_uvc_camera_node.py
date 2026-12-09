@@ -307,7 +307,7 @@ class OpenCVUVCCameraNode(Node):
             ("contrast", "CAMERA_CONTRAST", 32, 0, 64),
         )
         for control, env_name, default, minimum, maximum in settings:
-            if re.search(r"^\s{}\s".format(re.escape(control)), result.stdout, re.MULTILINE) is None:
+            if re.search(r"^\s+{}\b".format(re.escape(control)), result.stdout, re.MULTILINE) is None:
                 continue
             try:
                 value = int(os.environ.get(env_name, str(default)) or default)
@@ -323,16 +323,44 @@ class OpenCVUVCCameraNode(Node):
 
     def _initialize_soft_ae(self):
         defaults = (120, 10)
+        self._soft_ae_auto_control = "exposure_auto"
+        self._soft_ae_exposure_control = "exposure_absolute"
         try:
+            controls = subprocess.run(
+                ["v4l2-ctl", "-d", self.video_device, "--list-ctrls"],
+                check=True, capture_output=True, text=True, timeout=0.3,
+            ).stdout
+            control_names = set(re.findall(r"^\s+([A-Za-z0-9_]+)\b", controls, re.MULTILINE))
+            auto_control = next(
+                (name for name in ("exposure_auto", "auto_exposure") if name in control_names),
+                None,
+            )
+            exposure_control = next(
+                (name for name in ("exposure_absolute", "exposure_time_absolute") if name in control_names),
+                None,
+            )
+            if auto_control is None or exposure_control is None or "gain" not in control_names:
+                raise ValueError("V4L2 exposure/gain controls are unavailable")
+            self._soft_ae_auto_control = auto_control
+            self._soft_ae_exposure_control = exposure_control
             subprocess.run(
-                ["v4l2-ctl", "-d", self.video_device, "--set-ctrl=exposure_auto=1"],
+                [
+                    "v4l2-ctl", "-d", self.video_device,
+                    "--set-ctrl={}=".format(self._soft_ae_auto_control) + "1",
+                ],
                 check=True, capture_output=True, text=True, timeout=0.3,
             )
             result = subprocess.run(
-                ["v4l2-ctl", "-d", self.video_device, "--get-ctrl=exposure_absolute,gain"],
+                [
+                    "v4l2-ctl", "-d", self.video_device,
+                    "--get-ctrl={},gain".format(self._soft_ae_exposure_control),
+                ],
                 check=True, capture_output=True, text=True, timeout=0.3,
             )
-            exposure = re.search(r"exposure_absolute:\s*(\d+)", result.stdout)
+            exposure = re.search(
+                r"{}:\s*(\d+)".format(re.escape(self._soft_ae_exposure_control)),
+                result.stdout,
+            )
             gain = re.search(r"(?:^|\n)gain:\s*(\d+)", result.stdout)
             if exposure is None or gain is None:
                 raise ValueError("v4l2-ctl did not return exposure_absolute and gain")
@@ -355,7 +383,9 @@ class OpenCVUVCCameraNode(Node):
         subprocess.run(
             [
                 "v4l2-ctl", "-d", self.video_device,
-                "--set-ctrl=exposure_absolute={},gain={}".format(exposure, gain),
+                "--set-ctrl={}={},gain={}".format(
+                    self._soft_ae_exposure_control, exposure, gain
+                ),
             ],
             check=True, capture_output=True, text=True, timeout=0.3,
         )

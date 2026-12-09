@@ -376,15 +376,14 @@ class TargetDetector(Node):
             raise FileNotFoundError("Installed grayscale ring target template 52.png is missing")
         if not self.simulation_mode and self.ring_template.shape == (133, 141):
             self.ring_template = self.ring_template[24:104, 33:113].copy()
-        texture_path = Path(get_package_share_directory("shoot_bringup")) / "models/shoot_ring_target/materials/textures/ring_target.png"
-        simulated = cv2.imread(str(texture_path), cv2.IMREAD_GRAYSCALE)
-        if simulated is None:
-            raise FileNotFoundError("Simulated ring texture is missing: {}".format(texture_path))
-        self.ring_templates = (
-            [("sim_texture", simulated)]
-            if self.simulation_mode
-            else [("real_52", self.ring_template)]
-        )
+        if self.simulation_mode:
+            texture_path = Path(get_package_share_directory("shoot_bringup")) / "models/shoot_ring_target/materials/textures/ring_target.png"
+            simulated = cv2.imread(str(texture_path), cv2.IMREAD_GRAYSCALE)
+            if simulated is None:
+                raise FileNotFoundError("Simulated ring texture is missing: {}".format(texture_path))
+            self.ring_templates = [("sim_texture", simulated)]
+        else:
+            self.ring_templates = [("real_52", self.ring_template)]
         self.ring_scaled_templates = []
         match_scale = 0.5
         template_sizes = (
@@ -1144,7 +1143,12 @@ class TargetDetector(Node):
     def _image_callback_real(self, message, raw_image):
         gray = cv2.cvtColor(raw_image, cv2.COLOR_BGR2GRAY)
         gray = self._prepare_gray_undistort(gray)
-        corners, ids = self._detect_real_markers(gray)
+        if self.active_target_id == 0:
+            corners, ids = [], None
+        elif self.active_target_id is None or 1 <= self.active_target_id <= 8:
+            corners, ids = self._detect_real_markers(gray)
+        else:
+            corners, ids = [], None
         output = MarkerArray()
         aruco_items = []
         if ids is not None and len(ids) > 0:

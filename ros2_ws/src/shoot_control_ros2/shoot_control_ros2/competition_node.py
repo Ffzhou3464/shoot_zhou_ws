@@ -1177,18 +1177,14 @@ class ShootControlNode(Node):
                 command.linear.y = self._clamp(linear_gain * eff_y, -linear_limit, linear_limit)
                 if not self.use_sim_time and distance > position_tolerance:
                     minimum_speed = 0.035
+                    command_speed = math.hypot(command.linear.x, command.linear.y)
                     if (
-                        position_tolerance < abs(local_x)
-                        and eff_x * local_x > 0.0
-                        and 0.0 < abs(command.linear.x) < minimum_speed
+                        eff_x * local_x + eff_y * local_y > 0.0
+                        and 0.0 < command_speed < minimum_speed
                     ):
-                        command.linear.x = math.copysign(minimum_speed, eff_x)
-                    if (
-                        position_tolerance < abs(local_y)
-                        and eff_y * local_y > 0.0
-                        and 0.0 < abs(command.linear.y) < minimum_speed
-                    ):
-                        command.linear.y = math.copysign(minimum_speed, eff_y)
+                        scale = minimum_speed / command_speed
+                        command.linear.x *= scale
+                        command.linear.y *= scale
                 command.angular.z = self._clamp(
                     angular_gain * eff_yaw, -angular_limit, angular_limit
                 )
@@ -1375,6 +1371,8 @@ class ShootControlNode(Node):
             angle_samples = deque(maxlen=15)
             last_stamp_ns = None
             sample_deadline = time.monotonic() + 0.20
+            prev_raw_angle = None
+            unwrapped_angle = None
             while rclpy.ok() and time.monotonic() < sample_deadline:
                 sample = self._rotating_observation(target_id)
                 if (
@@ -1383,7 +1381,13 @@ class ShootControlNode(Node):
                     and sample.get("stamp_ns", 0) > 0
                     and sample["stamp_ns"] != last_stamp_ns
                 ):
-                    angle_samples.append((time.monotonic(), sample["angle"]))
+                    raw_angle = sample["angle"]
+                    if prev_raw_angle is None:
+                        unwrapped_angle = raw_angle
+                    else:
+                        unwrapped_angle += self._wrap_angle(raw_angle - prev_raw_angle)
+                    angle_samples.append((time.monotonic(), unwrapped_angle))
+                    prev_raw_angle = raw_angle
                     last_stamp_ns = sample["stamp_ns"]
                     observation = sample
                 self._spin_once(0.02)
@@ -1656,6 +1660,8 @@ class ShootControlNode(Node):
                         if not self.use_sim_time and abs(velocity_x) > 0.8:
                             stable = 0
                             last_stamp = stamp_ns
+                            self._publish_stop()
+                            self._spin_once(0.05)
                             continue
                         flight_time = self._flight_time(distance)
                         lead = max(0.0, age_ns / 1e9 + flight_time + self.moving_fire_lead)
@@ -1740,7 +1746,7 @@ class ShootControlNode(Node):
             and async_thread.is_alive()
             and async_thread is not threading.current_thread()
         ):
-            async_thread.join(timeout=6.0)
+            async_thread.join(timeout=8.5)
         self._stop_audio_process()
         valid_paths = []
         for raw_path in paths:
@@ -1961,6 +1967,13 @@ class ShootControlNode(Node):
             process.wait()
 
     def destroy_node(self):
+        async_thread = self._async_audio_thread
+        if (
+            async_thread is not None
+            and async_thread.is_alive()
+            and async_thread is not threading.current_thread()
+        ):
+            async_thread.join(timeout=1.0)
         self._stop_audio_process()
         return super().destroy_node()
 
@@ -2401,16 +2414,17 @@ class ShootControlNode(Node):
         return True
 
     def _call_clue_service(self):
-        for attempt in range(3):
+        max_attempts = 2 if not self.use_sim_time else 3
+        for attempt in range(max_attempts):
             result = self._call_clue_service_once()
             if result is not None:
                 return result
-            if attempt < 2 and rclpy.ok():
+            if attempt + 1 < max_attempts and rclpy.ok():
                 time.sleep(0.25)
         return None
 
     def _call_clue_service_once(self):
-        deadline = time.monotonic() + 15.0
+        deadline = time.monotonic() + 10.0
         while rclpy.ok() and time.monotonic() < deadline:
             if self.clue_client.wait_for_service(timeout_sec=0.2):
                 break
@@ -2573,9 +2587,9 @@ class ShootControlNode(Node):
         clue_error = math.hypot(clue_x - clue_pose[0], clue_y - clue_pose[1])
         clue_tf_limit = 0.15 if self.use_sim_time else 0.03
         if clue_error > clue_tf_limit:
-            if not self.use_sim_time and clue_error <= 0.15:
+            if not self.use_sim_time:
                 self.get_logger().warning(
-                    "Clue pose error {:.3f} m exceeds {:.2f} m; continuing with clue recognition".format(
+                    "Clue pose error {:.3f} m exceeds {:.2f} m; continuing with clue recognition and fallback".format(
                         clue_error, clue_tf_limit
                     )
                 )
@@ -2705,6 +2719,9 @@ class ShootControlNode(Node):
                 nav2_poses = [*self.route_via[route_name], (x, station_y, yaw_deg)]
                 fast_waypoints = nav2_poses
             if not self._navigate_route(route_name, fast_waypoints, nav2_poses):
+                if skip_target_shot(name, "nav_failed"):
+                    prev_y = station_y
+                    continue
                 self.get_logger().error("Competition aborted while navigating {}".format(name))
                 return False
             prev_y = station_y
@@ -2873,9 +2890,15 @@ class ShootControlNode(Node):
             return False
         finish_pose = (1.60, 1.64, -90.0) if self.use_sim_time else tuple(self.real_waypoints["finish"])
         if not self._trim_pose("finish", *finish_pose):
-            self.get_logger().error("Competition aborted: final vehicle projection is outside the finish tolerance")
+            if self.use_sim_time:
+                self.get_logger().error("Competition aborted: final vehicle projection is outside the finish tolerance")
+                self._publish_stop()
+                return False
+            self.get_logger().warning(
+                "Final pose trim failed; stopping and settling before end announcement"
+            )
             self._publish_stop()
-            return False
+            self._settle_robot("finish")
 
         self._play_mp3(self.mp3_dir / "end.mp3")
         complete = Bool()

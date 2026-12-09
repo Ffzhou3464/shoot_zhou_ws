@@ -51,8 +51,8 @@ class ClueDetectionNode(Node):
         self.declare_parameter("undistort_image", True if use_sim_time else env_undistort)
         self.declare_parameter("fruit_model_path", str(share / "models" / "fruit_cls.onnx"))
         self.declare_parameter("confidence_threshold", 0.80)
-        self.declare_parameter("api_timeout", 6.0)
-        self.declare_parameter("api_retry", 2)
+        self.declare_parameter("api_timeout", 4.0)
+        self.declare_parameter("api_retry", 1)
         self.declare_parameter("illumination_preprocess", True)
         self.declare_parameter("illumination_clip_limit", 2.0)
         self.declare_parameter("illumination_grid_size", 8)
@@ -142,8 +142,13 @@ class ClueDetectionNode(Node):
     def _load_onnx(self):
         if self.session is None:
             import onnxruntime as ort
+            sess_options = ort.SessionOptions()
+            sess_options.intra_op_num_threads = 2
+            sess_options.inter_op_num_threads = 1
             self.session = ort.InferenceSession(
-                str(self.model_path), providers=["CPUExecutionProvider"]
+                str(self.model_path),
+                sess_options=sess_options,
+                providers=["CPUExecutionProvider"],
             )
         return self.session
 
@@ -321,7 +326,10 @@ class ClueDetectionNode(Node):
                 return str(tens_value * 10 + ones_value)
 
             text = re.sub(r"[零〇一二两俩三四五六七八九十]+", replace_chinese_number, text)
-            expression = re.search(r"(?<!\d)(\d{1,2})\s*([+\-*/×÷])\s*(\d{1,2})(?!\d)", text)
+            expression = re.search(
+                r"(?<![\d+\-*/×÷])(\d{1,2})\s*([+\-*/×÷])\s*(\d{1,2})(?![\d+\-*/×÷])",
+                text,
+            )
             if expression:
                 first_value = int(expression.group(1))
                 second_value = int(expression.group(3))
@@ -369,7 +377,7 @@ class ClueDetectionNode(Node):
                 value = int(counts[0].group(1))
                 return value if value in range(1, 6) else None
 
-            comparison = r"(?:多几个|少几个|多多少|少多少|相差|差多少|一样多)"
+            comparison = r"(?:多几个|少几个|多多少|少多少|相差|差多少)"
             if re.search(comparison, text) and len(counts) == 2:
                 result = abs(int(counts[0].group(1)) - int(counts[1].group(1)))
                 return result if result in range(1, 6) else None
@@ -403,9 +411,13 @@ class ClueDetectionNode(Node):
                     return result if result in range(1, 6) else None
                 return None
 
-            if re.search(r"(?:一共|总共|合起来)", text) and not re.search(subtraction, text):
-                result = sum(int(match.group(1)) for match in counts)
-                return result if result in range(1, 6) else None
+            sum_question = re.search(r"(?:一共|总共|合起来)", text)
+            if sum_question:
+                if sum_question.start() < counts[-1].end():
+                    return None
+                if not re.search(subtraction, text):
+                    result = sum(int(match.group(1)) for match in counts)
+                    return result if result in range(1, 6) else None
 
             result = int(counts[0].group(1))
             for first, second in zip(counts, counts[1:]):
@@ -513,6 +525,7 @@ class ClueDetectionNode(Node):
             self.get_logger().warning("RapidOCR warmup unavailable: {}".format(error))
 
     def detect_clue(self, _request, response):
+        deadline = time.monotonic() + 8.5
         self.last_ocr_text = ""
         with self.frame_lock:
             frame_message = self.frame_message
@@ -565,9 +578,14 @@ class ClueDetectionNode(Node):
                     self.get_logger().info("OCR clue-board fruit label={} target={}".format(name, code))
                     break
         if math_answer is None or fruit is None:
-            visual_math, visual_fruit = self._recognize_vlm(raw_image)
-            math_answer = math_answer or visual_math
-            fruit = fruit or visual_fruit
+            if deadline - time.monotonic() < 1.0:
+                self.get_logger().warning(
+                    "Skipping Doubao VLM fallback because the clue deadline has less than 1.0 s remaining"
+                )
+            else:
+                visual_math, visual_fruit = self._recognize_vlm(raw_image)
+                math_answer = math_answer or visual_math
+                fruit = fruit or visual_fruit
         if math_answer not in range(1, 6) or fruit not in (6, 7, 8):
             response.success = False
             response.message = "Clue incomplete: math={}, fruit={}; configure Doubao credentials/model for fallback".format(math_answer, fruit)

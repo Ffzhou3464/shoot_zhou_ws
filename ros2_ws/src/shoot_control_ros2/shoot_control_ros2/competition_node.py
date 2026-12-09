@@ -113,6 +113,53 @@ def choose_rotating_intersection_side(
     left_time = arrival_time(-1, x_left)
     right_time = arrival_time(1, x_right)
     return -1 if left_time <= right_time else 1
+
+
+def build_no_go_wall_points(ring, rotating, moving, no_go_offset):
+    ring_x, ring_y = float(ring[0]), float(ring[1])
+    rotating_x, rotating_y, rotating_yaw_deg = map(float, rotating[:3])
+    moving_x, moving_y = float(moving[0]), float(moving[1])
+    dx = moving_x - ring_x
+    dy = moving_y - ring_y
+    distance = math.hypot(dx, dy)
+    rotating_yaw = math.radians(rotating_yaw_deg)
+    if distance < 0.05:
+        tangent_x = -math.sin(rotating_yaw)
+        tangent_y = math.cos(rotating_yaw)
+    else:
+        tangent_x = dx / distance
+        tangent_y = dy / distance
+    normal_x = -tangent_y
+    normal_y = tangent_x
+    facing_x = math.cos(rotating_yaw)
+    facing_y = math.sin(rotating_yaw)
+    if normal_x * facing_x + normal_y * facing_y <= 0.0:
+        normal_x = -normal_x
+        normal_y = -normal_y
+
+    stations = ((ring_x, ring_y), (rotating_x, rotating_y), (moving_x, moving_y))
+    normal_projection = [x * normal_x + y * normal_y for x, y in stations]
+    tangent_projection = [x * tangent_x + y * tangent_y for x, y in stations]
+    p_base = max(normal_projection) + float(no_go_offset)
+    s_start = min(tangent_projection) - 1.2
+    s_end = max(tangent_projection) + 1.2
+    intervals = int(math.floor((s_end - s_start) / 0.04))
+    s_values = [s_start + index * 0.04 for index in range(intervals + 1)]
+    if s_values[-1] < s_end - 1e-9:
+        s_values.append(s_end)
+    points = []
+    for normal_distance in (p_base, p_base + 0.04):
+        for along in s_values:
+            points.append((
+                tangent_x * along + normal_x * normal_distance,
+                tangent_y * along + normal_y * normal_distance,
+                0.20,
+            ))
+    endpoints = (
+        points[0], points[len(s_values) - 1],
+        points[len(s_values)], points[-1],
+    )
+    return points, endpoints
 VISION_LOST_TIMEOUT_SEC = 6.0
 MOVING_AIM = 0.0
 MOVING_AIM_TOLERANCE = 0.015
@@ -236,22 +283,24 @@ class ShootControlNode(Node):
                         )
                     )
             self.real_waypoints = waypoint_data
-            self.no_go_x = float(
-                waypoint_data.get(
-                    "no_go_x",
-                    max(self.real_waypoints[name][0] for name in ("ring", "rotating", "moving"))
-                    + 0.35,
-                )
-            )
+            if "no_go_x" in waypoint_data and "no_go_offset" not in waypoint_data:
+                self.no_go_legacy_x = float(waypoint_data["no_go_x"])
+                if not math.isfinite(self.no_go_legacy_x):
+                    raise ValueError("Invalid real waypoint file {}: no_go_x must be finite".format(waypoint_path))
+                self.no_go_offset = None
+            else:
+                self.no_go_legacy_x = None
+                self.no_go_offset = float(waypoint_data.get("no_go_offset", 0.35))
+                if not math.isfinite(self.no_go_offset) or self.no_go_offset < 0.0:
+                    raise ValueError("Invalid real waypoint file {}: no_go_offset must be finite and non-negative".format(waypoint_path))
             loaded_path = waypoint_path.resolve()
             self.get_logger().info(
-                "Loaded real waypoints from {}: {}; no_go_x={:.3f}".format(
+                "Loaded real waypoints from {}: {}".format(
                     loaded_path,
                     ", ".join(
                         "{}={}".format(name, self.real_waypoints[name])
                         for name in required_waypoints
                     ),
-                    self.no_go_x,
                 )
             )
         self.moving_min_samples = int(self.get_parameter("moving_min_samples").value)
@@ -288,6 +337,32 @@ class ShootControlNode(Node):
         self.no_go_wall_pub = None
         self.no_go_wall_timer = None
         if not self.use_sim_time:
+            if self.no_go_legacy_x is not None:
+                y_values = [-4.5 + index * 0.04 for index in range(138)]
+                self.no_go_wall_points = [
+                    (x, y, 0.20)
+                    for x in (self.no_go_legacy_x, self.no_go_legacy_x + 0.04)
+                    for y in y_values
+                ]
+                self.no_go_wall_endpoints = (
+                    self.no_go_wall_points[0], self.no_go_wall_points[137],
+                    self.no_go_wall_points[138], self.no_go_wall_points[-1],
+                )
+                wall_mode = "legacy no_go_x={:.2f}".format(self.no_go_legacy_x)
+            else:
+                self.no_go_wall_points, self.no_go_wall_endpoints = build_no_go_wall_points(
+                    self.real_waypoints["ring"],
+                    self.real_waypoints["rotating"],
+                    self.real_waypoints["moving"],
+                    self.no_go_offset,
+                )
+                wall_mode = "no_go_offset={:.2f}".format(self.no_go_offset)
+            self.get_logger().info(
+                "No-go wall {} endpoints: {} | {} | {} | {}".format(
+                    wall_mode,
+                    *["({:.2f},{:.2f})".format(point[0], point[1]) for point in self.no_go_wall_endpoints],
+                )
+            )
             self.no_go_wall_pub = self.create_publisher(
                 PointCloud2, "/no_go_wall", 10
             )
@@ -340,7 +415,7 @@ class ShootControlNode(Node):
         message.header.stamp = self.get_clock().now().to_msg()
         message.header.frame_id = "map"
         message.height = 1
-        message.width = 276
+        message.width = len(self.no_go_wall_points)
         message.fields = [
             PointField(name="x", offset=0, datatype=PointField.FLOAT32, count=1),
             PointField(name="y", offset=4, datatype=PointField.FLOAT32, count=1),
@@ -350,11 +425,7 @@ class ShootControlNode(Node):
         message.point_step = 12
         message.row_step = message.width * message.point_step
         message.is_dense = True
-        message.data = b"".join(
-            struct.pack("<fff", x, -4.5 + index * 0.04, 0.20)
-            for index in range(138)
-            for x in (self.no_go_x, self.no_go_x + 0.04)
-        )
+        message.data = b"".join(struct.pack("<fff", *point) for point in self.no_go_wall_points)
         self.no_go_wall_pub.publish(message)
 
     def _mock_clue_callback(self, _request, response):
@@ -2296,9 +2367,14 @@ class ShootControlNode(Node):
         else:
             clue = tuple(self.real_waypoints["clue"])
             clue_route = [clue]
+            start = tuple(self.real_waypoints.get("start", (0.0, 0.0, 0.0)))
+            dy = clue[1] - start[1]
+            escape_y = start[1] + (
+                math.copysign(min(0.25, abs(dy) * 0.5), dy) if dy != 0.0 else 0.0
+            )
             clue_nav2 = (
                 [
-                    (float(self.real_waypoints["corridor_x"]), -0.25, 0.0),
+                    (float(self.real_waypoints["corridor_x"]), escape_y, start[2]),
                     clue,
                 ]
                 if not self.fast_omni_executor

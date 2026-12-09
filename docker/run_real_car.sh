@@ -78,7 +78,7 @@ trap 'handle_host_signal INT' INT
 trap 'handle_host_signal TERM' TERM
 
 usage() {
-    echo "Usage: $0 {start|slam|nav|lidar|control|imu-cal|imu-monitor|shoot|shell} [arguments...]" >&2
+    echo "Usage: $0 {start|slam|nav|lidar|control|imu-cal|imu-monitor|shoot|shell|auto-waypoints} [arguments...]" >&2
     echo "  shoot [serial_port] [baud_rate] (defaults: /dev/shoot 9600)" >&2
 }
 
@@ -289,6 +289,20 @@ else
 fi'
 
 case "$action" in
+    auto-waypoints)
+        if [[ ! -f "$ROOT/real_maps/field_map.yaml" ]]; then
+            echo "Missing real map: $ROOT/real_maps/field_map.yaml" >&2
+            exit 1
+        fi
+        docker run --rm --network=none --user "$HOST_UID:$HOST_GID" \
+            -v "$ROOT/real_maps:/ws/real_maps" \
+            -v "$ROOT/ros2_ws/src/shoot_bringup/scripts/auto_waypoints_from_map.py:/tmp/auto_waypoints_from_map.py:ro" \
+            --entrypoint python3 "$IMAGE" \
+            /tmp/auto_waypoints_from_map.py \
+            --map-yaml /ws/real_maps/field_map.yaml \
+            --output /ws/real_maps/real_waypoints.yaml "$@"
+        exit $?
+        ;;
     start|slam|nav)
         selected_map=""
         if [[ "$action" == start || "$action" == nav ]]; then

@@ -2,6 +2,7 @@
 """ROS 2 competition flow for clue detection and placeholder shooting."""
 
 import math
+import numbers
 import os
 import select
 import shutil
@@ -204,7 +205,46 @@ class ShootControlNode(Node):
                     / "real_waypoints.yaml"
                 )
             with waypoint_path.open(encoding="utf-8") as stream:
-                self.real_waypoints = yaml.safe_load(stream)["waypoints"]
+                waypoint_config = yaml.safe_load(stream)
+            waypoint_data = (
+                waypoint_config.get("waypoints")
+                if isinstance(waypoint_config, dict) else None
+            )
+            required_waypoints = ("clue", "ring", "rotating", "moving", "finish")
+            if not isinstance(waypoint_data, dict):
+                raise ValueError(
+                    "Invalid real waypoint file {}: expected a top-level 'waypoints' mapping".format(
+                        waypoint_path
+                    )
+                )
+            for name in required_waypoints:
+                coordinates = waypoint_data.get(name)
+                if (
+                    not isinstance(coordinates, list)
+                    or len(coordinates) != 3
+                    or any(
+                        isinstance(value, bool)
+                        or not isinstance(value, numbers.Real)
+                        or not math.isfinite(float(value))
+                        for value in coordinates
+                    )
+                ):
+                    raise ValueError(
+                        "Invalid real waypoint file {}: '{}' must be a list of three finite numbers".format(
+                            waypoint_path, name
+                        )
+                    )
+            self.real_waypoints = waypoint_data
+            loaded_path = waypoint_path.resolve()
+            self.get_logger().info(
+                "Loaded real waypoints from {}: {}".format(
+                    loaded_path,
+                    ", ".join(
+                        "{}={}".format(name, self.real_waypoints[name])
+                        for name in required_waypoints
+                    ),
+                )
+            )
         self.moving_min_samples = int(self.get_parameter("moving_min_samples").value)
         self.fast_omni_executor = bool(self.get_parameter("fast_omni_executor").value)
         self.omni_cruise_speed = float(self.get_parameter("omni_cruise_speed").value)
@@ -2269,6 +2309,7 @@ class ShootControlNode(Node):
             wp = self.real_waypoints
             routes = tuple((name, *wp[name], tid, None) for name, tid in (("ring", 0), ("rotating", rotating_id), ("moving", moving_id)))
             finish_goal = tuple(wp["finish"])
+        prev_y = None
         for index, (name, x, y, yaw_deg, target_id, entry_x) in enumerate(routes):
             station_y = y if not self.use_sim_time else y + BASE_LINK_OFFSET_X
             target_meta = UInt8()
@@ -2282,7 +2323,7 @@ class ShootControlNode(Node):
                 route_name = "ring_to_rotating" if name == "rotating" else "rotating_to_moving"
                 if not self.use_sim_time and self.fast_omni_executor:
                     corridor_x = float(self.real_waypoints["corridor_x"])
-                    corridor_y = (station_y + y) * 0.5
+                    corridor_y = (prev_y + y) * 0.5
                     fast_waypoints = [(corridor_x, corridor_y, yaw_deg), (x, station_y, yaw_deg)]
                     nav2_poses = fast_waypoints
                 elif not self.use_sim_time and not self.fast_omni_executor:
@@ -2313,6 +2354,7 @@ class ShootControlNode(Node):
             if not self._navigate_route(route_name, fast_waypoints, nav2_poses):
                 self.get_logger().error("Competition aborted while navigating {}".format(name))
                 return False
+            prev_y = station_y
             if not self.use_sim_time:
                 target_meta.data = int(target_id)
                 self.sim_target_pub.publish(target_meta)

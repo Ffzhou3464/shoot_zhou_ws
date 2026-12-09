@@ -1,6 +1,6 @@
 # 项目协作说明
 
-本仓库以 ROS 2 Jazzy 为主，仿真工作区和实车部署代码位于 `ros2_ws/`。先看根目录 `README.md`、`REAL_CAR_DEPLOY.md` 与 `docs/PROJECT_STRUCTURE.md`；实车已验证数据和边界以 `docs/REAL_CAR_AUDIT_AND_FIXES.md` 为准。
+本仓库以 ROS 2 Jazzy 实车比赛代码为主，部署代码位于 `ros2_ws/`。先看根目录 `README.md`、`REAL_CAR_DEPLOY.md` 与 `docs/PROJECT_STRUCTURE.md`。
 
 ## 实车运行入口
 

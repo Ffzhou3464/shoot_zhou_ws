@@ -1,43 +1,16 @@
 # ROS 2 Jazzy 全向轮射击机器人
 
-本仓库包含 Gazebo Harmonic 射击比赛仿真，以及面向实车的 ROS 2 Jazzy Docker 离线部署与视觉。仓库保留现有 ROS 1 文件；ROS 2 功能集中在 `ros2_ws/`。
+本仓库提供面向实车射击比赛的 ROS 2 Jazzy 软件、离线 Docker 部署、视觉识别与导航控制；ROS 2 代码集中在 `ros2_ws/`。
 
 ## 文档导航
 
 - [实车部署与首跑检查](REAL_CAR_DEPLOY.md)
-- [实车最终定型基线与已知边界](docs/REAL_CAR_AUDIT_AND_FIXES.md)
 - [项目结构](docs/PROJECT_STRUCTURE.md)
-- [ROS 2 Jazzy 仿真说明](docs/SIMULATION_JAZZY.md)
 - [Docker 镜像与实车命令行](docker/README_DOCKER.md)
-- [通宵仿真报告](docs/reports/OVERNIGHT_REPORT.md)（[对比图](docs/reports/overnight_comparison.png)、[稳定性图](docs/reports/overnight_stability.png)）
-
-## 本地仿真
-
-准备 ROS 2 Jazzy、Gazebo Harmonic，并在仓库根目录构建工作区：
-
-```bash
-source /opt/ros/jazzy/setup.bash
-colcon build --base-paths ros2_ws/src --build-base ros2_ws/build --install-base ros2_ws/install
-source ros2_ws/install/setup.bash
-```
-
-无头运行：
-
-```bash
-./run_sim.sh
-```
-
-打开 Gazebo 图形界面：
-
-```bash
-./run_sim.sh gui
-```
-
-仿真参数和节点说明见 [仿真文档](docs/SIMULATION_JAZZY.md)。
 
 ## 实车命令行部署
 
-实车部署使用 `docker/run_real_car.sh` 热挂载选定的 ROS 2 源码、launch 与 YAML，无需因这些文件改动重建镜像。UVC 相机默认 640×480 MJPG/60 Hz、旋转 180°，sharpness/contrast 为 3/32，Soft AE 目标亮度为 110、曝光上限 140；目标码默认 5 cm `alvar_5x5`，固定相机靶距 1.35 m。实车完整流程默认使用 Nav2+MPPI，`fast_omni_executor:=false`。`docker/aim_shoot_tune.sh` 启动车端 ROS 2 调参节点和宿主机原生 GTK 3 瞄准界面，界面逻辑位于 `aim_shoot_tuner.py`。具体环境变量、雷达/音频接入和现场验收步骤见[实车部署文档](REAL_CAR_DEPLOY.md)；历史实测及已知边界见[实车审计基线](docs/REAL_CAR_AUDIT_AND_FIXES.md)。
+实车部署使用 `docker/run_real_car.sh` 热挂载选定的 ROS 2 源码、launch 与 YAML，无需因这些文件改动重建镜像。UVC 相机默认 640×480 MJPG/60 Hz、旋转 180°，sharpness/contrast 为 3/32，Soft AE 目标亮度为 110、曝光上限 140；目标码默认 5 cm `alvar_5x5`，固定相机靶距 1.35 m。实车完整流程默认使用 Nav2+MPPI，`fast_omni_executor:=false`。`docker/aim_shoot_tune.sh` 启动车端 ROS 2 调参节点和宿主机原生 GTK 3 瞄准界面，界面逻辑位于 `aim_shoot_tuner.py`。具体环境变量、雷达/音频接入和现场验收步骤见[实车部署文档](REAL_CAR_DEPLOY.md)。
 
 首次部署时，将仓库和离线镜像包复制到实车并导入镜像：
 

@@ -5,10 +5,8 @@ find_package(ament_cmake REQUIRED)
 
 install(PROGRAMS
   scripts/clue_detection_node.py
-  scripts/camera_info_calibrator.py
   scripts/opencv_uvc_camera_node.py
   scripts/target_detector_node.py
-  training/illumination_stress_test.py
   DESTINATION lib/${PROJECT_NAME})
 install(FILES scripts/illumination.py DESTINATION lib/${PROJECT_NAME})
 install(DIRECTORY launch DESTINATION share/${PROJECT_NAME})

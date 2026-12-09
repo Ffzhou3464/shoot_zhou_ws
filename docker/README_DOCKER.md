@@ -1,6 +1,6 @@
 # ROS 2 Jazzy Docker 实车运行
 
-本仓库使用离线镜像 `shoot_zhou_real:jazzy`。首次准备镜像的构建说明见 `docker/Dockerfile.real`；正常源码迭代优先使用下述只读热挂载，无需重建镜像。实车环境变量和现场流程见 [`REAL_CAR_DEPLOY.md`](../REAL_CAR_DEPLOY.md)，已测数据与验证边界见 [`docs/REAL_CAR_AUDIT_AND_FIXES.md`](../docs/REAL_CAR_AUDIT_AND_FIXES.md)。
+本仓库使用离线镜像 `shoot_zhou_real:jazzy`。首次准备镜像的构建说明见 `docker/Dockerfile.real`；正常源码迭代优先使用下述只读热挂载，无需重建镜像。实车环境变量和现场流程见 [`REAL_CAR_DEPLOY.md`](../REAL_CAR_DEPLOY.md)。
 
 ## 运行入口
 
@@ -8,7 +8,7 @@
 ./docker/run_real_car.sh shell   # 进入镜像 shell
 ./docker/run_real_car.sh slam    # 在线建图
 ./docker/run_real_car.sh start   # 完整实车流程：硬件、感知、Nav2+MPPI 与比赛控制
-./docker/run_real_car.sh shoot   # 射击器测试入口，同时提供相机/视觉与遥测
+./docker/run_real_car.sh shoot   # 单独测试射击驱动
 ./docker/run_real_car.sh imu-cal # IMU 静止校准
 ./docker/aim_shoot_tune.sh       # 专用相机、目标检测与原生 GTK 3 调参窗口
 ```
@@ -21,7 +21,7 @@
 |---|---|
 | 雷达 | RPLIDAR S2；脚本优先使用 `/dev/rplidar`，否则按 `/dev/serial/by-id/` 自动解析设备；DenseBoost、10 Hz。车端记录的安装偏航校准参考为 `laser_yaw=+176.64°`；`scan_box_filter` 在 `/scan_raw` 到 `/scan` 之间裁剪车体区域。 |
 | 相机 | Orbbec 第一代 Gemini 以 UVC 接入，`opencv_uvc`、640×480 MJPG、60 Hz；默认旋转 180° 并同步翻转 CameraInfo 光心；硬件 sharpness=3、contrast=32（设备支持控件时设置）。Soft AE 目标亮度 110，优先曝光至 70 后调增益，曝光硬上限 140、增益上限 75。 |
-| AR 目标 | 实车 tag 边长 0.05 m，`alvar_5x5`；2× 放大解码，局部模板块可接力最多 8 帧（`ARUCO_LK_MAX_MISS`），HUD 使用固定 ID 槽位。仿真仍使用原 `aruco_4x4` 路径。 |
+| AR 目标 | tag 边长 0.05 m，`alvar_5x5`；2× 放大解码，局部模板块可接力最多 8 帧（`ARUCO_LK_MAX_MISS`），HUD 使用固定 ID 槽位。 |
 | 环形靶 | 实车使用从 `templates/52.png` 截取的 80×80 纯圆盘；模板中心由同心椭圆层精修，模板未命中时以整帧同心椭圆检测回退。 |
 | 线索识别 | 本地 ONNX 识别水果；RapidOCR 提取数学题文字后优先请求豆包文本 API，未配置或请求失败时使用本地算术解析。模型名为 `Doubao-Seed-2.1-lite`。 |
 | 音频 | 容器经临时请求/应答 FIFO 将相对 MP3 路径交给宿主机；宿主机校验路径后由 ffmpeg 播放，多个文件单进程 concat。检测到 paplay 时通过 WAV 管道并等待播放完成，否则走 ffmpeg PulseAudio 输出；退出时清理临时 FIFO 与桥接进程。 |

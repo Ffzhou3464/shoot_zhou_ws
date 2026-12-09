@@ -95,7 +95,6 @@ def generate_launch_description():
             "use_sim_time": "false",
             "clue_service": "true",
             "target_detection": "true",
-            "calibrate_camera_info": "false",
             "simulation_mode": "false",
             "target_processing_rate": LaunchConfiguration("target_processing_rate"),
             "target_tag_size": LaunchConfiguration("target_tag_size"),

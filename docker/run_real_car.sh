@@ -23,7 +23,6 @@ if [[ -z "${LIDAR_PORT:-}" ]]; then
     fi
 fi
 IMAGE="${SHOOT_ZHOU_IMAGE:-shoot_zhou_real:jazzy}"
-DEFAULT_MAP="/ws/ros2_ws/install/shoot_bringup/share/shoot_bringup/maps/shoot.yaml"
 HOST_UID="$(id -u)"
 HOST_GID="$(id -g)"
 container_name="${SHOOT_ZHOU_CONTAINER_NAME:-shoot_zhou_real_active}"
@@ -96,8 +95,9 @@ select_navigation_map() {
         echo "Loading real field map: $ROOT/real_maps/field_map.yaml" >&2
         printf 'map:=/ws/real_maps/field_map.yaml'
     else
-        echo "No real map at $ROOT/real_maps/field_map.yaml; falling back to the bundled default map." >&2
-        printf 'map:=%s' "$DEFAULT_MAP"
+        echo "错误：未找到实车地图 $ROOT/real_maps/field_map.yaml；请先运行建图并保存地图。" >&2
+        echo "ERROR: real map is missing; run slam and save a map before navigation." >&2
+        return 1
     fi
 }
 
@@ -106,7 +106,7 @@ mode="$1"
 map_arg="$2"
 shift 2
 mkdir -p /ws/real_logs /ws/real_maps
-for name in hardware nav vision control bridge; do : > "/ws/real_logs/${name}.log"; done
+for name in hardware nav vision control; do : > "/ws/real_logs/${name}.log"; done
 pids=()
 nav_pid=
 save_map_on_exit=false
@@ -240,9 +240,6 @@ if [[ "$mode" != slam ]]; then
         "camera_fps:=${CAMERA_FPS:-60}" \
         "target_tag_size:=${TAG_SIZE:-0.05}" \
         "target_processing_rate:=${TARGET_RATE:-120.0}"
-fi
-if [[ "$mode" != start || "${ENABLE_WEB_BRIDGE:-0}" == 1 ]]; then
-    launch_logged bridge ros2 run shoot_bringup web_telemetry_bridge.py
 fi
 if [[ "$mode" == slam ]]; then
     wait_for_active /slam_toolbox
@@ -403,7 +400,6 @@ exit 1'
 mkdir -p /ws/real_logs
 : > /ws/real_logs/control.log
 : > /ws/real_logs/vision.log
-: > /ws/real_logs/bridge.log
 pids=()
 cleanup() {
   status=$?
@@ -468,9 +464,7 @@ if [[ "${CAMERA_BACKEND:-opencv_uvc}" == "orbbec" || -e "${VIDEO_DEVICE:-/dev/vi
   if [[ "${CAMERA_BACKEND:-opencv_uvc}" != "orbbec" ]]; then configure_camera; fi
   setsid ros2 launch shoot_bringup real_car.launch.py use_hardware:=false use_navigation:=false use_lidar:=false use_camera:=true use_vision:=true use_slam:=false video_device:="${VIDEO_DEVICE:-/dev/video0}" camera_backend:="${CAMERA_BACKEND:-opencv_uvc}" orbbec_launch_file:="${ORBBEC_LAUNCH_FILE:-gemini2.launch.py}" camera_pixel_format:="${CAMERA_PIXEL_FORMAT:-MJPG}" camera_fps:="${CAMERA_FPS:-60}" target_tag_size:="${TAG_SIZE:-0.05}" target_processing_rate:="${TARGET_RATE:-120.0}" >>/ws/real_logs/vision.log 2>&1 &
   pids+=("$!")
-  setsid ros2 run shoot_bringup web_telemetry_bridge.py >>/ws/real_logs/bridge.log 2>&1 &
-  pids+=("$!")
-  echo "Camera and telemetry bridge started."
+  echo "Camera started."
 else
   echo "No ${VIDEO_DEVICE:-/dev/video0} detected; starting shooter only."
 fi

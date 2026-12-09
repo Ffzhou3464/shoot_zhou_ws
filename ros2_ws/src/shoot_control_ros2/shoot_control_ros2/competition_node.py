@@ -332,7 +332,7 @@ class ShootControlNode(Node):
             )
             return
 
-        for index in range(5):
+        for index in range(3):
             try:
                 future = client.call_async(Empty.Request())
                 deadline = time.monotonic() + 0.3
@@ -340,22 +340,25 @@ class ShootControlNode(Node):
                     self._spin_once(min(0.02, max(0.0, deadline - time.monotonic())))
                 if not future.done():
                     self.get_logger().warning(
-                        "Start localization update {}/5 timed out".format(index + 1)
+                        "Start localization update {}/3 timed out".format(index + 1)
                     )
                 else:
                     exception = future.exception()
                     if exception is not None:
                         self.get_logger().warning(
-                            "Start localization update {}/5 failed: {}".format(
+                            "Start localization update {}/3 failed: {}".format(
                                 index + 1, exception
                             )
                         )
             except Exception as exc:
                 self.get_logger().warning(
-                    "Start localization update {}/5 failed: {}".format(index + 1, exc)
+                    "Start localization update {}/3 failed: {}".format(index + 1, exc)
                 )
-            if index < 4:
-                self._spin_once(0.04)
+            next_call = time.monotonic() + 0.12
+            while rclpy.ok() and time.monotonic() < next_call:
+                self._spin_once(
+                    min(0.02, max(0.0, next_call - time.monotonic()))
+                )
 
     def _target_callback(self, message):
         self.latest_detections = {marker.id: marker for marker in message.markers}

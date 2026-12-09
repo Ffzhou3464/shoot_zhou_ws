@@ -16,7 +16,7 @@ amcl:
     laser_likelihood_max_dist: 0.5
     laser_max_range: 6.0
     laser_min_range: 0.15
-    laser_model_type: "likelihood_field"
+    laser_model_type: "likelihood_field_prob"
     max_beams: 120
     max_particles: 2500
     min_particles: 500

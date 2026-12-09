@@ -259,9 +259,32 @@ if [[ "$mode" == slam ]]; then
     fi
 elif [[ "$mode" == start ]]; then
     wait_for_active /bt_navigator
-    if [[ "${ENABLE_RVIZ:-0}" == 1 && -n "${DISPLAY:-}" ]] && command -v rviz2 >/dev/null 2>&1; then
+    if [[ ( "${ENABLE_RVIZ:-0}" == 1 || "${ENABLE_RVIZ_CAMERA:-0}" == 1 ) && -n "${DISPLAY:-}" ]] && command -v rviz2 >/dev/null 2>&1; then
         launch_logged overlay python3 /tmp/field_overlay_publisher.py
-        launch_logged rviz rviz2 -d /ws/ros2_ws/install/shoot_bringup/share/shoot_bringup/config/real_car.rviz
+        rviz_config=/ws/ros2_ws/install/shoot_bringup/share/shoot_bringup/config/real_car.rviz
+        if [[ "${ENABLE_RVIZ_CAMERA:-0}" == 1 ]]; then
+            python3 - <<PY
+from pathlib import Path
+import yaml
+
+source = Path("/ws/ros2_ws/install/shoot_bringup/share/shoot_bringup/config/real_car.rviz")
+config = yaml.safe_load(source.read_text(encoding="utf-8"))
+cameras = [
+    display for display in config["Visualization Manager"]["Displays"]
+    if display.get("Name") == "Camera"
+    and display.get("Class") == "rviz_default_plugins/Image"
+    and display.get("Topic", {}).get("Value") == "/camera/debug_preview"
+]
+if len(cameras) != 1:
+    raise SystemExit("Expected exactly one Camera display for /camera/debug_preview")
+cameras[0]["Enabled"] = True
+Path("/tmp/real_car_camera.rviz").write_text(
+    yaml.safe_dump(config, sort_keys=False), encoding="utf-8"
+)
+PY
+            rviz_config=/tmp/real_car_camera.rviz
+        fi
+        launch_logged rviz rviz2 -d "$rviz_config"
     fi
     ros2 topic pub --once /shoot_sim/target_id std_msgs/msg/UInt8 "{data: 255}" >/dev/null 2>&1 || true
     rm -f /tmp/start_competition /tmp/start_competition.ready
@@ -606,6 +629,8 @@ docker_args=(
     -e "CAMERA_SOFT_AE=${CAMERA_SOFT_AE:-1}"
     -e "CAMERA_ROTATE_180=${CAMERA_ROTATE_180:-1}"
     -e "ENABLE_RVIZ=${ENABLE_RVIZ:-0}"
+    -e "ENABLE_RVIZ_CAMERA=${ENABLE_RVIZ_CAMERA:-0}"
+    -e "CAMERA_DEBUG_PREVIEW_FPS=${CAMERA_DEBUG_PREVIEW_FPS:-10}"
     -e "ROS_AUTOMATIC_DISCOVERY_RANGE=${ROS_AUTOMATIC_DISCOVERY_RANGE:-LOCALHOST}"
     -e "OPENCV_NUM_THREADS=${OPENCV_NUM_THREADS:-2}"
     -e "OMP_NUM_THREADS=${OMP_NUM_THREADS:-2}"

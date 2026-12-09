@@ -3,6 +3,7 @@
 
 from pathlib import Path
 import glob
+import math
 import os
 import re
 import subprocess
@@ -257,6 +258,17 @@ class OpenCVUVCCameraNode(Node):
         self.bridge = CvBridge()
         self.image_pub = self.create_publisher(Image, image_topic, qos_profile_sensor_data)
         self.camera_info_pub = self.create_publisher(CameraInfo, camera_info_topic, 10)
+        self.debug_image_pub = self.create_publisher(
+            Image, "/camera/debug_preview", qos_profile_sensor_data
+        )
+        try:
+            debug_fps = float(os.environ.get("CAMERA_DEBUG_PREVIEW_FPS", "10.0") or "10.0")
+        except ValueError:
+            debug_fps = 10.0
+        if not math.isfinite(debug_fps) or debug_fps <= 0.0:
+            debug_fps = 10.0
+        self._debug_preview_period = 1.0 / debug_fps
+        self._last_debug_preview_wall = 0.0
 
         self._stop_event = threading.Event()
         self.transit_sleep = False
@@ -456,6 +468,14 @@ class OpenCVUVCCameraNode(Node):
             try:
                 self.image_pub.publish(img_msg)
                 self.camera_info_pub.publish(info_msg)
+                if (
+                    self.debug_image_pub.get_subscription_count() > 0
+                    and time.monotonic() - self._last_debug_preview_wall
+                    >= self._debug_preview_period
+                ):
+                    img_msg.header.stamp = self.get_clock().now().to_msg()
+                    self.debug_image_pub.publish(img_msg)
+                    self._last_debug_preview_wall = time.monotonic()
             except Exception as error:
                 if not self._stop_event.is_set() and rclpy.ok():
                     self.get_logger().warning("Publish interrupted: {}".format(error))

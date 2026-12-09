@@ -18,6 +18,7 @@ def generate_launch_description():
         [
             SetEnvironmentVariable("FASTRTPS_DEFAULT_PROFILES_FILE", str(fastdds_profile)),
             DeclareLaunchArgument("auto_start", default_value="false"),
+            DeclareLaunchArgument("start_trigger_file", default_value=""),
             DeclareLaunchArgument("mock_clue", default_value="true"),
             DeclareLaunchArgument("use_sim_time", default_value="true"),
             DeclareLaunchArgument("clue_settle", default_value="0.25"),
@@ -57,6 +58,7 @@ def generate_launch_description():
                         "auto_start": ParameterValue(
                             LaunchConfiguration("auto_start"), value_type=bool
                         ),
+                        "start_trigger_file": LaunchConfiguration("start_trigger_file"),
                         "mock_clue": ParameterValue(
                             LaunchConfiguration("mock_clue"), value_type=bool
                         ),

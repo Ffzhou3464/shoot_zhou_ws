@@ -11,6 +11,7 @@ import stat
 import struct
 import subprocess
 import sys
+import threading
 import time
 
 import yaml
@@ -173,6 +174,7 @@ class ShootControlNode(Node):
     def __init__(self):
         super().__init__("shoot_control_ros2")
         self.declare_parameter("auto_start", False)
+        self.declare_parameter("start_trigger_file", "")
         self.declare_parameter("mock_clue", True)
         self.declare_parameter("clue_settle", 0.20)
         self.declare_parameter("mp3_dir", "")
@@ -206,6 +208,9 @@ class ShootControlNode(Node):
         self.declare_parameter("omni_corner_speed", 0.34)
 
         self.auto_start = bool(self.get_parameter("auto_start").value)
+        self.start_trigger_file = str(
+            self.get_parameter("start_trigger_file").value
+        ).strip()
         self.mock_clue = bool(self.get_parameter("mock_clue").value)
         self.clue_settle = float(self.get_parameter("clue_settle").value)
         self.navigation_timeout_sec = float(
@@ -405,6 +410,7 @@ class ShootControlNode(Node):
                 "fire leads must be at least -0.20 seconds"
             )
         self.mp3_dir = Path(str(self.get_parameter("mp3_dir").value))
+        self._async_audio_thread = None
         self.audio_process = None
 
         self.executor = None
@@ -1697,10 +1703,25 @@ class ShootControlNode(Node):
             )
             return None
         return False
-    def _play_mp3(self, path):
+    def _play_mp3(self, path, block=True):
+        if not block:
+            self._async_audio_thread = threading.Thread(
+                target=self._play_mp3_sequence,
+                args=([path],),
+                daemon=True,
+            )
+            self._async_audio_thread.start()
+            return True
         return self._play_mp3_sequence([path])
 
     def _play_mp3_sequence(self, paths):
+        async_thread = self._async_audio_thread
+        if (
+            async_thread is not None
+            and async_thread.is_alive()
+            and async_thread is not threading.current_thread()
+        ):
+            async_thread.join(timeout=6.0)
         self._stop_audio_process()
         valid_paths = []
         for raw_path in paths:
@@ -2430,6 +2451,17 @@ class ShootControlNode(Node):
         return None
 
     def _wait_for_start(self):
+        if self.start_trigger_file:
+            trigger_path = Path(self.start_trigger_file)
+            Path(self.start_trigger_file + ".ready").touch()
+            self.get_logger().info(
+                "Start trigger ready; waiting for {}".format(trigger_path)
+            )
+            while rclpy.ok():
+                if trigger_path.is_file():
+                    return True
+                self._spin_once(0.02)
+            return False
         if self.auto_start:
             self.get_logger().info("auto_start=true; beginning competition")
             return True
@@ -2456,6 +2488,7 @@ class ShootControlNode(Node):
             idle_target = UInt8()
             idle_target.data = 255
             self.sim_target_pub.publish(idle_target)
+            self._request_start_nomotion_updates()
         if not self._wait_for_start():
             self.get_logger().warning("Competition not started")
             return False
@@ -2487,13 +2520,7 @@ class ShootControlNode(Node):
             self._spin_once(0.1)
         total_started = self.get_clock().now()
         self.get_logger().info("RESULT competition status=STARTED")
-        self._play_mp3(self.mp3_dir / "start.mp3")
-
-        if not self.use_sim_time:
-            self._request_start_nomotion_updates()
-            target_meta = UInt8()
-            target_meta.data = 255
-            self.sim_target_pub.publish(target_meta)
+        self._play_mp3(self.mp3_dir / "start.mp3", block=False)
         if not self._navigate_route("start_to_clue", clue_route, nav2_poses=clue_nav2):
             self.get_logger().error("Competition aborted before reaching the clue point")
             return False

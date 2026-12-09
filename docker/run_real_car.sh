@@ -264,22 +264,44 @@ elif [[ "$mode" == start ]]; then
         launch_logged rviz rviz2 -d /ws/ros2_ws/install/shoot_bringup/share/shoot_bringup/config/real_car.rviz
     fi
     ros2 topic pub --once /shoot_sim/target_id std_msgs/msg/UInt8 "{data: 255}" >/dev/null 2>&1 || true
-    while true; do
-        read -r -p "输入 1 起跑（q 退出）：" start_key || exit 1
-        case "${start_key,,}" in
-            1) break ;;
-            q|quit|exit) echo "已退出起跑等待。"; exit 0 ;;
-            *) echo "请输入 1 起跑或 q 退出。" ;;
-        esac
-    done
+    rm -f /tmp/start_competition /tmp/start_competition.ready
     control_args=()
     if [[ -n "${SHOOT_CONTROL_ARGS:-}" ]]; then
         read -r -a control_args <<< "$SHOOT_CONTROL_ARGS"
     fi
-    ros2 launch shoot_control_ros2 shoot_control.launch.py \
-        use_sim_time:=false auto_start:=true mock_clue:=false fast_omni_executor:=false \
+    setsid ros2 launch shoot_control_ros2 shoot_control.launch.py \
+        use_sim_time:=false auto_start:=false start_trigger_file:=/tmp/start_competition \
+        mock_clue:=false fast_omni_executor:=false \
         skip_moving_center_align:=true align_clue_board:=false \
-        "${control_args[@]}" > >(tee -a /ws/real_logs/control.log) 2>&1
+        "${control_args[@]}" > >(tee -a /ws/real_logs/control.log) 2>&1 &
+    control_pid=$!
+    pids+=("$control_pid")
+    for ((tick = 0; tick < 300; tick++)); do
+        [[ -f /tmp/start_competition.ready ]] && break
+        if ! kill -0 "$control_pid" 2>/dev/null; then
+            if wait "$control_pid"; then control_status=0; else control_status=$?; fi
+            echo "Control node exited before start prewarm completed; inspect control.log." >&2
+            ((control_status != 0)) || control_status=1
+            exit "$control_status"
+        fi
+        sleep 0.1
+    done
+    if [[ ! -f /tmp/start_competition.ready ]]; then
+        echo "Timed out waiting for control/AMCL prewarm; inspect control.log." >&2
+        exit 1
+    fi
+    while true; do
+        read -r -p "已预热就绪，输入 1 立刻起跑（q 退出）：" start_key || exit 1
+        case "${start_key,,}" in
+            1)
+                touch /tmp/start_competition
+                if wait "$control_pid"; then control_status=0; else control_status=$?; fi
+                exit "$control_status"
+                ;;
+            q|quit|exit) echo "已退出起跑等待。"; exit 0 ;;
+            *) echo "请输入 1 起跑或 q 退出。" ;;
+        esac
+    done
 else
     wait_for_active /bt_navigator
     launch_logged overlay python3 /tmp/field_overlay_publisher.py

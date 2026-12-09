@@ -181,8 +181,8 @@ class ShootControlNode(Node):
         self.declare_parameter("vision_timeout_sec", 14.0)
         self.declare_parameter("vision_lateral_tolerance", 0.010)
         self.declare_parameter("pose_trim_timeout_sec", 12.0)
-        self.declare_parameter("real_trim_pos_tolerance", 0.025)
-        self.declare_parameter("real_trim_yaw_tolerance_deg", 1.5)
+        self.declare_parameter("real_trim_pos_tolerance", 0.015)
+        self.declare_parameter("real_trim_yaw_tolerance_deg", 1.0)
         self.declare_parameter("post_shot_dwell_sec", 0.45)
         self.declare_parameter("allow_ring_blind_fire", False)
         self.declare_parameter("field_origin_offset_x", 0.0)
@@ -2497,13 +2497,16 @@ class ShootControlNode(Node):
         if not self._navigate_route("start_to_clue", clue_route, nav2_poses=clue_nav2):
             self.get_logger().error("Competition aborted before reaching the clue point")
             return False
+        if not self._trim_pose("clue", *clue):
+            self.get_logger().error("Competition aborted: precise trim at clue point failed")
+            return False
         clue_pose = self._lookup_pose()
         if clue_pose is None:
             self.get_logger().error("Competition aborted: map -> base_footprint TF is unavailable")
             return False
         clue_x, clue_y, _ = self._field_pose(*clue)
         clue_error = math.hypot(clue_x - clue_pose[0], clue_y - clue_pose[1])
-        clue_tf_limit = 0.15 if self.use_sim_time else 0.25
+        clue_tf_limit = 0.15 if self.use_sim_time else 0.03
         if clue_error > clue_tf_limit:
             self.get_logger().error(
                 "Competition aborted: clue pose error {:.3f} m exceeds {:.2f} m".format(

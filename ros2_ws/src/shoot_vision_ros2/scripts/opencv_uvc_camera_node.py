@@ -473,8 +473,15 @@ class OpenCVUVCCameraNode(Node):
                     and time.monotonic() - self._last_debug_preview_wall
                     >= self._debug_preview_period
                 ):
-                    img_msg.header.stamp = self.get_clock().now().to_msg()
-                    self.debug_image_pub.publish(img_msg)
+                    debug_frame = cv2.resize(
+                        frame,
+                        (max(1, frame.shape[1] // 2), max(1, frame.shape[0] // 2)),
+                        interpolation=cv2.INTER_NEAREST,
+                    )
+                    debug_msg = self.bridge.cv2_to_imgmsg(debug_frame, encoding="bgr8")
+                    debug_msg.header.stamp = stamp
+                    debug_msg.header.frame_id = self.frame_id
+                    self.debug_image_pub.publish(debug_msg)
                     self._last_debug_preview_wall = time.monotonic()
             except Exception as error:
                 if not self._stop_event.is_set() and rclpy.ok():

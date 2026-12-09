@@ -17,9 +17,9 @@ amcl:
     laser_max_range: 6.0
     laser_min_range: 0.15
     laser_model_type: "likelihood_field_prob"
-    max_beams: 120
-    max_particles: 2500
-    min_particles: 500
+    max_beams: 60
+    max_particles: 1000
+    min_particles: 300
     odom_frame_id: "odom"
     pf_err: 0.03
     pf_z: 0.99
@@ -101,8 +101,8 @@ controller_server:
     general_goal_checker:
       stateful: True
       plugin: "nav2_controller::SimpleGoalChecker"
-      xy_goal_tolerance: 0.08
-      yaw_goal_tolerance: 0.12
+      xy_goal_tolerance: 0.10
+      yaw_goal_tolerance: 0.15
     FollowPath:
       plugin: "nav2_mppi_controller::MPPIController"
       time_steps: 40
@@ -145,13 +145,13 @@ controller_server:
       GoalCritic:
         enabled: true
         cost_power: 1
-        cost_weight: 4.0
+        cost_weight: 6.0
         threshold_to_consider: 1.4
       GoalAngleCritic:
         enabled: true
         cost_power: 1
-        cost_weight: 6.0
-        threshold_to_consider: 1.5
+        cost_weight: 5.0
+        threshold_to_consider: 0.5
       CostCritic:
         enabled: true
         cost_power: 1
@@ -165,7 +165,7 @@ controller_server:
       PathAlignCritic:
         enabled: true
         cost_power: 1
-        cost_weight: 12.0
+        cost_weight: 2.5
         max_path_occupancy_ratio: 0.05
         trajectory_point_step: 4
         threshold_to_consider: 0.5
@@ -174,13 +174,13 @@ controller_server:
       PathFollowCritic:
         enabled: true
         cost_power: 1
-        cost_weight: 7.0
+        cost_weight: 12.0
         offset_from_furthest: 5
         threshold_to_consider: 1.4
       TwirlingCritic:
         enabled: true
         twirling_cost_power: 1
-        twirling_cost_weight: 12.0
+        twirling_cost_weight: 6.0
 
 local_costmap:
   local_costmap:
@@ -301,7 +301,7 @@ map_saver:
 planner_server:
   ros__parameters:
     use_sim_time: false
-    expected_planner_frequency: 5.0
+    expected_planner_frequency: 1.0
     planner_plugins: ["GridBased"]
     costmap_update_timeout: 1.0
     GridBased:

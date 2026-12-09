@@ -178,7 +178,7 @@ class ShootControlNode(Node):
         self.declare_parameter("mp3_dir", "")
         self.declare_parameter("navigation_timeout_sec", 180.0)
         self.declare_parameter("vision_alignment", True)
-        self.declare_parameter("vision_timeout_sec", 20.0)
+        self.declare_parameter("vision_timeout_sec", 14.0)
         self.declare_parameter("vision_lateral_tolerance", 0.010)
         self.declare_parameter("pose_trim_timeout_sec", 12.0)
         self.declare_parameter("real_trim_pos_tolerance", 0.025)
@@ -244,6 +244,7 @@ class ShootControlNode(Node):
         self.skip_moving_center_align = bool(self.get_parameter("skip_moving_center_align").value)
         self.align_clue_board = bool(self.get_parameter("align_clue_board").value)
         self.real_waypoints = None
+        self.virtual_baffles = []
         if not self.use_sim_time:
             waypoint_path = Path(str(self.get_parameter("real_waypoints_file").value))
             if not waypoint_path.is_file():
@@ -283,6 +284,46 @@ class ShootControlNode(Node):
                         )
                     )
             self.real_waypoints = waypoint_data
+            raw_virtual_baffles = waypoint_data.get("virtual_baffles", []) or []
+            if not isinstance(raw_virtual_baffles, list):
+                raise ValueError(
+                    "Invalid real waypoint file {}: 'virtual_baffles' must be a list of line segments".format(
+                        waypoint_path
+                    )
+                )
+            for segment in raw_virtual_baffles:
+                if (
+                    not isinstance(segment, list)
+                    or len(segment) != 2
+                    or any(
+                        not isinstance(point, list)
+                        or len(point) != 2
+                        or any(
+                            isinstance(value, bool)
+                            or not isinstance(value, numbers.Real)
+                            or not math.isfinite(float(value))
+                            for value in point
+                        )
+                        for point in segment
+                    )
+                ):
+                    raise ValueError(
+                        "Invalid real waypoint file {}: each 'virtual_baffles' entry must contain two finite [x, y] points".format(
+                            waypoint_path
+                        )
+                    )
+                self.virtual_baffles.append(
+                    tuple(tuple(float(value) for value in point) for point in segment)
+                )
+                if math.hypot(
+                    self.virtual_baffles[-1][1][0] - self.virtual_baffles[-1][0][0],
+                    self.virtual_baffles[-1][1][1] - self.virtual_baffles[-1][0][1],
+                ) <= 1e-6:
+                    raise ValueError(
+                        "Invalid real waypoint file {}: virtual_baffles segments must have non-zero length".format(
+                            waypoint_path
+                        )
+                    )
             if "no_go_x" in waypoint_data and "no_go_offset" not in waypoint_data:
                 self.no_go_legacy_x = float(waypoint_data["no_go_x"])
                 if not math.isfinite(self.no_go_legacy_x):
@@ -295,8 +336,9 @@ class ShootControlNode(Node):
                     raise ValueError("Invalid real waypoint file {}: no_go_offset must be finite and non-negative".format(waypoint_path))
             loaded_path = waypoint_path.resolve()
             self.get_logger().info(
-                "Loaded real waypoints from {}: {}".format(
+                "Loaded real waypoints from {} (virtual_baffles={}): {}".format(
                     loaded_path,
+                    len(self.virtual_baffles),
                     ", ".join(
                         "{}={}".format(name, self.real_waypoints[name])
                         for name in required_waypoints
@@ -336,6 +378,7 @@ class ShootControlNode(Node):
         self.sim_complete_pub = self.create_publisher(Bool, "/shoot_sim/mission_complete", 10)
         self.no_go_wall_pub = None
         self.no_go_wall_timer = None
+        self.virtual_baffle_points = []
         if not self.use_sim_time:
             if self.no_go_legacy_x is not None:
                 y_values = [-4.5 + index * 0.04 for index in range(138)]
@@ -357,10 +400,27 @@ class ShootControlNode(Node):
                     self.no_go_offset,
                 )
                 wall_mode = "no_go_offset={:.2f}".format(self.no_go_offset)
+            for (x1, y1), (x2, y2) in self.virtual_baffles:
+                dx, dy = x2 - x1, y2 - y1
+                length = math.hypot(dx, dy)
+                normal_x, normal_y = -dy / length, dx / length
+                steps = int(math.floor(length / 0.04))
+                along_values = [index * 0.04 for index in range(steps + 1)]
+                if not along_values or along_values[-1] < length - 1e-9:
+                    along_values.append(length)
+                for offset in (-0.01, 0.01):
+                    for along in along_values:
+                        ratio = along / length
+                        self.virtual_baffle_points.append((
+                            x1 + dx * ratio + normal_x * offset,
+                            y1 + dy * ratio + normal_y * offset,
+                            0.20,
+                        ))
             self.get_logger().info(
-                "No-go wall {} endpoints: {} | {} | {} | {}".format(
+                "No-go wall {} endpoints: {} | {} | {} | {}; virtual_baffles={} points={}".format(
                     wall_mode,
                     *["({:.2f},{:.2f})".format(point[0], point[1]) for point in self.no_go_wall_endpoints],
+                    len(self.virtual_baffles), len(self.virtual_baffle_points),
                 )
             )
             self.no_go_wall_pub = self.create_publisher(
@@ -411,11 +471,12 @@ class ShootControlNode(Node):
         )
 
     def _publish_no_go_wall(self):
+        points = self.no_go_wall_points + self.virtual_baffle_points
         message = PointCloud2()
         message.header.stamp = self.get_clock().now().to_msg()
         message.header.frame_id = "map"
         message.height = 1
-        message.width = len(self.no_go_wall_points)
+        message.width = len(points)
         message.fields = [
             PointField(name="x", offset=0, datatype=PointField.FLOAT32, count=1),
             PointField(name="y", offset=4, datatype=PointField.FLOAT32, count=1),
@@ -425,7 +486,7 @@ class ShootControlNode(Node):
         message.point_step = 12
         message.row_step = message.width * message.point_step
         message.is_dense = True
-        message.data = b"".join(struct.pack("<fff", *point) for point in self.no_go_wall_points)
+        message.data = b"".join(struct.pack("<fff", *point) for point in points)
         self.no_go_wall_pub.publish(message)
 
     def _mock_clue_callback(self, _request, response):
@@ -2450,6 +2511,17 @@ class ShootControlNode(Node):
             wp = self.real_waypoints
             routes = tuple((name, *wp[name], tid, None) for name, tid in (("ring", 0), ("rotating", rotating_id), ("moving", moving_id)))
             finish_goal = tuple(wp["finish"])
+
+        def skip_target_shot(target_name, reason):
+            if self.use_sim_time or not rclpy.ok():
+                return False
+            self._publish_stop()
+            self.get_logger().warning(
+                "RESULT stage=shot_skipped target={} reason={}".format(target_name, reason)
+            )
+            return True
+
+        shots_sent = 0
         prev_y = None
         for index, (name, x, y, yaw_deg, target_id, entry_x) in enumerate(routes):
             station_y = y if not self.use_sim_time else y + BASE_LINK_OFFSET_X
@@ -2505,15 +2577,21 @@ class ShootControlNode(Node):
                 target_meta.data = int(target_id)
                 self.sim_target_pub.publish(target_meta)
             if not self._task_pose_trim(name, x, y, yaw_deg):
+                if skip_target_shot(name, "task_pose_trim_failed"):
+                    continue
                 self.get_logger().error("Competition aborted while centering at {} station".format(name))
                 return False
             if name == "ring":
                 if not self.vision_alignment:
+                    if skip_target_shot(name, "vision_alignment_disabled"):
+                        continue
                     self.get_logger().error("Ring stage requires camera alignment; refusing blind fire")
                     return False
                 alignment = self._align_to_target(0, allow_motion=True)
                 if alignment is not True:
                     if not self.allow_ring_blind_fire:
+                        if skip_target_shot(name, "ring_visual_alignment_failed"):
+                            continue
                         self.get_logger().error("Competition aborted: ring target was not visually aligned")
                         return False
                     self.get_logger().warning(
@@ -2521,6 +2599,8 @@ class ShootControlNode(Node):
                     )
                 pose = self._lookup_pose()
                 if pose is None:
+                    if skip_target_shot(name, "ring_pose_unavailable"):
+                        continue
                     return False
                 expected_x, expected_y, _ = self._field_pose(
                     x, station_y, yaw_deg
@@ -2535,10 +2615,14 @@ class ShootControlNode(Node):
                 )
                 if pose_error > ring_pose_tolerance:
                     if not self._task_pose_trim(name, x, y, yaw_deg):
+                        if skip_target_shot(name, "ring_retrim_failed"):
+                            continue
                         return False
                     alignment = self._align_to_target(0, allow_motion=True)
                     if alignment is not True:
                         if not self.allow_ring_blind_fire:
+                            if skip_target_shot(name, "ring_visual_alignment_lost_after_retrim"):
+                                continue
                             self.get_logger().error("Ring target lost during re-trim; refusing blind fire")
                             return False
                         self.get_logger().warning(
@@ -2551,19 +2635,27 @@ class ShootControlNode(Node):
                     if pose is None or math.hypot(
                         expected_x - pose[0], expected_y - pose[1]
                     ) > (0.03 if self.use_sim_time else 0.20):
+                        if skip_target_shot(name, "ring_retrim_pose_tolerance_failed"):
+                            continue
                         self.get_logger().error("Ring shot position exceeded the task-center tolerance after re-trim")
                         return False
             elif name == "rotating":
                 if not self._center_rotating_hub(target_id):
+                    if skip_target_shot(name, "rotating_hub_alignment_failed"):
+                        continue
                     self.get_logger().error("Competition aborted while centering rotating target hub")
                     return False
                 self._reset_aim_history(target_id)
                 aim_result = self._wait_rotating_window(target_id)
                 if aim_result is False:
+                    if skip_target_shot(name, "rotating_window_timeout"):
+                        continue
                     self.get_logger().error("Competition aborted before rotating target entered its lead window")
                     return False
                 if aim_result is None:
                     if not self.allow_ring_blind_fire:
+                        if skip_target_shot(name, "rotating_visual_alignment_unavailable"):
+                            continue
                         self.get_logger().error(
                             "Competition aborted: rotating target was not visually aligned; refusing blind fire"
                         )
@@ -2572,6 +2664,8 @@ class ShootControlNode(Node):
             elif name == "moving":
                 alignment = self._align_moving_station()
                 if alignment is False:
+                    if skip_target_shot(name, "moving_station_alignment_failed"):
+                        continue
                     self.get_logger().error("Competition aborted before moving target visual alignment")
                     return False
                 blind_fire = alignment is None
@@ -2579,11 +2673,15 @@ class ShootControlNode(Node):
                     self._reset_aim_history()
                     aim_result = self._wait_moving_window(target_id)
                     if aim_result is False:
+                        if skip_target_shot(name, "moving_window_timeout"):
+                            continue
                         self.get_logger().error("Competition aborted before moving target entered its lead window")
                         return False
                     blind_fire = aim_result is None
                 if blind_fire:
                     if not self.allow_ring_blind_fire:
+                        if skip_target_shot(name, "moving_visual_alignment_unavailable"):
+                            continue
                         self.get_logger().error(
                             "Competition aborted: moving target was not visually aligned; refusing blind fire"
                         )
@@ -2592,11 +2690,14 @@ class ShootControlNode(Node):
             if not self._robot_is_stopped() and not self._settle_robot(
                 "{} shot".format(name)
             ):
+                if skip_target_shot(name, "pre_fire_settle_failed"):
+                    continue
                 self.get_logger().error("Refusing to fire {} before the robot settles".format(name))
                 return False
             message = String()
             message.data = "fire"
             self.shoot_pub.publish(message)
+            shots_sent += 1
             self.get_logger().info(
                 "SHOT stage={} payload=fire target_ids={},{}".format(
                     name, rotating_id, moving_id
@@ -2641,8 +2742,8 @@ class ShootControlNode(Node):
         self.sim_complete_pub.publish(complete)
         self._spin_once(0.2)
         self.get_logger().info(
-            "RESULT competition status=SUCCEEDED total_sim_sec={:.3f} shots_sent=3".format(
-                self._elapsed_sim(total_started)
+            "RESULT competition status=SUCCEEDED total_sim_sec={:.3f} shots_sent={}".format(
+                self._elapsed_sim(total_started), shots_sent
             )
         )
         return True

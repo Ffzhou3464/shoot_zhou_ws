@@ -288,7 +288,8 @@ def _morphological_baffles(local_occ, u0, vtop, resolution, bounds):
             actual_cols = cc + col_start
             median_v = float(np.median(vtop - (actual_rows + 0.5) * resolution))
             min_u = float(u0 + (actual_cols.min() + 0.5) * resolution)
-            candidates.append((abs(median_v - target_v), median_v, min_u))
+            max_u = float(u0 + (actual_cols.max() + 0.5) * resolution)
+            candidates.append((abs(median_v - target_v), median_v, min_u, max_u))
         detected.append(min(candidates, default=None, key=lambda item: item[0]))
     return detected
 
@@ -387,11 +388,16 @@ def generate(map_yaml):
     corridor_low = back_u + 0.25
     corridor_high = max(corridor_low, baffle_min_u - 0.02)
     corridor_candidates = np.arange(corridor_low, corridor_high + resolution * 0.5, resolution)
-    v_samples = np.arange(bot_v + 0.30, top_v - 0.30 + resolution * 0.5, resolution * 2.0)
+    v_samples = np.arange(bot_v + 0.50, top_v - 0.50 + resolution * 0.5, resolution * 2.0)
     if not corridor_candidates.size:
         corridor_candidates = np.asarray([corridor_low])
-    bottlenecks = [min(clearance_local(float(u), float(v)) for v in v_samples) for u in corridor_candidates]
-    corridor_u = float(corridor_candidates[int(np.argmax(bottlenecks))])
+    bottlenecks = np.asarray([
+        min(clearance_local(float(u), float(v)) for v in v_samples)
+        for u in corridor_candidates
+    ])
+    best_bottleneck = float(bottlenecks.max())
+    best_candidates = corridor_candidates[bottlenecks >= best_bottleneck - 1e-4]
+    corridor_u = float(np.median(best_candidates))
 
     station_u = back_u + 1.29
     rotating_v = 0.5 * (b1_v + b2_v)
@@ -454,8 +460,21 @@ def generate(map_yaml):
     corridor_x, _ = _to_map(np.asarray([[corridor_u, 0.0]]), theta)[0]
     waypoints["corridor_x"] = float(corridor_x)
     waypoints["no_go_offset"] = 0.35
+    virtual_baffles = []
+    if baffles[0] is not None and baffles[1] is not None:
+        baffle_front_u = max(baffles[0][3], baffles[1][3])
+        baffle_tail_u = max(baffle_front_u - 1.20, corridor_u + 0.35)
+        if baffle_tail_u >= baffle_front_u:
+            raise ValueError("挡板前端不足以向尾端生成安全的 1.20 m virtual_baffles")
+        for baffle in (baffles[0], baffles[1]):
+            local_ends = np.asarray([
+                [baffle_tail_u, baffle[1]],
+                [baffle_front_u, baffle[1]],
+            ])
+            virtual_baffles.append(_to_map(local_ends, theta).tolist())
+    waypoints["virtual_baffles"] = virtual_baffles
     waypoints = {
-        key: ([round(float(v), 2) for v in value] if isinstance(value, list) else round(float(value), 2))
+        key: _round_waypoint_value(value)
         for key, value in waypoints.items()
     }
 
@@ -512,8 +531,22 @@ def format_yaml(waypoints):
         "  finish: [{:.2f}, {:.2f}, {:.2f}]".format(*waypoints["finish"]),
         "  # 靶位前方禁行墙间距",
         "  no_go_offset: {:.2f}".format(waypoints["no_go_offset"]),
+        "  # 根据实测挡板延伸的 map 坐标虚拟线段",
+        "  virtual_baffles:",
+        *([
+            "    - [[{:.2f}, {:.2f}], [{:.2f}, {:.2f}]]".format(
+                segment[0][0], segment[0][1], segment[1][0], segment[1][1]
+            )
+            for segment in waypoints["virtual_baffles"]
+        ] or ["    []"]),
         "",
     ])
+
+
+def _round_waypoint_value(value):
+    if isinstance(value, list):
+        return [_round_waypoint_value(item) for item in value]
+    return round(float(value), 2)
 
 
 def _draw_preview(path, metadata, waypoints):
@@ -553,6 +586,23 @@ def _draw_preview(path, metadata, waypoints):
         a = normal * p + tangent * s_low
         b = normal * p + tangent * s_high
         draw.line([pixel(*a), pixel(*b)], fill=(255, 0, 200), width=2)
+
+    def map_pixel(x, y):
+        col, row = _map_to_grid(x, y, origin_x, origin_y, origin_yaw, resolution, width, height)
+        return int(round(col)), int(round(row))
+
+    for segment in waypoints.get("virtual_baffles", []):
+        (x1, y1), (x2, y2) = segment
+        dx, dy = x2 - x1, y2 - y1
+        length = math.hypot(dx, dy)
+        dash_length, gap_length = 0.10, 0.06
+        position = 0.0
+        while position < length:
+            end = min(position + dash_length, length)
+            p1 = (x1 + dx * position / length, y1 + dy * position / length)
+            p2 = (x1 + dx * end / length, y1 + dy * end / length)
+            draw.line([map_pixel(*p1), map_pixel(*p2)], fill=(255, 0, 200), width=2)
+            position += dash_length + gap_length
 
     colors = {
         "start": (255, 255, 0), "clue": (0, 255, 100), "ring": (255, 160, 0),

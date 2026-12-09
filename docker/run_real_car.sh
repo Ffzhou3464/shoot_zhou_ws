@@ -269,7 +269,8 @@ elif [[ "$mode" == start ]]; then
     fi
     ros2 launch shoot_control_ros2 shoot_control.launch.py \
         use_sim_time:=false auto_start:=false mock_clue:=false fast_omni_executor:=false \
-        skip_moving_center_align:=true "${control_args[@]}" > >(tee -a /ws/real_logs/control.log) 2>&1
+        skip_moving_center_align:=true align_clue_board:=false \
+        "${control_args[@]}" > >(tee -a /ws/real_logs/control.log) 2>&1
 else
     wait_for_active /bt_navigator
     echo "Navigation is active. Press Ctrl+C to stop all modules."
@@ -469,7 +470,7 @@ done'
         container_command=(bash -lc "$container_script" bash "$shoot_port" "$shoot_baud")
         ;;
     control)
-        container_script='mkdir -p /ws/real_logs; control_args=(); if [[ -n "$SHOOT_CONTROL_ARGS" ]]; then read -r -a control_args <<< "$SHOOT_CONTROL_ARGS"; fi; exec ros2 launch shoot_control_ros2 shoot_control.launch.py use_sim_time:=false auto_start:=true mock_clue:=false fast_omni_executor:=false skip_moving_center_align:=true "${control_args[@]}" 2>&1 | tee -a /ws/real_logs/control.log'
+        container_script='mkdir -p /ws/real_logs; control_args=(); if [[ -n "$SHOOT_CONTROL_ARGS" ]]; then read -r -a control_args <<< "$SHOOT_CONTROL_ARGS"; fi; exec ros2 launch shoot_control_ros2 shoot_control.launch.py use_sim_time:=false auto_start:=true mock_clue:=false fast_omni_executor:=false skip_moving_center_align:=true align_clue_board:=false "${control_args[@]}" 2>&1 | tee -a /ws/real_logs/control.log'
         container_command=(bash -lc "$container_script" bash "$@")
         ;;
     lidar)

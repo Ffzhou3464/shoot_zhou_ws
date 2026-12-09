@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate real-car station waypoints from an axis-aligned occupancy map."""
+"""Generate real-car waypoints aligned to the field geometry in a map."""
 
 import argparse
 import math
@@ -9,10 +9,27 @@ from pathlib import Path
 
 import numpy as np
 import yaml
-from PIL import Image
+from PIL import Image, ImageDraw
+
+try:
+    import cv2
+except ImportError:
+    cv2 = None
+
+try:
+    from scipy.ndimage import distance_transform_edt
+except ImportError:
+    distance_transform_edt = None
+
+
+BODY_POLYGON = np.asarray(
+    [[0.215, 0.15], [0.215, -0.15], [-0.135, -0.15], [-0.135, 0.15]],
+    dtype=float,
+)
 
 
 def largest_component(mask):
+    """Return the largest 4-connected free-space component."""
     height, width = mask.shape
     flat_mask = mask.ravel()
     visited = np.zeros(flat_mask.size, dtype=bool)
@@ -44,74 +61,242 @@ def largest_component(mask):
     return result
 
 
-def nearest_wall_samples(
-    component, occupied, axis, low, high, side, coordinate_origin, resolution, height
-):
-    samples = []
-    rows, cols = component.shape
-    if axis == "x":
-        first = max(0, int(math.ceil(low)))
-        last = min(rows - 1, int(math.floor(high)))
-        for row in range(first, last + 1):
-            free_cols = np.flatnonzero(component[row])
-            if not len(free_cols):
-                continue
-            edge = int(free_cols[0] if side == "min" else free_cols[-1])
-            candidates = range(edge - 1, max(-1, edge - 9), -1) if side == "min" else range(edge + 1, min(cols, edge + 9))
-            wall_cols = [col for col in candidates if occupied[row, col]]
-            if wall_cols:
-                col = max(wall_cols) if side == "min" else min(wall_cols)
-                samples.append(coordinate_origin + (col + 0.5) * resolution)
-    else:
-        first = max(0, int(math.ceil(low)))
-        last = min(cols - 1, int(math.floor(high)))
-        for col in range(first, last + 1):
-            free_rows = np.flatnonzero(component[:, col])
-            if not len(free_rows):
-                continue
-            edge = int(free_rows[0] if side == "min" else free_rows[-1])
-            candidates = range(edge - 1, max(-1, edge - 9), -1) if side == "min" else range(edge + 1, min(rows, edge + 9))
-            wall_rows = [row for row in candidates if occupied[row, col]]
-            if wall_rows:
-                row = max(wall_rows) if side == "min" else min(wall_rows)
-                samples.append(coordinate_origin + (height - row - 0.5) * resolution)
-    return samples
+def _outer_boundary(component):
+    inner = component.copy()
+    inner[1:, :] &= component[:-1, :]
+    inner[:-1, :] &= component[1:, :]
+    inner[:, 1:] &= component[:, :-1]
+    inner[:, :-1] &= component[:, 1:]
+    return component & ~inner
 
 
-def horizontal_baffle(component, occupied, target_row, band_low, band_high):
-    height, width = component.shape
-    row_min, row_max = np.flatnonzero(component.any(axis=1))[[0, -1]]
-    col_min, col_max = np.flatnonzero(component.any(axis=0))[[0, -1]]
-    col_start = int(col_min) + 4
-    col_end = int(col_max) - 3
-    row_start = max(int(row_min) + 2, int(math.floor(band_low)))
-    row_end = min(int(row_max) - 2, int(math.ceil(band_high)))
-    threshold = max(5, int((col_end - col_start + 1) * 0.025))
-    candidate_rows = [
-        row
-        for row in range(row_start, row_end + 1)
-        if int(np.count_nonzero(occupied[row, col_start : col_end + 1])) >= threshold
-    ]
-    groups = []
-    for row in candidate_rows:
-        if not groups or row - groups[-1][-1] > 2:
-            groups.append([row])
+def _weighted_median(values, weights):
+    order = np.argsort(values)
+    values = values[order]
+    weights = weights[order]
+    return float(values[np.searchsorted(np.cumsum(weights), weights.sum() * 0.5)])
+
+
+def fit_wall_angle(boundary_xy, resolution):
+    """Fit the near-horizontal main wall direction, limited to +/-20 degrees."""
+    theta = None
+    if cv2 is not None:
+        x = boundary_xy[:, 0]
+        y = boundary_xy[:, 1]
+        pad = max(0.15, resolution * 8)
+        x0, y0 = float(x.min() - pad), float(y.min() - pad)
+        cols = np.rint((x - x0) / resolution).astype(np.int32)
+        rows = np.rint((y.max() + pad - y) / resolution).astype(np.int32)
+        edge = np.zeros((int(rows.max()) + 1, int(cols.max()) + 1), dtype=np.uint8)
+        edge[rows, cols] = 255
+        lines = cv2.HoughLinesP(
+            edge, 1, np.pi / 3600.0, threshold=max(12, int(0.35 / resolution)),
+            minLineLength=max(20, int(0.8 / resolution)), maxLineGap=max(3, int(0.12 / resolution)),
+        )
+        if lines is not None:
+            candidates = []
+            for line in lines[:, 0, :]:
+                dx, dy = float(line[2] - line[0]), float(-(line[3] - line[1]))
+                angle = math.atan2(dy, dx)
+                if abs(angle) <= math.radians(20):
+                    candidates.append((angle, math.hypot(dx, dy)))
+            if candidates:
+                theta = _weighted_median(
+                    np.asarray([item[0] for item in candidates]),
+                    np.asarray([item[1] for item in candidates]),
+                )
+
+    if theta is None:
+        # NumPy RANSAC-style orientation search: parallel wall samples collapse
+        # into narrow normal-coordinate bands only at their true inclination.
+        candidates = np.deg2rad(np.arange(-20.0, 20.0001, 0.05))
+        bin_width = max(2.0 * resolution, 0.035)
+        scores = np.empty(candidates.size, dtype=float)
+        projections = []
+        for index, angle in enumerate(candidates):
+            normal = np.asarray([-math.sin(angle), math.cos(angle)])
+            projection = boundary_xy @ normal
+            bins = np.floor((projection - projection.min()) / bin_width).astype(np.int32)
+            counts = np.bincount(bins)
+            scores[index] = np.partition(counts, -2)[-2:].sum() if counts.size >= 2 else counts.max()
+            projections.append((projection, bins, counts))
+        best = int(np.argmax(scores))
+        angle = float(candidates[best])
+        projection, bins, counts = projections[best]
+        peak_bins = np.argsort(counts)[-min(8, counts.size):]
+        peaks = sorted(peak_bins, key=lambda value: counts[value], reverse=True)
+        peak = int(peaks[0])
+        center = float(projection[bins == peak].mean())
+        selected = np.abs(projection - center) <= max(2.5 * bin_width, 0.06)
+        points = boundary_xy[selected]
+        if len(points) >= 8:
+            centered = points - points.mean(axis=0)
+            _eigenvalues, eigenvectors = np.linalg.eigh(centered.T @ centered)
+            refined = math.atan2(float(eigenvectors[1, -1]), float(eigenvectors[0, -1]))
+            if abs(refined) <= math.radians(20):
+                angle = refined
+        theta = angle
+
+    theta = max(math.radians(-20), min(math.radians(20), float(theta)))
+    return theta
+
+
+def _numpy_edt_1d(values):
+    """Exact squared Euclidean distance transform of one finite/infinite row."""
+    n = values.size
+    finite = np.flatnonzero(np.isfinite(values))
+    result = np.full(n, np.inf, dtype=np.float64)
+    if not finite.size:
+        return result
+    vertices = np.empty(finite.size, dtype=np.int32)
+    boundaries = np.empty(finite.size + 1, dtype=np.float64)
+    k = 0
+    vertices[0] = int(finite[0])
+    boundaries[0] = -np.inf
+    boundaries[1] = np.inf
+    for q_value in finite[1:]:
+        q = int(q_value)
+        while True:
+            v = int(vertices[k])
+            crossing = ((values[q] + q * q) - (values[v] + v * v)) / (2.0 * (q - v))
+            if crossing > boundaries[k] or k == 0:
+                break
+            k -= 1
+        if crossing <= boundaries[k] and k == 0:
+            vertices[0] = q
+            boundaries[1] = np.inf
         else:
-            groups[-1].append(row)
-    candidates = []
-    min_pixels = max(8, int((col_end - col_start + 1) * 0.04))
-    min_span = max(6, int((col_end - col_start + 1) * 0.03))
-    for group in groups:
-        rr, cc = np.where(occupied[group, col_start : col_end + 1])
-        if len(cc) < min_pixels or int(cc.max() - cc.min() + 1) < min_span:
+            k += 1
+            vertices[k] = q
+            boundaries[k] = crossing
+            boundaries[k + 1] = np.inf
+    k = 0
+    for q in range(n):
+        while boundaries[k + 1] < q:
+            k += 1
+        delta = q - int(vertices[k])
+        result[q] = delta * delta + values[int(vertices[k])]
+    return result
+
+
+def euclidean_distance_field(free):
+    if cv2 is not None:
+        return cv2.distanceTransform(free.astype(np.uint8), cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+    if distance_transform_edt is not None:
+        return distance_transform_edt(free)
+    costs = np.where(free, np.inf, 0.0).astype(np.float64)
+    rows = np.vstack([_numpy_edt_1d(row) for row in costs])
+    squared = np.column_stack([_numpy_edt_1d(rows[:, col]) for col in range(rows.shape[1])])
+    return np.sqrt(squared)
+
+
+def _close_horizontal_gaps(mask, max_gap):
+    """Horizontal binary closing; the NumPy fallback fills only short gaps."""
+    if cv2 is not None:
+        kernel = np.ones((1, max(3, 2 * max_gap + 1)), dtype=np.uint8)
+        return cv2.morphologyEx(mask.astype(np.uint8), cv2.MORPH_CLOSE, kernel) > 0
+    closed = mask.copy()
+    for row_index, row in enumerate(mask):
+        occupied = np.flatnonzero(row)
+        if occupied.size < 2:
             continue
-        absolute_rows = np.asarray(group, dtype=float)[rr]
-        absolute_cols = cc + col_start
-        candidates.append((abs(float(np.median(absolute_rows)) - target_row), absolute_rows, absolute_cols))
-    if not candidates:
-        return None
-    _distance, rows, cols = min(candidates, key=lambda item: item[0])
-    return rows, cols
+        gaps = np.diff(occupied)
+        for left, right in zip(occupied[:-1][gaps <= max_gap + 1], occupied[1:][gaps <= max_gap + 1]):
+            closed[row_index, left:right + 1] = True
+    return closed
+
+
+def _map_pixel_centers(gray, origin_x, origin_y, origin_yaw, resolution):
+    height, width = gray.shape
+    rows, cols = np.indices((height, width), dtype=np.float64)
+    mx = (cols + 0.5) * resolution
+    my = (height - rows - 0.5) * resolution
+    c, s = math.cos(origin_yaw), math.sin(origin_yaw)
+    return np.column_stack((
+        (origin_x + c * mx - s * my).ravel(),
+        (origin_y + s * mx + c * my).ravel(),
+    ))
+
+
+def _to_local(points, theta):
+    c, s = math.cos(theta), math.sin(theta)
+    return np.column_stack((c * points[:, 0] + s * points[:, 1], -s * points[:, 0] + c * points[:, 1]))
+
+
+def _to_map(points, theta):
+    c, s = math.cos(theta), math.sin(theta)
+    return np.column_stack((c * points[:, 0] - s * points[:, 1], s * points[:, 0] + c * points[:, 1]))
+
+
+def _map_to_grid(x, y, origin_x, origin_y, origin_yaw, resolution, width, height):
+    dx, dy = x - origin_x, y - origin_y
+    c, s = math.cos(origin_yaw), math.sin(origin_yaw)
+    mx, my = c * dx + s * dy, -s * dx + c * dy
+    col = mx / resolution - 0.5
+    row = height - 0.5 - my / resolution
+    return col, row
+
+
+def _bilinear(array, x, y):
+    height, width = array.shape
+    if x < 0 or y < 0 or x > width - 1 or y > height - 1:
+        return 0.0
+    x0, y0 = int(math.floor(x)), int(math.floor(y))
+    x1, y1 = min(width - 1, x0 + 1), min(height - 1, y0 + 1)
+    wx, wy = x - x0, y - y0
+    return float(
+        array[y0, x0] * (1 - wx) * (1 - wy)
+        + array[y0, x1] * wx * (1 - wy)
+        + array[y1, x0] * (1 - wx) * wy
+        + array[y1, x1] * wx * wy
+    )
+
+
+def _morphological_baffles(local_occ, u0, vtop, resolution, bounds):
+    u_min, u_max, v_min, v_max = bounds
+    max_gap = max(2, int(round(0.08 / resolution)))
+    closed = _close_horizontal_gaps(local_occ, max_gap)
+    col_start = max(0, int(math.floor((u_min + 0.18 - u0) / resolution)))
+    col_end = min(local_occ.shape[1] - 1, int(math.ceil((u_max - 0.12 - u0) / resolution)))
+    target_vs = [v_max - (v_max - v_min) / 3.0, v_max - 2.0 * (v_max - v_min) / 3.0]
+    bands = [
+        (v_max - 0.47 * (v_max - v_min), v_max - 0.12 * (v_max - v_min)),
+        (v_min + 0.12 * (v_max - v_min), v_max - 0.53 * (v_max - v_min)),
+    ]
+    detected = []
+    for (band_low, band_high), target_v in zip(bands, target_vs):
+        row_low = max(0, int(np.floor((vtop - band_high) / resolution)))
+        row_high = min(closed.shape[0] - 1, int(np.ceil((vtop - band_low) / resolution)))
+        if col_end <= col_start or row_high <= row_low:
+            detected.append(None)
+            continue
+        support = closed[row_low:row_high + 1, col_start:col_end + 1].sum(axis=1)
+        threshold = max(6, int((col_end - col_start + 1) * 0.025))
+        rows = np.flatnonzero(support >= threshold) + row_low
+        groups = []
+        for row in rows:
+            if not groups or row - groups[-1][-1] > 2:
+                groups.append([int(row)])
+            else:
+                groups[-1].append(int(row))
+        candidates = []
+        for group in groups:
+            rr, cc = np.where(closed[group, col_start:col_end + 1])
+            if cc.size < max(8, int((col_end - col_start + 1) * 0.035)):
+                continue
+            actual_rows = np.asarray(group, dtype=float)[rr]
+            actual_cols = cc + col_start
+            median_v = float(np.median(vtop - (actual_rows + 0.5) * resolution))
+            min_u = float(u0 + (actual_cols.min() + 0.5) * resolution)
+            candidates.append((abs(median_v - target_v), median_v, min_u))
+        detected.append(min(candidates, default=None, key=lambda item: item[0]))
+    return detected
+
+
+def _clamp(value, low, high):
+    if low > high:
+        raise ValueError("相邻墙/挡板间距不足 0.80 m，无法保证 0.40 m 站位净空")
+    return max(low, min(high, value))
 
 
 def generate(map_yaml):
@@ -124,8 +309,8 @@ def generate(map_yaml):
     if resolution <= 0.0 or not math.isfinite(resolution) or len(origin) < 3:
         raise ValueError("map yaml has an invalid resolution or origin")
     origin_x, origin_y, origin_yaw = map(float, origin[:3])
-    if not math.isfinite(origin_yaw) or abs(origin_yaw) > 1e-6:
-        raise ValueError("waypoint generation requires an axis-aligned map origin (yaw=0)")
+    if not all(math.isfinite(value) for value in (origin_x, origin_y, origin_yaw)):
+        raise ValueError("map yaml origin must be finite")
     image_path = Path(config["image"])
     if not image_path.is_absolute():
         image_path = map_yaml.parent / image_path
@@ -141,123 +326,250 @@ def generate(map_yaml):
     occupied = occupancy > occupied_thresh
     component = largest_component(free)
     rows, cols = np.where(component)
-    if not len(rows):
+    if not rows.size:
         raise ValueError("map contains no free connected component")
-    row_min, row_max = int(rows.min()), int(rows.max())
-    col_min, col_max = int(cols.min()), int(cols.max())
-    row_span = row_max - row_min
-    col_span = col_max - col_min
-    # Ignore corner rounding and isolated map speckles when measuring walls.
-    row_inner_low = row_min + row_span * 0.12
-    row_inner_high = row_max - row_span * 0.12
-    col_inner_low = col_min + col_span * 0.12
-    col_inner_high = col_max - col_span * 0.12
-    walls = {
-        "back_wall_x": nearest_wall_samples(
-            component, occupied, "x", row_inner_low, row_inner_high, "min", origin_x, resolution, height
-        ),
-        "front_wall_x": nearest_wall_samples(
-            component, occupied, "x", row_inner_low, row_inner_high, "max", origin_x, resolution, height
-        ),
-        "top_wall_y": nearest_wall_samples(
-            component, occupied, "y", col_inner_low, col_inner_high, "min", origin_y, resolution, height
-        ),
-        "bot_wall_y": nearest_wall_samples(
-            component, occupied, "y", col_inner_low, col_inner_high, "max", origin_y, resolution, height
-        ),
-    }
-    wall_values = {name: float(np.median(values)) for name, values in walls.items() if values}
-    if len(wall_values) != 4:
-        raise ValueError("could not robustly measure all four occupied wall boundaries")
-    back_x = wall_values["back_wall_x"]
-    front_x = wall_values["front_wall_x"]
-    top_y = wall_values["top_wall_y"]
-    bot_y = wall_values["bot_wall_y"]
-    y_span = top_y - bot_y
-    if y_span <= 1.0 or front_x - back_x <= 1.0:
+
+    world_centers = _map_pixel_centers(gray, origin_x, origin_y, origin_yaw, resolution)
+    boundary = _outer_boundary(component).ravel()
+    theta = fit_wall_angle(world_centers[boundary], resolution)
+    theta_deg = math.degrees(theta)
+    all_local = _to_local(world_centers, theta).reshape(height, width, 2)
+    local_component = all_local[component]
+    local_boundary = all_local[_outer_boundary(component)]
+    u_min, v_min = np.quantile(local_component, 0.005, axis=0)
+    u_max, v_max = np.quantile(local_component, 0.995, axis=0)
+    if u_max - u_min < 1.0 or v_max - v_min < 1.0:
         raise ValueError("measured field bounds are too small for the 3.6 m course")
 
-    b1_target = row_min + row_span / 3.0
-    b2_target = row_min + 2.0 * row_span / 3.0
-    b1 = horizontal_baffle(component, occupied, b1_target, row_min + 0.12 * row_span, row_min + 0.50 * row_span)
-    b2 = horizontal_baffle(component, occupied, b2_target, row_min + 0.50 * row_span, row_max - 0.12 * row_span)
+    edge_u, edge_v = local_boundary[:, 0], local_boundary[:, 1]
+    walls = {
+        "back_wall_u": float(np.quantile(edge_u, 0.005)),
+        "front_wall_u": float(np.quantile(edge_u, 0.995)),
+        "top_wall_v": float(np.quantile(edge_v, 0.995)),
+        "bot_wall_v": float(np.quantile(edge_v, 0.005)),
+    }
+    back_u, front_u = walls["back_wall_u"], walls["front_wall_u"]
+    top_v, bot_v = walls["top_wall_v"], walls["bot_wall_v"]
+    span_v = top_v - bot_v
+    if span_v <= 1.0:
+        raise ValueError("measured field bounds are too small for baffle layout")
 
-    def world_y(pixel_rows):
-        return origin_y + (height - np.asarray(pixel_rows, dtype=float) - 0.5) * resolution
-
-    def world_x(pixel_cols):
-        return origin_x + (np.asarray(pixel_cols, dtype=float) + 0.5) * resolution
-
-    b1_y = float(np.median(world_y(b1[0]))) if b1 is not None else top_y - y_span / 3.0
-    b2_y = float(np.median(world_y(b2[0]))) if b2 is not None else top_y - 2.0 * y_span / 3.0
-    baffle_cols = [b[1] for b in (b1, b2) if b is not None]
-    baffle_min_x = (
-        float(min(float(np.min(world_x(values))) for values in baffle_cols))
-        if baffle_cols
-        else back_x + 0.70
+    occ_local = all_local[occupied]
+    grid_u_min = math.floor((float(local_component[:, 0].min()) - 0.25) / resolution) * resolution
+    grid_v_top = math.ceil((float(local_component[:, 1].max()) + 0.25) / resolution) * resolution
+    grid_cols = int(math.ceil((float(local_component[:, 0].max()) + 0.25 - grid_u_min) / resolution)) + 1
+    grid_rows = int(math.ceil((grid_v_top - (float(local_component[:, 1].min()) - 0.25)) / resolution)) + 1
+    local_occ = np.zeros((grid_rows, grid_cols), dtype=bool)
+    occ_cols = np.floor((occ_local[:, 0] - grid_u_min) / resolution).astype(np.int64)
+    occ_rows = np.floor((grid_v_top - occ_local[:, 1]) / resolution).astype(np.int64)
+    valid = (occ_rows >= 0) & (occ_rows < grid_rows) & (occ_cols >= 0) & (occ_cols < grid_cols)
+    local_occ[occ_rows[valid], occ_cols[valid]] = True
+    baffles = _morphological_baffles(
+        local_occ, grid_u_min, grid_v_top, resolution, (back_u, front_u, bot_v, top_v)
     )
-    contour = {
-        "left": origin_x + (col_min + 0.5) * resolution,
-        "right": origin_x + (col_max + 0.5) * resolution,
-        "top": origin_y + (height - row_min - 0.5) * resolution,
-        "bottom": origin_y + (height - row_max - 0.5) * resolution,
+    fallback_b1 = top_v - span_v / 3.0
+    fallback_b2 = top_v - 2.0 * span_v / 3.0
+    b1_v = baffles[0][1] if baffles[0] is not None else fallback_b1
+    b2_v = baffles[1][1] if baffles[1] is not None else fallback_b2
+    baffle_min_u = min(
+        (item[2] for item in baffles if item is not None), default=back_u + 0.70
+    )
+
+    # Work in local u/v coordinates. The x-axis corridor maximizes its worst
+    # clearance over the full field segment between the rear wall and baffle tail.
+    sdf = euclidean_distance_field(component) * resolution
+
+    def clearance_local(u, v):
+        x, y = _to_map(np.asarray([[u, v]]), theta)[0]
+        col, row = _map_to_grid(x, y, origin_x, origin_y, origin_yaw, resolution, width, height)
+        return _bilinear(sdf, col, row)
+
+    corridor_low = back_u + 0.25
+    corridor_high = max(corridor_low, baffle_min_u - 0.02)
+    corridor_candidates = np.arange(corridor_low, corridor_high + resolution * 0.5, resolution)
+    v_samples = np.arange(bot_v + 0.30, top_v - 0.30 + resolution * 0.5, resolution * 2.0)
+    if not corridor_candidates.size:
+        corridor_candidates = np.asarray([corridor_low])
+    bottlenecks = [min(clearance_local(float(u), float(v)) for v in v_samples) for u in corridor_candidates]
+    corridor_u = float(corridor_candidates[int(np.argmax(bottlenecks))])
+
+    station_u = back_u + 1.29
+    rotating_v = 0.5 * (b1_v + b2_v)
+    ring_v = _clamp(rotating_v + 1.10, b1_v + 0.40, top_v - 0.40)
+    moving_v = _clamp(rotating_v - 1.10, bot_v + 0.40, b2_v - 0.40)
+    compartment_v = {
+        "ring": (b1_v + 0.40, top_v - 0.40),
+        "rotating": (b2_v + 0.40, b1_v - 0.40),
+        "moving": (bot_v + 0.40, b2_v - 0.40),
+    }
+    local_points = {
+        "start": (0.0, 0.0),
+        "clue": (back_u + 0.68, max(top_v - 0.76, b1_v + 0.42)),
+        "ring": (station_u, ring_v),
+        "rotating": (station_u, rotating_v),
+        "moving": (station_u, moving_v),
+        "finish": (back_u + 0.31, bot_v + 0.27),
     }
 
-    corridor_x = max((back_x + baffle_min_x) / 2.0, back_x + 0.39)
-    station_x = back_x + 1.29
-    waypoints = {
-        "start": [0.00, 0.00, 0.0],
-        "corridor_x": corridor_x,
-        "clue": [back_x + 0.68, max(top_y - 0.76, b1_y + 0.42), 90.0],
-        "ring": [station_x, (top_y + b1_y) / 2.0, 0.0],
-        "rotating": [station_x, (b1_y + b2_y) / 2.0, 0.0],
-        "moving": [station_x, (b2_y + bot_y) / 2.0, 0.0],
-        "finish": [back_x + 0.31, bot_y + 0.27, 0.0],
-        "no_go_offset": 0.35,
+    # Move any non-start station up the local SDF gradient, capped at 15 cm.
+    adjustments = {}
+    for name in ("clue", "ring", "rotating", "moving", "finish"):
+        before = np.asarray(local_points[name], dtype=float)
+        point = before.copy()
+        initial_clearance = clearance_local(*point)
+        for _ in range(8):
+            if clearance_local(*point) >= 0.30:
+                break
+            step = resolution
+            grad_u = (clearance_local(point[0] + step, point[1]) - clearance_local(point[0] - step, point[1])) / (2 * step)
+            grad_v = (clearance_local(point[0], point[1] + step) - clearance_local(point[0], point[1] - step)) / (2 * step)
+            norm = math.hypot(grad_u, grad_v)
+            if norm < 1e-6:
+                break
+            remaining = 0.15 - float(np.linalg.norm(point - before))
+            if remaining <= 1e-9:
+                break
+            candidate = point + np.asarray([grad_u, grad_v]) / norm * min(step, remaining)
+            if name in compartment_v:
+                candidate[1] = _clamp(candidate[1], *compartment_v[name])
+            point = candidate
+        local_points[name] = tuple(point)
+        adjustments[name] = (initial_clearance, clearance_local(*point), float(np.linalg.norm(point - before)))
+
+    theta_yaw = round(theta_deg, 1)
+    local_waypoints = {
+        "start": [0.0, 0.0, 0.0],
+        "clue": [*local_points["clue"], theta_yaw + 90.0],
+        "ring": [*local_points["ring"], theta_yaw],
+        "rotating": [*local_points["rotating"], theta_yaw],
+        "moving": [*local_points["moving"], theta_yaw],
+        "finish": [*local_points["finish"], theta_yaw],
     }
+    waypoints = {}
+    for name, (u, v, yaw) in local_waypoints.items():
+        x, y = _to_map(np.asarray([[u, v]]), theta)[0]
+        waypoints[name] = [float(x), float(y), float(yaw)]
+    # corridor_x is consumed by the existing launch as a map-frame scalar;
+    # map the local corridor at v=0 to that scalar for compatibility.
+    corridor_x, _ = _to_map(np.asarray([[corridor_u, 0.0]]), theta)[0]
+    waypoints["corridor_x"] = float(corridor_x)
+    waypoints["no_go_offset"] = 0.35
     waypoints = {
         key: ([round(float(v), 2) for v in value] if isinstance(value, list) else round(float(value), 2))
         for key, value in waypoints.items()
     }
 
-    occupied_rows, occupied_cols = np.where(occupied)
-    occupied_x = world_x(occupied_cols)
-    occupied_y = world_y(occupied_rows)
+    occupied_xy = world_centers[occupied.ravel()]
+    occupied_local = _to_local(occupied_xy, theta)
     checks = []
     for name in ("start", "clue", "ring", "rotating", "moving", "finish"):
-        x, y, _yaw = waypoints[name]
-        nearest = float(np.hypot(occupied_x - x, occupied_y - y).min()) if len(occupied_x) else float("inf")
-        edge = min(
-            x - contour["left"], contour["right"] - x,
-            y - contour["bottom"], contour["top"] - y,
-        )
-        checks.append((name, x, y, nearest, edge, edge - 0.28))
-    return wall_values, b1_y, b2_y, baffle_min_x, b1 is not None, b2 is not None, waypoints, checks
+        x, y, yaw = waypoints[name]
+        u, v = local_points[name]
+        wall_clearance = clearance_local(u, v)
+        edge_margin = min(u - back_u, front_u - u, v - bot_v, top_v - v)
+        body_margin = edge_margin - 0.28
+        before, after, moved = adjustments.get(name, (wall_clearance, wall_clearance, 0.0))
+        checks.append((name, x, y, wall_clearance, edge_margin, body_margin, before, after, moved))
+
+    metadata = {
+        "theta": theta,
+        "theta_deg": theta_deg,
+        "walls": walls,
+        "b1_v": b1_v,
+        "b2_v": b2_v,
+        "b1_found": baffles[0] is not None,
+        "b2_found": baffles[1] is not None,
+        "baffle_min_u": baffle_min_u,
+        "corridor_u": corridor_u,
+        "local_points": local_points,
+        "adjustments": adjustments,
+        "origin": (origin_x, origin_y, origin_yaw),
+        "resolution": resolution,
+        "gray": gray,
+        "component": component,
+        "world_centers": world_centers.reshape(height, width, 2),
+        "occupied_local": occupied_local,
+    }
+    return waypoints, checks, metadata
 
 
 def format_yaml(waypoints):
-    return "\n".join(
-        [
-            "# 根据 field_map.yaml 自动生成的实车站位；地图或围挡变化后重新运行 auto-waypoints。",
-            "# 位置单位为米，yaw 单位为度；坐标位于 map 坐标系。",
-            "waypoints:",
-            "  # 起跑点（保留比赛起点）",
-            "  start: [{:.2f}, {:.2f}, {:.2f}]".format(*waypoints["start"]),
-            "  # 由后墙与挡板尾端计算的安全走廊 X",
-            "  corridor_x: {:.2f}".format(waypoints["corridor_x"]),
-            "  # 线索墙前识别点，远离上侧挡板膨胀区",
-            "  clue: [{:.2f}, {:.2f}, {:.2f}]".format(*waypoints["clue"]),
-            "  # 环靶、旋转靶、移动靶站位",
-            "  ring: [{:.2f}, {:.2f}, {:.2f}]".format(*waypoints["ring"]),
-            "  rotating: [{:.2f}, {:.2f}, {:.2f}]".format(*waypoints["rotating"]),
-            "  moving: [{:.2f}, {:.2f}, {:.2f}]".format(*waypoints["moving"]),
-            "  # 右下终点框内站位，避开墙体膨胀区",
-            "  finish: [{:.2f}, {:.2f}, {:.2f}]".format(*waypoints["finish"]),
-            "  # 靶位前方禁行墙与靶位投影的间距",
-            "  no_go_offset: {:.2f}".format(waypoints["no_go_offset"]),
-            "",
-        ]
-    )
+    return "\n".join([
+        "# 根据 field_map.yaml 自动生成的实车站位；地图或围挡变化后重新运行 auto-waypoints。",
+        "# 坐标位于 map 坐标系，位置单位为米，yaw 单位为度。",
+        "waypoints:",
+        "  # 起跑点（保留比赛起点）",
+        "  start: [{:.2f}, {:.2f}, {:.2f}]".format(*waypoints["start"]),
+        "  # 局部场地内全段瓶颈净空最大的走廊中心线 X",
+        "  corridor_x: {:.2f}".format(waypoints["corridor_x"]),
+        "  # 线索墙前识别点",
+        "  clue: [{:.2f}, {:.2f}, {:.2f}]".format(*waypoints["clue"]),
+        "  # 环靶、旋转靶、移动靶站位（相邻靶位按 1.10 m 锚点求交安全隔间）",
+        "  ring: [{:.2f}, {:.2f}, {:.2f}]".format(*waypoints["ring"]),
+        "  rotating: [{:.2f}, {:.2f}, {:.2f}]".format(*waypoints["rotating"]),
+        "  moving: [{:.2f}, {:.2f}, {:.2f}]".format(*waypoints["moving"]),
+        "  # 终点框内站位",
+        "  finish: [{:.2f}, {:.2f}, {:.2f}]".format(*waypoints["finish"]),
+        "  # 靶位前方禁行墙间距",
+        "  no_go_offset: {:.2f}".format(waypoints["no_go_offset"]),
+        "",
+    ])
+
+
+def _draw_preview(path, metadata, waypoints):
+    gray = metadata["gray"]
+    image = Image.fromarray(gray).convert("RGB")
+    draw = ImageDraw.Draw(image)
+    height, width = gray.shape
+    origin_x, origin_y, origin_yaw = metadata["origin"]
+    resolution = metadata["resolution"]
+    theta = metadata["theta"]
+
+    def pixel(local_u, local_v):
+        x, y = _to_map(np.asarray([[local_u, local_v]]), theta)[0]
+        col, row = _map_to_grid(x, y, origin_x, origin_y, origin_yaw, resolution, width, height)
+        return int(round(col)), int(round(row))
+
+    # Corridor centerline in cyan, mapped from the local field coordinates.
+    corridor_u = metadata["corridor_u"]
+    top_v, bot_v = metadata["walls"]["top_wall_v"], metadata["walls"]["bot_wall_v"]
+    draw.line([pixel(corridor_u, bot_v), pixel(corridor_u, top_v)], fill=(0, 220, 255), width=2)
+
+    # The no-go wall follows the rotating/moving lane tangent and sits ahead of
+    # the furthest target projection, with the requested 0.35 m offset.
+    ring = metadata["local_points"]["ring"]
+    moving = metadata["local_points"]["moving"]
+    tangent = np.asarray([moving[0] - ring[0], moving[1] - ring[1]], dtype=float)
+    tangent /= np.linalg.norm(tangent)
+    normal = np.asarray([-tangent[1], tangent[0]])
+    if float(np.dot(normal, np.asarray([1.0, 0.0]))) < 0:
+        normal = -normal
+    lane = np.asarray([metadata["local_points"][key] for key in ("ring", "rotating", "moving")])
+    s_values = lane @ tangent
+    p_max = float(np.max(lane @ normal))
+    s_low, s_high = float(s_values.min() - 1.2), float(s_values.max() + 1.2)
+    for offset in (0.35, 0.39):
+        p = p_max + offset
+        a = normal * p + tangent * s_low
+        b = normal * p + tangent * s_high
+        draw.line([pixel(*a), pixel(*b)], fill=(255, 0, 200), width=2)
+
+    colors = {
+        "start": (255, 255, 0), "clue": (0, 255, 100), "ring": (255, 160, 0),
+        "rotating": (255, 80, 80), "moving": (80, 160, 255), "finish": (255, 255, 255),
+    }
+    for name in colors:
+        u, v = metadata["local_points"][name]
+        center = np.asarray([u, v])
+        local_yaw = math.radians(waypoints[name][2] - math.degrees(theta))
+        c, s = math.cos(local_yaw), math.sin(local_yaw)
+        rotation = np.asarray([[c, -s], [s, c]])
+        polygon = (BODY_POLYGON @ rotation.T) + center
+        draw.polygon([pixel(float(point[0]), float(point[1])) for point in polygon], outline=colors[name], width=2)
+        cx, cy = pixel(u, v)
+        draw.ellipse((cx - 4, cy - 4, cx + 4, cy + 4), fill=colors[name])
+        draw.text((cx + 5, cy + 3), name, fill=colors[name])
+    image.save(path)
 
 
 def main():
@@ -265,27 +577,36 @@ def main():
     parser.add_argument("--map-yaml", default="real_maps/field_map.yaml")
     parser.add_argument("--output", default="real_maps/real_waypoints.yaml")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--no-preview", action="store_true")
     args = parser.parse_args()
-    wall_values, b1_y, b2_y, baffle_min_x, b1_found, b2_found, waypoints, checks = generate(args.map_yaml)
+    waypoints, checks, metadata = generate(args.map_yaml)
+    print("场地局部坐标主墙倾角：theta={:.2f}°（限幅 ±20°）".format(metadata["theta_deg"]))
     print(
-        "地图墙线中位数（m）：back_wall_x={back_wall_x:.2f}, front_wall_x={front_wall_x:.2f}, "
-        "top_wall_y={top_wall_y:.2f}, bot_wall_y={bot_wall_y:.2f}".format(**wall_values)
+        "局部墙线中位数（m）：back={back_wall_u:.2f}, front={front_wall_u:.2f}, "
+        "top={top_wall_v:.2f}, bottom={bot_wall_v:.2f}".format(**metadata["walls"])
     )
     print(
-        "挡板：Baffle1 y={:.2f}m ({}), Baffle2 y={:.2f}m ({}), baffle_min_x={:.2f}m".format(
-            b1_y, "检测" if b1_found else "三等分兜底",
-            b2_y, "检测" if b2_found else "三等分兜底", baffle_min_x,
+        "挡板：Baffle1 v={:.2f}m ({}), Baffle2 v={:.2f}m ({}), 尾端最小 u={:.2f}m".format(
+            metadata["b1_v"], "检测+闭运算" if metadata["b1_found"] else "三等分兜底",
+            metadata["b2_v"], "检测+闭运算" if metadata["b2_found"] else "三等分兜底",
+            metadata["baffle_min_u"],
         )
     )
-    print("站位体检（中心到占用像素净空；边界余量=距最近围墙-0.28m）：")
-    print("  {:<9} {:>7} {:>7} {:>12} {:>12} {:>12}".format("站位", "x", "y", "中心净空m", "轮廓边距m", "扣车体后m"))
-    for name, x, y, clearance, edge, margin in checks:
-        print("  {:<9} {:>7.2f} {:>7.2f} {:>12.2f} {:>12.2f} {:>12.2f}".format(name, x, y, clearance, edge, margin))
+    print("走廊：u={:.2f}m（整段最小净空最大）".format(metadata["corridor_u"]))
+    print("站位体检（SDF 中心净空；轮廓边距为距四面外墙的最小值）：")
+    print("  {:<9} {:>7} {:>7} {:>9} {:>9} {:>9} {:>9}".format("站位", "x", "y", "微调前", "微调后", "墙边距", "扣车体"))
+    for name, x, y, clearance, edge, body, before, after, moved in checks:
+        print("  {:<9} {:>7.2f} {:>7.2f} {:>8.2f}m {:>8.2f}m {:>8.2f}m {:>8.2f}m{}".format(
+            name, x, y, before, after, edge, body,
+            "（微调 {:.2f}m）".format(moved) if moved > 0.005 else "",
+        ))
+        if name != "start" and after < 0.30:
+            print("    警告：{} 在 15 cm 微调范围内仍未达到 0.30 m SDF。".format(name))
     content = format_yaml(waypoints)
     print("生成点位 YAML：")
     print(content, end="")
     if args.dry_run:
-        print("DRY_RUN: 未写入文件")
+        print("DRY_RUN: 未写入点位或预览文件")
         return
     output = Path(args.output).resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -297,6 +618,10 @@ def main():
     temporary.write_text(content, encoding="utf-8", newline="\n")
     temporary.replace(output)
     print("已写入：{}".format(output))
+    if not args.no_preview:
+        preview = output.with_name("waypoints_preview.png")
+        _draw_preview(preview, metadata, waypoints)
+        print("已写入预览图：{}".format(preview))
 
 
 if __name__ == "__main__":

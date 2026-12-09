@@ -262,13 +262,21 @@ if [[ "$mode" == slam ]]; then
     fi
 elif [[ "$mode" == start ]]; then
     wait_for_active /bt_navigator
-    echo "All modules are running. Enter 1 in the foreground to start the match."
+    ros2 topic pub --once /shoot_sim/target_id std_msgs/msg/UInt8 "{data: 255}" >/dev/null 2>&1 || true
+    while true; do
+        read -r -p "输入 1 起跑（q 退出）：" start_key || exit 1
+        case "${start_key,,}" in
+            1) break ;;
+            q|quit|exit) echo "已退出起跑等待。"; exit 0 ;;
+            *) echo "请输入 1 起跑或 q 退出。" ;;
+        esac
+    done
     control_args=()
     if [[ -n "${SHOOT_CONTROL_ARGS:-}" ]]; then
         read -r -a control_args <<< "$SHOOT_CONTROL_ARGS"
     fi
     ros2 launch shoot_control_ros2 shoot_control.launch.py \
-        use_sim_time:=false auto_start:=false mock_clue:=false fast_omni_executor:=false \
+        use_sim_time:=false auto_start:=true mock_clue:=false fast_omni_executor:=false \
         skip_moving_center_align:=true align_clue_board:=false \
         "${control_args[@]}" > >(tee -a /ws/real_logs/control.log) 2>&1
 else

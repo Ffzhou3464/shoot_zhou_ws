@@ -2225,7 +2225,8 @@ class ShootControlNode(Node):
             return True
         while rclpy.ok():
             try:
-                line = input("输入 1 起跑（q 退出）：").strip().lower()
+                print("输入 1 起跑（q 退出）：", flush=True)
+                line = input().strip().lower()
             except EOFError:
                 self.get_logger().error("No terminal input available; set auto_start:=true")
                 return False

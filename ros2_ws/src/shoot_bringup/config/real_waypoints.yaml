@@ -4,5 +4,5 @@ waypoints:
   ring: [1.10, -0.50, 0.0]
   rotating: [1.10, -1.60, 0.0]
   moving: [1.10, -2.70, 0.0]
-  finish: [0.00, -3.20, 0.0]
+  finish: [0.08, -3.20, 0.0]
   corridor_x: 0.20

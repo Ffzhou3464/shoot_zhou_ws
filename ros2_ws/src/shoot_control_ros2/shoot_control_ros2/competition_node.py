@@ -476,7 +476,11 @@ class ShootControlNode(Node):
         if not self.align_clue_board:
             return True
         started = self.get_clock().now()
-        deadline = time.monotonic() + self.vision_timeout_sec
+        timeout_sec = (
+            min(self.vision_timeout_sec, 4.5)
+            if not self.use_sim_time else self.vision_timeout_sec
+        )
+        deadline = time.monotonic() + timeout_sec
         last_stamp = None
         stable = 0
         while rclpy.ok() and time.monotonic() < deadline:
@@ -516,6 +520,13 @@ class ShootControlNode(Node):
                     else:
                         stable = 0
                         command.angular.z = max(-.25, min(.25, -error * .0015))
+                        if (
+                            not self.use_sim_time
+                            and 0.0 < abs(command.angular.z) < 0.10
+                        ):
+                            command.angular.z = math.copysign(
+                                0.10, command.angular.z
+                            )
                         if (y <= 5 or y + h >= height - 5) and abs(error) < width * .25:
                             command.linear.x = -.05
                 else:
@@ -2161,7 +2172,7 @@ class ShootControlNode(Node):
         started = self.get_clock().now()
         response = self._wait_future(
             self.clue_client.call_async(Trigger.Request()),
-            10.0,
+            15.0,
             "/clue_detection response",
         )
         if response is None or not response.success:
@@ -2230,6 +2241,10 @@ class ShootControlNode(Node):
             return False
         if not self._wait_for_nav_server():
             return False
+        if not self.use_sim_time:
+            idle_target = UInt8()
+            idle_target.data = 255
+            self.sim_target_pub.publish(idle_target)
         if not self._wait_for_start():
             self.get_logger().warning("Competition not started")
             return False

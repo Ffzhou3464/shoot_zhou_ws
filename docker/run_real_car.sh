@@ -469,7 +469,7 @@ done'
         container_command=(bash -lc "$container_script" bash "$shoot_port" "$shoot_baud")
         ;;
     control)
-        container_script='mkdir -p /ws/real_logs; control_args=(); if [[ -n "$SHOOT_CONTROL_ARGS" ]]; then read -r -a control_args <<< "$SHOOT_CONTROL_ARGS"; fi; exec ros2 launch shoot_control_ros2 shoot_control.launch.py use_sim_time:=false auto_start:=true mock_clue:=false fast_omni_executor:=false "${control_args[@]}" 2>&1 | tee -a /ws/real_logs/control.log'
+        container_script='mkdir -p /ws/real_logs; control_args=(); if [[ -n "$SHOOT_CONTROL_ARGS" ]]; then read -r -a control_args <<< "$SHOOT_CONTROL_ARGS"; fi; exec ros2 launch shoot_control_ros2 shoot_control.launch.py use_sim_time:=false auto_start:=true mock_clue:=false fast_omni_executor:=false skip_moving_center_align:=true "${control_args[@]}" 2>&1 | tee -a /ws/real_logs/control.log'
         container_command=(bash -lc "$container_script" bash "$@")
         ;;
     lidar)

@@ -492,17 +492,21 @@ def generate(map_yaml):
     waypoints["corridor_x"] = float(corridor_x)
     waypoints["no_go_offset"] = 0.35
     virtual_baffles = []
-    if baffles[0] is not None and baffles[1] is not None:
-        baffle_front_u = max(baffles[0][3], baffles[1][3])
+    for idx, baffle in enumerate(baffles):
+        if baffle is None:
+            continue
+        baffle_front_u = baffle[3]
         baffle_tail_u = max(baffle_front_u - 1.20, corridor_u + 0.35)
-        if baffle_tail_u >= baffle_front_u:
-            raise ValueError("挡板前端不足以向尾端生成安全的 1.20 m virtual_baffles")
-        for baffle in (baffles[0], baffles[1]):
-            local_ends = np.asarray([
-                [baffle_tail_u, baffle[1]],
-                [baffle_front_u, baffle[1]],
-            ])
-            virtual_baffles.append(_to_map(local_ends, theta).tolist())
+        if baffle_tail_u >= baffle_front_u - 0.10:
+            print(
+                f"警告: 挡板 {idx} 过短或紧贴走廊 (tail_u={baffle_tail_u:.2f}, front_u={baffle_front_u:.2f})，跳过生成该条 virtual_baffles"
+            )
+            continue
+        local_ends = np.asarray([
+            [baffle_tail_u, baffle[1]],
+            [baffle_front_u, baffle[1]],
+        ])
+        virtual_baffles.append(_to_map(local_ends, theta).tolist())
     waypoints["virtual_baffles"] = virtual_baffles
 
     # Build the same synthetic wall geometry consumed by competition_node,

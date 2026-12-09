@@ -8,10 +8,10 @@ abot_base_driver:
     wheel_track: 503
     encoder_resolution: 3960
     imu_type: 69
-    do_pid_interval: 20
-    kp: 200
+    do_pid_interval: 40
+    kp: 100
     ki: 2400
-    kd: 2
+    kd: 0
     ko: 10
     cmd_last_time: 250
     max_v_liner_x: 250

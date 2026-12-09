@@ -8,6 +8,7 @@ import select
 import shutil
 import signal
 import stat
+import struct
 import subprocess
 import sys
 import time
@@ -32,7 +33,7 @@ from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from rclpy.time import Time
-from sensor_msgs.msg import Image
+from sensor_msgs.msg import Image, PointCloud2, PointField
 from std_msgs.msg import Bool, String, UInt8
 from std_srvs.srv import Empty, Trigger
 from tf2_ros import Buffer, TransformException, TransformListener
@@ -235,14 +236,22 @@ class ShootControlNode(Node):
                         )
                     )
             self.real_waypoints = waypoint_data
+            self.no_go_x = float(
+                waypoint_data.get(
+                    "no_go_x",
+                    max(self.real_waypoints[name][0] for name in ("ring", "rotating", "moving"))
+                    + 0.35,
+                )
+            )
             loaded_path = waypoint_path.resolve()
             self.get_logger().info(
-                "Loaded real waypoints from {}: {}".format(
+                "Loaded real waypoints from {}: {}; no_go_x={:.3f}".format(
                     loaded_path,
                     ", ".join(
                         "{}={}".format(name, self.real_waypoints[name])
                         for name in required_waypoints
                     ),
+                    self.no_go_x,
                 )
             )
         self.moving_min_samples = int(self.get_parameter("moving_min_samples").value)
@@ -276,6 +285,14 @@ class ShootControlNode(Node):
         # Simulation-only shot metadata; the real /shoot interface stays "fire".
         self.sim_target_pub = self.create_publisher(UInt8, "/shoot_sim/target_id", 10)
         self.sim_complete_pub = self.create_publisher(Bool, "/shoot_sim/mission_complete", 10)
+        self.no_go_wall_pub = None
+        self.no_go_wall_timer = None
+        if not self.use_sim_time:
+            self.no_go_wall_pub = self.create_publisher(
+                PointCloud2, "/no_go_wall", 10
+            )
+            self._publish_no_go_wall()
+            self.no_go_wall_timer = self.create_timer(0.5, self._publish_no_go_wall)
         self.latest_detections = {}
         self.target_seen_wall = {}
         self.latest_rotating_codes_wall = None
@@ -317,6 +334,28 @@ class ShootControlNode(Node):
                 self.get_parameter("use_sim_time").value, self.auto_start, self.mock_clue
             )
         )
+
+    def _publish_no_go_wall(self):
+        message = PointCloud2()
+        message.header.stamp = self.get_clock().now().to_msg()
+        message.header.frame_id = "map"
+        message.height = 1
+        message.width = 276
+        message.fields = [
+            PointField(name="x", offset=0, datatype=PointField.FLOAT32, count=1),
+            PointField(name="y", offset=4, datatype=PointField.FLOAT32, count=1),
+            PointField(name="z", offset=8, datatype=PointField.FLOAT32, count=1),
+        ]
+        message.is_bigendian = False
+        message.point_step = 12
+        message.row_step = message.width * message.point_step
+        message.is_dense = True
+        message.data = b"".join(
+            struct.pack("<fff", x, -4.5 + index * 0.04, 0.20)
+            for index in range(138)
+            for x in (self.no_go_x, self.no_go_x + 0.04)
+        )
+        self.no_go_wall_pub.publish(message)
 
     def _mock_clue_callback(self, _request, response):
         response.success = True
@@ -2257,7 +2296,14 @@ class ShootControlNode(Node):
         else:
             clue = tuple(self.real_waypoints["clue"])
             clue_route = [clue]
-            clue_nav2 = [clue]
+            clue_nav2 = (
+                [
+                    (float(self.real_waypoints["corridor_x"]), -0.25, 0.0),
+                    clue,
+                ]
+                if not self.fast_omni_executor
+                else [clue]
+            )
         if self.use_sim_time:
             # input() blocks the executor; refresh the queued /clock before timing the match.
             self._spin_once(0.1)
@@ -2346,8 +2392,13 @@ class ShootControlNode(Node):
                     fast_waypoints = [(corridor_x, corridor_y, yaw_deg), (x, station_y, yaw_deg)]
                     nav2_poses = fast_waypoints
                 elif not self.use_sim_time and not self.fast_omni_executor:
-                    fast_waypoints = [(x, station_y, yaw_deg)]
-                    nav2_poses = [(x, station_y, yaw_deg)]
+                    corridor_x = float(self.real_waypoints["corridor_x"])
+                    nav2_poses = [
+                        (corridor_x, prev_y, yaw_deg),
+                        (corridor_x, station_y, yaw_deg),
+                        (x, station_y, yaw_deg),
+                    ]
+                    fast_waypoints = nav2_poses
                 elif name == "rotating":
                     fast_waypoints = [
                         (-1.05, 1.44, -90.0),
@@ -2482,11 +2533,22 @@ class ShootControlNode(Node):
             target_meta = UInt8()
             target_meta.data = 255
             self.sim_target_pub.publish(target_meta)
-        end_arrived = (
-            self._follow_omni_waypoints("end_translation", [tuple(finish_goal)])
-            if self.fast_omni_executor
-            else self._navigate("end_translation", *finish_goal)
-        )
+        if self.fast_omni_executor:
+            end_arrived = self._follow_omni_waypoints(
+                "end_translation", [tuple(finish_goal)]
+            )
+        elif not self.use_sim_time:
+            corridor_x = float(self.real_waypoints["corridor_x"])
+            end_arrived = self._navigate_route(
+                "end_translation",
+                [tuple(finish_goal)],
+                nav2_poses=[
+                    (corridor_x, prev_y, finish_goal[2]),
+                    tuple(finish_goal),
+                ],
+            )
+        else:
+            end_arrived = self._navigate("end_translation", *finish_goal)
         if not end_arrived:
             self.get_logger().error("Competition aborted at end translation")
             self._publish_stop()

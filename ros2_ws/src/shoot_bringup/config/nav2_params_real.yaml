@@ -196,11 +196,25 @@ local_costmap:
       resolution: 0.02
       # ROS 1 footprint is centered on base_link; base_link is +0.04 m from base_footprint.
       footprint: "[[0.215, 0.15], [0.215, -0.15], [-0.135, -0.15], [-0.135, 0.15]]"
-      plugins: ["obstacle_layer", "inflation_layer"]
+      plugins: ["obstacle_layer", "no_go_layer", "inflation_layer"]
+      no_go_layer:
+        plugin: "nav2_costmap_2d::ObstacleLayer"
+        enabled: True
+        observation_sources: no_go_wall
+        no_go_wall:
+          topic: /no_go_wall
+          data_type: "PointCloud2"
+          marking: True
+          clearing: False
+          min_obstacle_height: -0.5
+          max_obstacle_height: 2.0
+          obstacle_max_range: 10.0
+          obstacle_min_range: 0.0
+          expected_update_rate: 0.0
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
-        cost_scaling_factor: 8.0
-        inflation_radius: 0.22
+        cost_scaling_factor: 10.0
+        inflation_radius: 0.28
       obstacle_layer:
         plugin: "nav2_costmap_2d::ObstacleLayer"
         enabled: True
@@ -231,7 +245,7 @@ global_costmap:
       footprint: "[[0.215, 0.15], [0.215, -0.15], [-0.135, -0.15], [-0.135, 0.15]]"
       resolution: 0.02
       track_unknown_space: true
-      plugins: ["static_layer", "obstacle_layer", "inflation_layer"]
+      plugins: ["static_layer", "obstacle_layer", "no_go_layer", "inflation_layer"]
       obstacle_layer:
         plugin: "nav2_costmap_2d::ObstacleLayer"
         enabled: True
@@ -249,10 +263,24 @@ global_costmap:
       static_layer:
         plugin: "nav2_costmap_2d::StaticLayer"
         map_subscribe_transient_local: True
+      no_go_layer:
+        plugin: "nav2_costmap_2d::ObstacleLayer"
+        enabled: True
+        observation_sources: no_go_wall
+        no_go_wall:
+          topic: /no_go_wall
+          data_type: "PointCloud2"
+          marking: True
+          clearing: False
+          min_obstacle_height: -0.5
+          max_obstacle_height: 2.0
+          obstacle_max_range: 10.0
+          obstacle_min_range: 0.0
+          expected_update_rate: 0.0
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
-        cost_scaling_factor: 8.0
-        inflation_radius: 0.22
+        cost_scaling_factor: 10.0
+        inflation_radius: 0.28
       always_send_full_costmap: False
 
 # The yaml_filename does not need to be specified since it going to be set by defaults in launch.

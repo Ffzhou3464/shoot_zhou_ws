@@ -244,7 +244,7 @@ fi
 if [[ "$mode" == slam ]]; then
     wait_for_active /slam_toolbox
     save_map_on_exit=true
-    if [[ -n "${DISPLAY:-}" ]] && command -v rviz2 >/dev/null 2>&1; then
+    if [[ "${ENABLE_RVIZ:-0}" == 1 && -n "${DISPLAY:-}" ]] && command -v rviz2 >/dev/null 2>&1; then
         rviz_args=()
         if [[ -f /ws/ros2_ws/install/shoot_bringup/share/shoot_bringup/config/real_car.rviz ]]; then
             rviz_args=(-d /ws/ros2_ws/install/shoot_bringup/share/shoot_bringup/config/real_car.rviz)
@@ -259,8 +259,8 @@ if [[ "$mode" == slam ]]; then
     fi
 elif [[ "$mode" == start ]]; then
     wait_for_active /bt_navigator
-    launch_logged overlay python3 /tmp/field_overlay_publisher.py
-    if [[ "${ENABLE_RVIZ:-1}" == 1 && -n "${DISPLAY:-}" ]] && command -v rviz2 >/dev/null 2>&1; then
+    if [[ "${ENABLE_RVIZ:-0}" == 1 && -n "${DISPLAY:-}" ]] && command -v rviz2 >/dev/null 2>&1; then
+        launch_logged overlay python3 /tmp/field_overlay_publisher.py
         launch_logged rviz rviz2 -d /ws/ros2_ws/install/shoot_bringup/share/shoot_bringup/config/real_car.rviz
     fi
     ros2 topic pub --once /shoot_sim/target_id std_msgs/msg/UInt8 "{data: 255}" >/dev/null 2>&1 || true
@@ -304,7 +304,9 @@ elif [[ "$mode" == start ]]; then
     done
 else
     wait_for_active /bt_navigator
-    launch_logged overlay python3 /tmp/field_overlay_publisher.py
+    if [[ "${ENABLE_RVIZ:-0}" == 1 && -n "${DISPLAY:-}" ]] && command -v rviz2 >/dev/null 2>&1; then
+        launch_logged overlay python3 /tmp/field_overlay_publisher.py
+    fi
     echo "Navigation is active. Press Ctrl+C to stop all modules."
     wait "$nav_pid"
 fi'
@@ -603,7 +605,13 @@ docker_args=(
     -e "CAMERA_GAIN=${CAMERA_GAIN:-}"
     -e "CAMERA_SOFT_AE=${CAMERA_SOFT_AE:-1}"
     -e "CAMERA_ROTATE_180=${CAMERA_ROTATE_180:-1}"
-    -e "ENABLE_RVIZ=${ENABLE_RVIZ:-1}"
+    -e "ENABLE_RVIZ=${ENABLE_RVIZ:-0}"
+    -e "ROS_AUTOMATIC_DISCOVERY_RANGE=${ROS_AUTOMATIC_DISCOVERY_RANGE:-LOCALHOST}"
+    -e "OPENCV_NUM_THREADS=${OPENCV_NUM_THREADS:-2}"
+    -e "OMP_NUM_THREADS=${OMP_NUM_THREADS:-2}"
+    -e "OPENBLAS_NUM_THREADS=${OPENBLAS_NUM_THREADS:-2}"
+    -e "MKL_NUM_THREADS=${MKL_NUM_THREADS:-2}"
+    -e "NUMEXPR_NUM_THREADS=${NUMEXPR_NUM_THREADS:-2}"
 )
 if [[ "${SHOOT_MOUNT_SRC:-1}" != 0 ]]; then
     host_paths=(
@@ -611,6 +619,7 @@ if [[ "${SHOOT_MOUNT_SRC:-1}" != 0 ]]; then
         "$ROOT/ros2_ws/src/shoot_bringup/config/real_waypoints.yaml"
         "$ROOT/ros2_ws/src/shoot_bringup/config/slam_toolbox.yaml"
         "$ROOT/ros2_ws/src/shoot_bringup/config/real_car.rviz"
+        "$ROOT/ros2_ws/src/shoot_bringup/config/fastdds_local_shm.xml"
         "$ROOT/ros2_ws/src/shoot_bringup/launch/real_car.launch.py"
         "$ROOT/ros2_ws/src/abot_model/urdf/abot_model.urdf"
         "$ROOT/ros2_ws/src/shoot_bringup/scripts/scan_box_filter.py"
@@ -632,6 +641,7 @@ if [[ "${SHOOT_MOUNT_SRC:-1}" != 0 ]]; then
         "/ws/ros2_ws/install/shoot_bringup/share/shoot_bringup/config/real_waypoints.yaml"
         "/ws/ros2_ws/install/shoot_bringup/share/shoot_bringup/config/slam_toolbox.yaml"
         "/ws/ros2_ws/install/shoot_bringup/share/shoot_bringup/config/real_car.rviz"
+        "/ws/ros2_ws/install/shoot_bringup/share/shoot_bringup/config/fastdds_local_shm.xml"
         "/ws/ros2_ws/install/shoot_bringup/share/shoot_bringup/launch/real_car.launch.py"
         "/ws/ros2_ws/install/abot_model/share/abot_model/urdf/abot_model.urdf"
         "/ws/ros2_ws/install/shoot_bringup/lib/shoot_bringup/scan_box_filter.py"

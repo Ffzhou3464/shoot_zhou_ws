@@ -10,6 +10,11 @@ import threading
 import time
 
 import cv2
+try:
+    opencv_threads = int(os.environ.get("OPENCV_NUM_THREADS", "2") or "2")
+except ValueError:
+    opencv_threads = 2
+cv2.setNumThreads(opencv_threads if opencv_threads > 0 else 2)
 import numpy as np
 import rclpy
 import yaml
@@ -235,6 +240,20 @@ class OpenCVUVCCameraNode(Node):
         self.calibration = load_calibration(
             camera_info_file, actual_width, actual_height, self.get_logger()
         )
+        self.camera_info_template = CameraInfo()
+        self.camera_info_template.header.frame_id = self.frame_id
+        self.camera_info_template.height = actual_height
+        self.camera_info_template.width = actual_width
+        self.camera_info_template.distortion_model = self.calibration["distortion_model"]
+        self.camera_info_template.d = list(self.calibration["d"])
+        self.camera_info_template.k = list(self.calibration["k"])
+        self.camera_info_template.r = list(self.calibration["r"])
+        self.camera_info_template.p = list(self.calibration["p"])
+        if self.rotate_180:
+            self.camera_info_template.k[2] = actual_width - 1 - self.camera_info_template.k[2]
+            self.camera_info_template.k[5] = actual_height - 1 - self.camera_info_template.k[5]
+            self.camera_info_template.p[2] = actual_width - 1 - self.camera_info_template.p[2]
+            self.camera_info_template.p[6] = actual_height - 1 - self.camera_info_template.p[6]
         self.bridge = CvBridge()
         self.image_pub = self.create_publisher(Image, image_topic, qos_profile_sensor_data)
         self.camera_info_pub = self.create_publisher(CameraInfo, camera_info_topic, 10)
@@ -431,21 +450,8 @@ class OpenCVUVCCameraNode(Node):
             img_msg.header.stamp = stamp
             img_msg.header.frame_id = self.frame_id
 
-            info_msg = CameraInfo()
+            info_msg = self.camera_info_template
             info_msg.header.stamp = stamp
-            info_msg.header.frame_id = self.frame_id
-            info_msg.height = int(frame.shape[0])
-            info_msg.width = int(frame.shape[1])
-            info_msg.distortion_model = self.calibration["distortion_model"]
-            info_msg.d = self.calibration["d"]
-            info_msg.k = list(self.calibration["k"])
-            info_msg.r = self.calibration["r"]
-            info_msg.p = list(self.calibration["p"])
-            if self.rotate_180:
-                info_msg.k[2] = info_msg.width - 1 - info_msg.k[2]
-                info_msg.k[5] = info_msg.height - 1 - info_msg.k[5]
-                info_msg.p[2] = info_msg.width - 1 - info_msg.p[2]
-                info_msg.p[6] = info_msg.height - 1 - info_msg.p[6]
 
             try:
                 self.image_pub.publish(img_msg)

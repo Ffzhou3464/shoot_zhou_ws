@@ -7,7 +7,11 @@ import os
 import time
 
 import cv2
-cv2.setNumThreads(4)
+try:
+    opencv_threads = int(os.environ.get("OPENCV_NUM_THREADS", "2") or "2")
+except ValueError:
+    opencv_threads = 2
+cv2.setNumThreads(opencv_threads if opencv_threads > 0 else 2)
 import numpy as np
 import rclpy
 from ament_index_python.packages import get_package_share_directory

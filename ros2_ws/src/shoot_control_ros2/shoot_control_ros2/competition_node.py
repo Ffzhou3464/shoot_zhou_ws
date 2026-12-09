@@ -2559,8 +2559,12 @@ class ShootControlNode(Node):
             self.get_logger().error("Competition aborted before reaching the clue point")
             return False
         if not self._trim_pose("clue", *clue):
-            self.get_logger().error("Competition aborted: precise trim at clue point failed")
-            return False
+            if self.use_sim_time:
+                self.get_logger().error("Competition aborted: precise trim at clue point failed")
+                return False
+            self.get_logger().warning(
+                "Precise trim at clue point failed; checking pose and continuing with clue recognition"
+            )
         clue_pose = self._lookup_pose()
         if clue_pose is None:
             self.get_logger().error("Competition aborted: map -> base_footprint TF is unavailable")
@@ -2569,12 +2573,19 @@ class ShootControlNode(Node):
         clue_error = math.hypot(clue_x - clue_pose[0], clue_y - clue_pose[1])
         clue_tf_limit = 0.15 if self.use_sim_time else 0.03
         if clue_error > clue_tf_limit:
-            self.get_logger().error(
-                "Competition aborted: clue pose error {:.3f} m exceeds {:.2f} m".format(
-                    clue_error, clue_tf_limit
+            if not self.use_sim_time and clue_error <= 0.15:
+                self.get_logger().warning(
+                    "Clue pose error {:.3f} m exceeds {:.2f} m; continuing with clue recognition".format(
+                        clue_error, clue_tf_limit
+                    )
                 )
-            )
-            return False
+            else:
+                self.get_logger().error(
+                    "Competition aborted: clue pose error {:.3f} m exceeds {:.2f} m".format(
+                        clue_error, clue_tf_limit
+                    )
+                )
+                return False
         self.get_logger().info(
             "RESULT stage=clue_tf_check status=SUCCEEDED final_error_m={:.3f}".format(
                 clue_error

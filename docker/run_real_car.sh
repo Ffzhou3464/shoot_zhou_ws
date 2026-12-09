@@ -5,6 +5,25 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 if [[ -f "$ROOT/real_maps/car_env.sh" ]]; then
     source "$ROOT/real_maps/car_env.sh"
 fi
+shoot_config="$ROOT/docker/shoot_config.yaml"
+if [[ -f "$shoot_config" ]]; then
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line%%#*}"
+        [[ "$line" == *:* ]] || continue
+        key="${line%%:*}"
+        value="${line#*:}"
+        key="${key//[[:space:]]/}"
+        value="${value//[[:space:]]/}"
+        case "$key" in
+            enable_rviz) ENABLE_RVIZ="$value" ;;
+            enable_rviz_camera) ENABLE_RVIZ_CAMERA="$value" ;;
+            camera_debug_fps) CAMERA_DEBUG_PREVIEW_FPS="$value" ;;
+            camera_soft_ae) CAMERA_SOFT_AE="$value" ;;
+            camera_rotate_180) CAMERA_ROTATE_180="$value" ;;
+            doubao_disable_thinking) DOUBAO_DISABLE_THINKING="$value" ;;
+        esac
+    done < "$shoot_config"
+fi
 if [[ -z "${LIDAR_PORT:-}" ]]; then
     if [[ -e /dev/rplidar ]]; then
         LIDAR_PORT="/dev/rplidar"
@@ -244,7 +263,7 @@ fi
 if [[ "$mode" == slam ]]; then
     wait_for_active /slam_toolbox
     save_map_on_exit=true
-    if [[ "${ENABLE_RVIZ:-0}" == 1 && -n "${DISPLAY:-}" ]] && command -v rviz2 >/dev/null 2>&1; then
+    if [[ -n "${DISPLAY:-}" ]] && command -v rviz2 >/dev/null 2>&1; then
         rviz_args=()
         if [[ -f /ws/ros2_ws/install/shoot_bringup/share/shoot_bringup/config/real_car.rviz ]]; then
             rviz_args=(-d /ws/ros2_ws/install/shoot_bringup/share/shoot_bringup/config/real_car.rviz)
@@ -656,6 +675,7 @@ if [[ "${SHOOT_MOUNT_SRC:-1}" != 0 ]]; then
         "$ROOT/ros2_ws/src/shoot_control_ros2/shoot_control_ros2/competition_node.py"
         "$ROOT/ros2_ws/src/shoot_control_ros2/scripts/aim_shoot_tuner.py"
         "$ROOT/ros2_ws/src/shoot_control_ros2/launch/shoot_control.launch.py"
+        "$ROOT/ros2_ws/src/shoot_vision_ros2/launch/vision.launch.py"
         "$ROOT/ros2_ws/src/shoot_vision_ros2/scripts/opencv_uvc_camera_node.py"
         "$ROOT/ros2_ws/src/shoot_vision_ros2/scripts/target_detector_node.py"
         "$ROOT/ros2_ws/src/shoot_vision_ros2/scripts/clue_detection_node.py"
@@ -678,6 +698,7 @@ if [[ "${SHOOT_MOUNT_SRC:-1}" != 0 ]]; then
         "/ws/ros2_ws/install/shoot_control_ros2/lib/python3.12/site-packages/shoot_control_ros2/competition_node.py"
         "/tmp/aim_shoot_tuner.py"
         "/ws/ros2_ws/install/shoot_control_ros2/share/shoot_control_ros2/launch/shoot_control.launch.py"
+        "/ws/ros2_ws/install/shoot_vision_ros2/share/shoot_vision_ros2/launch/vision.launch.py"
         "/ws/ros2_ws/install/shoot_vision_ros2/lib/shoot_vision_ros2/opencv_uvc_camera_node.py"
         "/ws/ros2_ws/install/shoot_vision_ros2/lib/shoot_vision_ros2/target_detector_node.py"
         "/ws/ros2_ws/install/shoot_vision_ros2/lib/shoot_vision_ros2/clue_detection_node.py"

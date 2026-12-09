@@ -1,0 +1,9 @@
+# 实车运行功能开关（改完保存即可生效，无需重编镜像）
+# 0 = 关闭，1 = 开启
+
+enable_rviz: 0              # 1=开启 RViz2 显示 2D 地图/雷达/路径/站点；0=关闭（正式比赛推荐，最省 CPU）
+enable_rviz_camera: 0       # 1=开启 RViz2 并显示 320x240 轻量摄像头调试画面（自动联动开启 RViz2）；0=关闭
+camera_debug_fps: 10        # 调试画面帧率（仅在 enable_rviz_camera=1 时生效，默认 10 Hz，不影响底层 60 Hz 打靶检测）
+camera_soft_ae: 1           # 1=开启摄像头软件自动曝光（推荐，适应赛场光线变化）；0=关闭
+camera_rotate_180: 1        # 1=摄像头画面旋转 180 度（倒装相机用）；0=不旋转
+doubao_disable_thinking: 1  # 1=豆包线索识别关闭深度思考以加快响应（推荐）；0=开启思考

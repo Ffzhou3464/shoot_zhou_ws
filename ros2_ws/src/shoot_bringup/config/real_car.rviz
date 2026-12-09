@@ -155,6 +155,7 @@ Visualization Manager:
     - Alpha: 1
       Class: rviz_default_plugins/PointCloud2
       Color: 255; 0; 200
+      Color Transformer: FlatColor
       Decay Time: 0
       Enabled: true
       Name: NoGoWall

@@ -223,7 +223,7 @@ class FieldOverlayPublisher(Node):
             label.pose.position = marker_point(x, y, 0.48)
             label.pose.orientation.w = 1.0
             label.scale.z = 0.13
-            label.color.r, label.color.g, label.color.b, label.color.a = 1.0, 1.0, 1.0, 1.0
+            label.color.r, label.color.g, label.color.b, label.color.a = 0.1, 0.1, 0.1, 1.0
             label.text = "{} ({:.2f}, {:.2f}, {:.1f}°)".format(name, x, y, yaw_deg)
             array.markers.append(label)
 

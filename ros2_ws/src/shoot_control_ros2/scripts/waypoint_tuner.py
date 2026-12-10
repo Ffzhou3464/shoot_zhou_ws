@@ -410,7 +410,9 @@ def _read_pgm(path):
 def run_host_ui(port, map_yaml):
     import gi
     gi.require_version("Gtk", "3.0")
-    from gi.repository import Gdk, GdkPixbuf, GLib, Gtk
+    gi.require_version("Pango", "1.0")
+    gi.require_version("PangoCairo", "1.0")
+    from gi.repository import Gdk, GdkPixbuf, GLib, Gtk, Pango, PangoCairo
     import cairo
 
     map_metadata = _parse_map_yaml(map_yaml)
@@ -456,7 +458,7 @@ def run_host_ui(port, map_yaml):
             self.pressed_keys = set()
             self.pressed_buttons = set()
             self.shift_pressed = False
-            self.rotated = False
+            self.rotated = True
             self.last_error = "等待本机 ROS 2 服务…"
             self.last_state_request = 0.0
             self._build_ui(Gtk)
@@ -529,6 +531,7 @@ def run_host_ui(port, map_yaml):
                 ):
                     spin = Gtk.SpinButton.new_with_range(lower, upper, step)
                     spin.set_digits(digits)
+                    spin.connect("value-changed", self._coordinate_changed)
                     grid.attach(spin, col, row, 1, 1)
                     values.append(spin)
                 self.fields[name] = values
@@ -541,6 +544,7 @@ def run_host_ui(port, map_yaml):
             corridor.pack_start(Gtk.Label(label="走廊 X"), False, False, 0)
             self.corridor_spin = Gtk.SpinButton.new_with_range(-10, 10, 0.01)
             self.corridor_spin.set_digits(2)
+            self.corridor_spin.connect("value-changed", self._coordinate_changed)
             corridor.pack_start(self.corridor_spin, True, True, 0)
             set_corridor = Gtk.Button(label="设为走廊 X")
             set_corridor.connect("clicked", self._set_corridor)
@@ -549,15 +553,17 @@ def run_host_ui(port, map_yaml):
             drive_frame = Gtk.Frame(label="按住微调")
             panel.pack_start(drive_frame, False, False, 0)
             drive_grid = Gtk.Grid(column_spacing=4, row_spacing=4)
+            drive_grid.set_column_homogeneous(True)
+            drive_grid.set_hexpand(True)
             drive_frame.add(drive_grid)
             buttons = (
-                ("前进", 0, 1, "w"),
-                ("左移", 1, 2, "a"),
-                ("停止", 2, 2, "stop"),
-                ("右移", 3, 2, "d"),
-                ("后退", 2, 3, "s"),
-                ("左转", 1, 3, "q"),
-                ("右转", 3, 3, "e"),
+                ("前进 (W)", 1, 0, "w"),
+                ("左移 (A)", 0, 1, "a"),
+                ("停止", 1, 1, "stop"),
+                ("右移 (D)", 2, 1, "d"),
+                ("左转 (Q)", 0, 2, "q"),
+                ("后退 (S)", 1, 2, "s"),
+                ("右转 (E)", 2, 2, "e"),
             )
             for title, col, row, key in buttons:
                 button = Gtk.Button(label=title)
@@ -733,6 +739,9 @@ def run_host_ui(port, map_yaml):
             self.rotated = not self.rotated
             self.canvas.queue_draw()
 
+        def _coordinate_changed(self, *_args):
+            self.canvas.queue_draw()
+
         def _pixel(self, x, y):
             origin_x, origin_y, origin_yaw = self.state["map"]["origin"]
             resolution = self.state["map"]["resolution"]
@@ -742,7 +751,15 @@ def run_host_ui(port, map_yaml):
             map_y = (-sine * dx + cosine * dy) / resolution
             return map_x, map_height - 1 - map_y
 
-        def _draw_map(self, _area, context, width, height):
+        def _to_screen(self, x, y, scale, offset_x, offset_y):
+            pixel_x, pixel_y = self._pixel(x, y)
+            if self.rotated:
+                pixel_x, pixel_y = map_height - pixel_y, pixel_x
+            return offset_x + pixel_x * scale, offset_y + pixel_y * scale
+
+        def _draw_map(self, area, context):
+            width = area.get_allocated_width()
+            height = area.get_allocated_height()
             context.set_source_rgb(0.07, 0.10, 0.13)
             context.paint()
             rotated_width = map_height if self.rotated else map_width
@@ -758,28 +775,55 @@ def run_host_ui(port, map_yaml):
                 context.rotate(math.pi / 2)
             Gdk.cairo_set_source_pixbuf(context, pixbuf, 0, 0)
             context.paint()
-            if self.state:
-                self._draw_overlays(context)
             context.restore()
+
+            if self.state:
+                self._draw_overlays(context, scale, offset_x, offset_y)
             return False
 
-        def _draw_overlays(self, context):
+        def _preview_waypoints(self):
+            waypoints = dict(self.state["waypoints"])
+            for name in WAYPOINT_NAMES:
+                waypoints[name] = [spin.get_value() for spin in self.fields[name]]
+            corridor_x = self.corridor_spin.get_value()
+            waypoints["corridor_x"] = corridor_x
+            route_via = dict(waypoints.get("route_via", {}))
+            ring = waypoints["ring"]
+            rotating = waypoints["rotating"]
+            moving = waypoints["moving"]
+            route_via["ring_to_rotating"] = [
+                [corridor_x, ring[1], rotating[2]],
+                [corridor_x, rotating[1], rotating[2]],
+            ]
+            route_via["rotating_to_moving"] = [
+                [corridor_x, rotating[1], moving[2]],
+                [corridor_x, moving[1], moving[2]],
+            ]
+            waypoints["route_via"] = route_via
+            return waypoints
+
+        def _draw_overlays(self, context, scale, offset_x, offset_y):
             def trace(points):
                 for index, point in enumerate(points):
-                    px, py = self._pixel(point[0], point[1])
+                    px, py = self._to_screen(
+                        point[0], point[1], scale, offset_x, offset_y
+                    )
                     if index == 0:
                         context.move_to(px, py)
                     else:
                         context.line_to(px, py)
 
-            context.save()
+            waypoints = self._preview_waypoints()
             context.set_line_width(2.0)
             context.set_source_rgba(1.0, 0.12, 0.78, 0.95)
-            for baffle in self.state["waypoints"].get("virtual_baffles", []):
+            for baffle in waypoints.get("virtual_baffles", []) or []:
                 trace(baffle)
                 context.stroke()
 
-            corridor_x = self.corridor_spin.get_value()
+            if "no_go_offset" in waypoints:
+                self._draw_no_go_wall(context, waypoints, trace)
+
+            corridor_x = waypoints["corridor_x"]
             context.set_source_rgba(1.0, 0.78, 0.22, 0.9)
             context.set_line_width(1.5)
             context.set_dash([8, 7])
@@ -799,25 +843,35 @@ def run_host_ui(port, map_yaml):
                 ))
             min_world_y = min(point[1] for point in corners)
             max_world_y = max(point[1] for point in corners)
-            top = self._pixel(corridor_x, max_world_y)
-            bottom = self._pixel(corridor_x, min_world_y)
+            top = self._to_screen(
+                corridor_x, max_world_y, scale, offset_x, offset_y
+            )
+            bottom = self._to_screen(
+                corridor_x, min_world_y, scale, offset_x, offset_y
+            )
             context.move_to(*top)
             context.line_to(*bottom)
             context.stroke()
             context.set_dash([])
 
-            waypoints = self.state["waypoints"]
-            route = [waypoints["ring"]]
-            route.extend(waypoints.get("route_via", {}).get("ring_to_rotating", []))
+            route_via = waypoints.get("route_via", {})
+            route = [waypoints["start"]]
+            route.extend(route_via.get("start_to_clue", []))
+            route.append(waypoints["clue"])
+            route.append(waypoints["ring"])
+            route.extend(route_via.get("ring_to_rotating", []))
             route.append(waypoints["rotating"])
-            route.extend(waypoints.get("route_via", {}).get("rotating_to_moving", []))
+            route.extend(route_via.get("rotating_to_moving", []))
             route.append(waypoints["moving"])
+            route.extend(route_via.get("moving_to_finish", []))
+            route.append(waypoints["finish"])
             context.set_source_rgba(0.12, 0.92, 0.94, 0.95)
-            context.set_line_width(3.0)
+            context.set_line_width(2.5)
             trace(route)
             context.stroke()
 
             station_labels = {
+                "start": "起点",
                 "clue": "线索",
                 "ring": "环靶",
                 "rotating": "旋转靶",
@@ -825,6 +879,7 @@ def run_host_ui(port, map_yaml):
                 "finish": "终点",
             }
             colors = {
+                "start": (0.95, 0.95, 0.95),
                 "clue": (0.27, 0.75, 1.0),
                 "ring": (1.0, 0.58, 0.18),
                 "rotating": (0.80, 0.43, 1.0),
@@ -835,53 +890,174 @@ def run_host_ui(port, map_yaml):
                 point = waypoints.get(name)
                 if not point:
                     continue
-                px, py = self._pixel(point[0], point[1])
+                px, py = self._to_screen(
+                    point[0], point[1], scale, offset_x, offset_y
+                )
                 context.set_source_rgb(*colors[name])
-                context.arc(px, py, 7.0, 0, 2 * math.pi)
+                context.arc(px, py, 5.5, 0, 2 * math.pi)
                 context.fill()
-                context.set_source_rgb(0.04, 0.06, 0.08)
-                context.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
-                context.set_font_size(12)
-                context.move_to(px + 9, py - 8)
-                context.show_text(label)
-
-            if waypoints.get("start"):
-                px, py = self._pixel(*waypoints["start"][:2])
-                context.set_source_rgb(0.95, 0.95, 0.95)
-                context.arc(px, py, 5, 0, 2 * math.pi)
-                context.fill()
+                self._draw_heading(
+                    context,
+                    px,
+                    py,
+                    math.radians(point[2]),
+                )
+                self._draw_text_label(context, px + 9, py - 10, label)
 
             if self.state.get("tf_ok"):
-                self._draw_robot(context)
-            context.restore()
+                robot_x, robot_y = self._to_screen(
+                    self.state["x"], self.state["y"], scale, offset_x, offset_y
+                )
+                self._draw_robot(
+                    context,
+                    robot_x,
+                    robot_y,
+                    math.radians(self.state["yaw_deg"]),
+                )
 
-        def _draw_robot(self, context):
-            pose = self.state
-            yaw = math.radians(pose["yaw_deg"])
-            cosine, sine = math.cos(yaw), math.sin(yaw)
-            outline = ((0.215, 0.15), (0.215, -0.15), (-0.135, -0.15), (-0.135, 0.15))
-            points = []
-            for local_x, local_y in outline:
-                points.append((
-                    pose["x"] + cosine * local_x - sine * local_y,
-                    pose["y"] + sine * local_x + cosine * local_y,
-                ))
-            context.set_source_rgba(0.25, 1.0, 0.62, 0.25)
-            for index, point in enumerate(points):
-                px, py = self._pixel(*point)
-                context.move_to(px, py) if index == 0 else context.line_to(px, py)
+        def _screen_heading(self, yaw):
+            if self.rotated:
+                return math.sin(yaw), math.cos(yaw)
+            return math.cos(yaw), -math.sin(yaw)
+
+        def _draw_heading(self, context, x, y, yaw):
+            heading_x, heading_y = self._screen_heading(yaw)
+            length = 18.0
+            tip_x = x + heading_x * length
+            tip_y = y + heading_y * length
+            context.set_source_rgba(0.94, 0.96, 1.0, 0.95)
+            context.set_line_width(1.7)
+            context.move_to(x, y)
+            context.line_to(tip_x, tip_y)
+            context.stroke()
+            side_x, side_y = -heading_y, heading_x
+            context.move_to(tip_x, tip_y)
+            context.line_to(
+                tip_x - heading_x * 5.0 + side_x * 3.5,
+                tip_y - heading_y * 5.0 + side_y * 3.5,
+            )
+            context.line_to(
+                tip_x - heading_x * 5.0 - side_x * 3.5,
+                tip_y - heading_y * 5.0 - side_y * 3.5,
+            )
+            context.close_path()
+            context.fill()
+
+        def _draw_text_label(self, context, x, y, text):
+            layout = PangoCairo.create_layout(context)
+            layout.set_font_description(Pango.FontDescription("Sans Bold 10"))
+            layout.set_text(text, -1)
+            text_width, text_height = layout.get_pixel_size()
+            padding_x, padding_y = 5.0, 3.0
+            box_x = x
+            box_y = y - text_height - padding_y
+            box_width = text_width + padding_x * 2
+            box_height = text_height + padding_y * 2
+            radius = 4.0
+            context.new_path()
+            context.arc(
+                box_x + box_width - radius,
+                box_y + radius,
+                radius,
+                -math.pi / 2,
+                0,
+            )
+            context.arc(
+                box_x + box_width - radius,
+                box_y + box_height - radius,
+                radius,
+                0,
+                math.pi / 2,
+            )
+            context.arc(
+                box_x + radius,
+                box_y + box_height - radius,
+                radius,
+                math.pi / 2,
+                math.pi,
+            )
+            context.arc(
+                box_x + radius,
+                box_y + radius,
+                radius,
+                math.pi,
+                3 * math.pi / 2,
+            )
+            context.close_path()
+            context.set_source_rgba(0.035, 0.055, 0.075, 0.88)
+            context.fill()
+            context.move_to(box_x + padding_x, box_y + padding_y)
+            context.set_source_rgb(0.97, 0.98, 1.0)
+            PangoCairo.show_layout(context, layout)
+
+        def _draw_no_go_wall(self, context, waypoints, trace):
+            ring = waypoints["ring"]
+            rotating = waypoints["rotating"]
+            moving = waypoints["moving"]
+            dx = moving[0] - ring[0]
+            dy = moving[1] - ring[1]
+            distance = math.hypot(dx, dy)
+            rotating_yaw = math.radians(rotating[2])
+            if distance < 0.05:
+                tangent_x, tangent_y = -math.sin(rotating_yaw), math.cos(rotating_yaw)
+            else:
+                tangent_x, tangent_y = dx / distance, dy / distance
+            normal_x, normal_y = -tangent_y, tangent_x
+            if normal_x * math.cos(rotating_yaw) + normal_y * math.sin(rotating_yaw) <= 0.0:
+                normal_x, normal_y = -normal_x, -normal_y
+
+            stations = (ring, rotating, moving)
+            normal_projection = [
+                point[0] * normal_x + point[1] * normal_y
+                for point in stations
+            ]
+            tangent_projection = [
+                point[0] * tangent_x + point[1] * tangent_y
+                for point in stations
+            ]
+            normal_base = max(normal_projection) + float(waypoints["no_go_offset"])
+            along_start = min(tangent_projection) - 1.2
+            along_end = max(tangent_projection) + 1.2
+            context.set_source_rgba(1.0, 0.12, 0.78, 0.72)
+            context.set_line_width(1.7)
+            for normal_distance in (normal_base, normal_base + 0.04):
+                start = (
+                    tangent_x * along_start + normal_x * normal_distance,
+                    tangent_y * along_start + normal_y * normal_distance,
+                )
+                end = (
+                    tangent_x * along_end + normal_x * normal_distance,
+                    tangent_y * along_end + normal_y * normal_distance,
+                )
+                trace((start, end))
+                context.stroke()
+
+        def _draw_robot(self, context, center_x, center_y, yaw):
+            heading_x, heading_y = self._screen_heading(yaw)
+            side_x, side_y = -heading_y, heading_x
+            outline = (
+                (center_x + heading_x * 18 + side_x * 11,
+                 center_y + heading_y * 18 + side_y * 11),
+                (center_x + heading_x * 18 - side_x * 11,
+                 center_y + heading_y * 18 - side_y * 11),
+                (center_x - heading_x * 14 - side_x * 11,
+                 center_y - heading_y * 14 - side_y * 11),
+                (center_x - heading_x * 14 + side_x * 11,
+                 center_y - heading_y * 14 + side_y * 11),
+            )
+            context.set_source_rgba(0.25, 1.0, 0.62, 0.28)
+            for index, point in enumerate(outline):
+                context.move_to(*point) if index == 0 else context.line_to(*point)
             context.close_path()
             context.fill_preserve()
             context.set_source_rgb(0.2, 1.0, 0.65)
-            context.set_line_width(3)
+            context.set_line_width(2.0)
             context.stroke()
-            front = (
-                pose["x"] + cosine * 0.24,
-                pose["y"] + sine * 0.24,
+            tip = (
+                center_x + heading_x * 26,
+                center_y + heading_y * 26,
             )
-            center = self._pixel(pose["x"], pose["y"])
-            tip = self._pixel(*front)
-            context.move_to(*center)
+            context.move_to(center_x, center_y)
             context.line_to(*tip)
             context.stroke()
 

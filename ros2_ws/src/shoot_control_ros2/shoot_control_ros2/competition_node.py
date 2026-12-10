@@ -483,7 +483,7 @@ class ShootControlNode(Node):
         self.rotating_history_source = None
         self.rotating_angle_raw = None
         self.rotating_angle_unwrapped = None
-        self.moving_center_history = deque(maxlen=8)
+        self.moving_center_history = deque(maxlen=15)
         self.moving_history_ids = None
         self.latest_moving_visible_ids = ()
         self.latest_moving_center = None
@@ -916,6 +916,7 @@ class ShootControlNode(Node):
         return True
 
     def _align_moving_station(self):
+        self._moving_station_moved = False
         if self.skip_moving_center_align:
             return True
         quick_pull = self._pull_moving_center()
@@ -983,6 +984,7 @@ class ShootControlNode(Node):
         move_start_ns = self.get_clock().now().nanoseconds
         move_end_ns = move_start_ns + int(move_duration * 1_000_000_000)
         move_wall_deadline = time.monotonic() + max(20.0, move_duration * 5.0)
+        self._moving_station_moved = True
         while rclpy.ok() and self.get_clock().now().nanoseconds < move_end_ns:
             if time.monotonic() >= move_wall_deadline:
                 self._publish_stop()
@@ -1039,14 +1041,22 @@ class ShootControlNode(Node):
 
     @staticmethod
     def _recent_robust_velocity(history):
-        values = list(history)[-4:]
-        slopes_x = []
-        slopes_y = []
-        for first, second in zip(values, values[1:]):
-            elapsed = second[0] - first[0]
-            if elapsed > 1e-6:
-                slopes_x.append((second[1] - first[1]) / elapsed)
-                slopes_y.append((second[2] - first[2]) / elapsed)
+        values = list(history)[-12:]
+        pref_x, pref_y = [], []
+        fall_x, fall_y = [], []
+        for index, first in enumerate(values):
+            for second in values[index + 1:]:
+                elapsed = second[0] - first[0]
+                if elapsed > 1e-6:
+                    sx = (second[1] - first[1]) / elapsed
+                    sy = (second[2] - first[2]) / elapsed
+                    fall_x.append(sx)
+                    fall_y.append(sy)
+                    if elapsed >= 0.08:
+                        pref_x.append(sx)
+                        pref_y.append(sy)
+        slopes_x = pref_x if pref_x else fall_x
+        slopes_y = pref_y if pref_y else fall_y
         if not slopes_x:
             return 0.0, 0.0
         return median(slopes_x), median(slopes_y)
@@ -1427,6 +1437,7 @@ class ShootControlNode(Node):
         return hub_x, hub_y - math.copysign(radius, hub_y)
 
     def _center_rotating_hub(self, target_id):
+        self._rotating_hub_moved = False
         observation = self._rotating_observation(target_id)
         omega = None
         if len(self.rotating_angle_history) >= 3:
@@ -1478,7 +1489,8 @@ class ShootControlNode(Node):
         if intersection is None:
             return True
         align_dx, _target_y = intersection
-        if abs(align_dx) <= 0.015:
+        skip_threshold = 0.015 if self.use_sim_time else 0.005
+        if abs(align_dx) <= skip_threshold:
             return True
 
         previous_pose = self._lookup_pose(timeout_sec=0.1)
@@ -1488,6 +1500,8 @@ class ShootControlNode(Node):
         deadline = time.monotonic() + 4.0
         moved = 0.0
         status = "VISION_LOST"
+        self._rotating_hub_moved = True
+        stop_threshold = 0.012 if self.use_sim_time else 0.004
         while rclpy.ok() and time.monotonic() < deadline:
             observation = self._rotating_observation(target_id)
             intersection = (
@@ -1497,7 +1511,7 @@ class ShootControlNode(Node):
             if intersection is None:
                 break
             align_dx, _target_y = intersection
-            if abs(align_dx) <= 0.012:
+            if abs(align_dx) <= stop_threshold:
                 status = "CENTERED"
                 break
             if moved >= 0.25:
@@ -1558,6 +1572,8 @@ class ShootControlNode(Node):
         last_stamp = None
         last_logged_stamp = None
         lost_since = time.monotonic()
+        prev_pred_x = None
+        prev_pred_y = None
         while rclpy.ok():
             observation = self._rotating_observation(target_id)
             command = Twist()
@@ -1573,6 +1589,8 @@ class ShootControlNode(Node):
                     self.rotating_history_source = source
                     stable = 0
                     last_stamp = None
+                    prev_pred_x = None
+                    prev_pred_y = None
                 sample = (stamp_ns / 1e9, observation["x"], observation["y"], observation["z"])
                 if not self.rotating_history or sample[0] > self.rotating_history[-1][0]:
                     self.rotating_history.append(sample)
@@ -1624,21 +1642,49 @@ class ShootControlNode(Node):
                             self.use_sim_time
                             or (
                                 source == "fit"
-                                and len(self.rotating_angle_history) >= 8
+                                and len(self.rotating_angle_history) >= 5
                                 and self.rotating_angle_history[-1][0]
-                                - self.rotating_angle_history[0][0] >= 0.20
+                                - self.rotating_angle_history[0][0] >= 0.12
                             )
                         )
-                        x_confirm = abs(predicted_x - ROTATING_X_AIM) <= confirm_tolerance
-                        x_fire = abs(predicted_x - ROTATING_X_AIM) <= fire_tolerance
                         y_ok = (
                             not self.rotating_use_y
                             or self.rotating_y_low <= predicted_y <= self.rotating_y_high
                         )
+                        x_confirm = abs(predicted_x - ROTATING_X_AIM) <= confirm_tolerance
+                        if self.use_sim_time:
+                            x_fire = abs(predicted_x - ROTATING_X_AIM) <= fire_tolerance
+                        elif (
+                            source == "fit"
+                            and observation.get("hub_y") is not None
+                            and abs(observation["hub_y"]) < 0.15 * observation.get("scale", 1.0)
+                        ):
+                            x_fire = abs(predicted_x - ROTATING_X_AIM) <= 0.006 and (
+                                abs(predicted_y) <= 0.002
+                                or (
+                                    prev_pred_y is not None
+                                    and prev_pred_y * predicted_y <= 0.0
+                                    and abs(predicted_y) <= 0.008
+                                )
+                            )
+                        else:
+                            x_fire = y_ok and (
+                                abs(predicted_x - ROTATING_X_AIM) <= 0.002
+                                or (
+                                    prev_pred_x is not None
+                                    and (prev_pred_x - ROTATING_X_AIM) * (predicted_x - ROTATING_X_AIM) <= 0.0
+                                    and abs(predicted_x - ROTATING_X_AIM) <= 0.008
+                                )
+                            )
+                        if not angle_history_ready:
+                            prev_pred_x = None
+                            prev_pred_y = None
                         if x_confirm and y_ok and angle_history_ready:
                             if stamp_ns != last_stamp:
                                 stable += 1
                                 last_stamp = stamp_ns
+                                prev_pred_x = predicted_x
+                                prev_pred_y = predicted_y
                             stable_required = (
                                 self.rotating_stable_frames if self.use_sim_time else 2
                             )
@@ -1647,7 +1693,7 @@ class ShootControlNode(Node):
                                     stable = 0
                                     last_stamp = stamp_ns
                                     self._publish_stop()
-                                    self._spin_once(0.05)
+                                    self._spin_once(0.05 if self.use_sim_time else 0.015)
                                     continue
                                 self.get_logger().info(
                                     "RESULT stage=target_aim target=rotating target_id={} status=SUCCEEDED "
@@ -1663,6 +1709,12 @@ class ShootControlNode(Node):
                                 )
                                 return True
                         else:
+                            stable = 0
+                            if stamp_ns != last_stamp:
+                                last_stamp = stamp_ns
+                                if angle_history_ready:
+                                    prev_pred_x = predicted_x
+                                    prev_pred_y = predicted_y
                             stable = 0
                             last_stamp = stamp_ns
                         if stamp_ns != last_logged_stamp:
@@ -1686,6 +1738,8 @@ class ShootControlNode(Node):
             else:
                 stable = 0
                 last_stamp = None
+                prev_pred_x = None
+                prev_pred_y = None
                 if lost_since is None:
                     lost_since = time.monotonic()
                 if time.monotonic() - lost_since >= VISION_LOST_TIMEOUT_SEC:
@@ -1697,7 +1751,7 @@ class ShootControlNode(Node):
                     )
                     return None
             self.cmd_vel_pub.publish(command)
-            self._spin_once(0.05)
+            self._spin_once(0.05 if self.use_sim_time else 0.015)
         self._publish_stop()
         if rclpy.ok():
             self.get_logger().info(
@@ -1713,6 +1767,7 @@ class ShootControlNode(Node):
         last_stamp = None
         last_logged_stamp = None
         lost_since = time.monotonic()
+        prev_predicted = None
         while rclpy.ok():
             sample = self.latest_moving_center
             command = Twist()
@@ -1728,24 +1783,33 @@ class ShootControlNode(Node):
                         if not self.use_sim_time and abs(velocity_x) > 0.8:
                             stable = 0
                             last_stamp = stamp_ns
+                            prev_predicted = None
                             self._publish_stop()
-                            self._spin_once(0.05)
+                            self._spin_once(0.015)
                             continue
                         flight_time = self._flight_time(distance)
                         lead = max(0.0, age_ns / 1e9 + flight_time + self.moving_fire_lead)
                         predicted = lateral + velocity_x * lead
                         in_confirm_window = abs(predicted - MOVING_AIM) <= MOVING_CONFIRM_TOLERANCE
-                        in_fire_window = abs(predicted - MOVING_AIM) <= MOVING_AIM_TOLERANCE
+                        if self.use_sim_time:
+                            in_fire_window = abs(predicted - MOVING_AIM) <= MOVING_AIM_TOLERANCE
+                        else:
+                            in_fire_window = abs(predicted - MOVING_AIM) <= 0.002 or (
+                                prev_predicted is not None
+                                and (prev_predicted - MOVING_AIM) * (predicted - MOVING_AIM) <= 0.0
+                                and abs(predicted - MOVING_AIM) <= 0.008
+                            )
                         if in_confirm_window:
                             if stamp_ns != last_stamp:
                                 stable += 1
                                 last_stamp = stamp_ns
+                                prev_predicted = predicted
                             if stable >= self.moving_stable_frames and in_fire_window:
                                 if not self._robot_is_stopped():
                                     stable = 0
                                     last_stamp = stamp_ns
                                     self._publish_stop()
-                                    self._spin_once(0.05)
+                                    self._spin_once(0.05 if self.use_sim_time else 0.015)
                                     continue
                                 self.get_logger().info(
                                     "RESULT stage=target_aim target=moving target_id={} status=SUCCEEDED "
@@ -1759,7 +1823,9 @@ class ShootControlNode(Node):
                                 return True
                         else:
                             stable = 0
-                            last_stamp = stamp_ns
+                            if stamp_ns != last_stamp:
+                                last_stamp = stamp_ns
+                                prev_predicted = predicted
                         if stamp_ns != last_logged_stamp:
                             self.get_logger().info(
                                 "AIM moving center_x={:.4f} vx={:.3f} predicted_x={:.4f} "
@@ -1773,9 +1839,11 @@ class ShootControlNode(Node):
                 else:
                     stable = 0
                     last_stamp = None
+                    prev_predicted = None
             else:
                 stable = 0
                 last_stamp = None
+                prev_predicted = None
             if lost_since is None and (
                 sample is None
                 or self.latest_moving_center_wall is None
@@ -1791,7 +1859,7 @@ class ShootControlNode(Node):
                 )
                 return None
             self.cmd_vel_pub.publish(command)
-            self._spin_once(0.05)
+            self._spin_once(0.05 if self.use_sim_time else 0.015)
         self._publish_stop()
         if rclpy.ok():
             self.get_logger().info(
@@ -2896,7 +2964,8 @@ class ShootControlNode(Node):
                         continue
                     self.get_logger().error("Competition aborted while centering rotating target hub")
                     return False
-                self._reset_aim_history(target_id)
+                if getattr(self, "_rotating_hub_moved", False):
+                    self._reset_aim_history(target_id)
                 aim_result = self._wait_rotating_window(target_id)
                 if aim_result is False:
                     if skip_target_shot(name, "rotating_window_timeout"):
@@ -2921,7 +2990,8 @@ class ShootControlNode(Node):
                     return False
                 blind_fire = alignment is None
                 if not blind_fire:
-                    self._reset_aim_history()
+                    if getattr(self, "_moving_station_moved", False):
+                        self._reset_aim_history()
                     aim_result = self._wait_moving_window(target_id)
                     if aim_result is False:
                         if skip_target_shot(name, "moving_window_timeout"):

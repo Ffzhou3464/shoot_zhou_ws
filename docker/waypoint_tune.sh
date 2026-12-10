@@ -174,12 +174,13 @@ while time.monotonic() < deadline:
     except Exception:
         # Fail fast when the container already exited instead of idling for
         # the full deadline with no chance of recovery.
+        # text= requires Python 3.7 but the host may still run 3.6:
+        # decode explicitly so the liveness probe itself cannot crash.
         running = subprocess.run(
             ["docker", "inspect", "-f", "{{.State.Running}}", container],
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-            text=True,
-        ).stdout.strip()
+        ).stdout.decode("utf-8", "replace").strip()
         if running != "true":
             raise SystemExit(
                 "Waypoint tuner container {} exited before the local service "

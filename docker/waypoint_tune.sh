@@ -61,8 +61,13 @@ fi
 
 container_script="$(cat <<'CONTAINER'
 set -euo pipefail
+# ROS 2 setup scripts are not nounset-safe: /opt/ros/jazzy/setup.bash line 8
+# dereferences AMENT_TRACE_SETUP_FILES unguarded and aborts under set -u.
+set +u
 source /opt/ros/jazzy/setup.bash
 source /ws/ros2_ws/install/setup.bash
+set -u
+mkdir -p /ws/real_logs
 hardware_pid=""
 nav_pid=""
 tuner_pid=""
@@ -130,6 +135,7 @@ docker_args=(
     --privileged
     -v /dev:/dev
     -v "$ROOT/real_maps:/ws/real_maps:rw"
+    -v "$ROOT/real_logs:/ws/real_logs:rw"
     -v "$ROOT/ros2_ws/src/abot_driver_ros2/launch/hardware.launch.py:/ws/ros2_ws/install/abot_driver_ros2/share/abot_driver_ros2/launch/hardware.launch.py:ro"
     -v "$ROOT/ros2_ws/src/abot_driver_ros2/launch/rplidar_ros2_template.launch.py:/ws/ros2_ws/install/abot_driver_ros2/share/abot_driver_ros2/launch/rplidar_ros2_template.launch.py:ro"
     -v "$ROOT/ros2_ws/src/abot_driver_ros2/config/driver.yaml:/ws/ros2_ws/install/abot_driver_ros2/share/abot_driver_ros2/config/driver.yaml:ro"
@@ -152,18 +158,33 @@ container_started=true
 docker logs -f "$CONTAINER_NAME" >> "$ROOT/real_logs/waypoint_tune.log" 2>&1 &
 container_log_pid=$!
 
-python3 - "$UI_PORT" <<'PY'
+python3 - "$UI_PORT" "$CONTAINER_NAME" <<'PY'
+import subprocess
 import sys
 import time
 from urllib.request import urlopen
 
 url = "http://127.0.0.1:{}/state".format(sys.argv[1])
+container = sys.argv[2]
 deadline = time.monotonic() + 180.0
 while time.monotonic() < deadline:
     try:
         with urlopen(url, timeout=0.5):
             break
     except Exception:
+        # Fail fast when the container already exited instead of idling for
+        # the full deadline with no chance of recovery.
+        running = subprocess.run(
+            ["docker", "inspect", "-f", "{{.State.Running}}", container],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).stdout.strip()
+        if running != "true":
+            raise SystemExit(
+                "Waypoint tuner container {} exited before the local service "
+                "became reachable; check real_logs/waypoint_tune.log".format(container)
+            )
         time.sleep(0.25)
 else:
     raise SystemExit("Timed out waiting for the local waypoint tuner service")

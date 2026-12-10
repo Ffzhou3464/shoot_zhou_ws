@@ -38,5 +38,8 @@ API_KEY*.py
 real_logs/
 real_maps/*
 !real_maps/.gitkeep
+!real_maps/field_map.pgm
+!real_maps/field_map.yaml
+!real_maps/real_waypoints.yaml
 .win_ui_venv/
 remote_car.json

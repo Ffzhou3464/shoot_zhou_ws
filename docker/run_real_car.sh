@@ -84,6 +84,116 @@ host_audio_pid=""
 stop_timeout=10
 mkdir -p "$ROOT/real_maps" "$ROOT/real_logs"
 
+write_desktop_run_summary() {
+    local desktop_dir="" candidate_dir
+    for candidate_dir in "$HOME/Desktop" "$HOME/桌面"; do
+        if [[ -d "$candidate_dir" ]]; then
+            desktop_dir="$candidate_dir"
+            break
+        fi
+    done
+    [[ -n "$desktop_dir" ]] || return 0
+
+    local target_file="$desktop_dir/Abot最近一次运行日志.txt"
+    local tmp_file
+    tmp_file="$(mktemp "$desktop_dir/.Abot_last_run_log.XXXXXX" 2>/dev/null)" || return 0
+
+    local repo_head="unknown"
+    repo_head="$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+
+    {
+        echo "========================================"
+        echo "[1. 运行概览与生效参数]"
+        echo "========================================"
+        echo "生成时间: $(date '+%Y-%m-%d %H:%M:%S %z')"
+        echo "运行模式: ${action:-}"
+        echo "退出码: ${status:-0}"
+        echo "仓库版本: $repo_head"
+        echo "shoot_config.yaml: ${shoot_config:-未使用}"
+        echo "nav2_params_real.yaml: ${nav2_params_file:-}"
+        echo "ENABLE_RVIZ: ${ENABLE_RVIZ:-0}"
+        echo "ENABLE_RVIZ_CAMERA: ${ENABLE_RVIZ_CAMERA:-0}"
+        echo "LIDAR_PORT: ${LIDAR_PORT:-}"
+        echo "VIDEO_DEVICE: ${VIDEO_DEVICE:-/dev/video0}"
+        echo ""
+        echo "========================================"
+        echo "[2. 当前点位 real_waypoints.yaml]"
+        echo "========================================"
+        if [[ -s "$ROOT/real_maps/real_waypoints.yaml" ]]; then
+            cat "$ROOT/real_maps/real_waypoints.yaml"
+        else
+            echo "(空或不存在)"
+        fi
+        echo ""
+        echo "========================================"
+        echo "[3. 当前导航参数核心摘要]"
+        echo "========================================"
+        if [[ -n "${nav2_params_file:-}" && -s "$nav2_params_file" ]]; then
+            grep -nE 'inflation_radius|cost_scaling_factor|xy_goal_tolerance|yaw_goal_tolerance|vx_max|vx_min|vy_max|wz_max|time_before_collision|min_points|controller_frequency|time_steps|batch_size' "$nav2_params_file" || true
+        else
+            echo "(空或不存在)"
+        fi
+        echo ""
+        echo "========================================"
+        echo "[4. 控制与成绩日志 control.log]"
+        echo "========================================"
+        if [[ -s "$ROOT/real_logs/control.log" ]]; then
+            cat "$ROOT/real_logs/control.log"
+        else
+            echo "(空或不存在)"
+        fi
+        echo ""
+        echo "========================================"
+        echo "[5. 视觉与识别日志 vision.log (末尾 150 行)]"
+        echo "========================================"
+        if [[ -s "$ROOT/real_logs/vision.log" ]]; then
+            tail -n 150 "$ROOT/real_logs/vision.log"
+        else
+            echo "(空或不存在)"
+        fi
+        echo ""
+        echo "========================================"
+        echo "[6. 导航与雷达日志 nav.log (末尾 250 行)]"
+        echo "========================================"
+        if [[ -s "$ROOT/real_logs/nav.log" ]]; then
+            tail -n 250 "$ROOT/real_logs/nav.log"
+        else
+            echo "(空或不存在)"
+        fi
+        echo ""
+        echo "========================================"
+        echo "[7. 底盘与硬件日志 hardware.log (末尾 120 行)]"
+        echo "========================================"
+        if [[ -s "$ROOT/real_logs/hardware.log" ]]; then
+            tail -n 120 "$ROOT/real_logs/hardware.log"
+        else
+            echo "(空或不存在)"
+        fi
+        echo ""
+        echo "========================================"
+        echo "[8. RViz 与叠加日志 rviz.log / overlay.log (各末尾 50 行)]"
+        echo "========================================"
+        echo "--- rviz.log ---"
+        if [[ -s "$ROOT/real_logs/rviz.log" ]]; then
+            tail -n 50 "$ROOT/real_logs/rviz.log"
+        else
+            echo "(空或不存在)"
+        fi
+        echo "--- overlay.log ---"
+        if [[ -s "$ROOT/real_logs/overlay.log" ]]; then
+            tail -n 50 "$ROOT/real_logs/overlay.log"
+        else
+            echo "(空或不存在)"
+        fi
+    } > "$tmp_file" 2>/dev/null
+
+    if mv -f "$tmp_file" "$target_file" 2>/dev/null; then
+        echo "已更新桌面运行日志: $target_file"
+    else
+        rm -f -- "$tmp_file" 2>/dev/null || true
+    fi
+}
+
 cleanup_host_outputs() {
     status=$?
     trap - EXIT
@@ -106,6 +216,13 @@ cleanup_host_outputs() {
             echo "Could not restore host ownership on real_maps/real_logs." >&2
         fi
     fi
+    case "${action:-}" in
+        start|slam|nav|lidar|control)
+            if [[ "$container_run_attempted" == true ]]; then
+                write_desktop_run_summary || true
+            fi
+            ;;
+    esac
     exit "$status"
 }
 trap cleanup_host_outputs EXIT

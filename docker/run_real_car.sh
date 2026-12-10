@@ -1033,6 +1033,7 @@ if [[ "${SHOOT_MOUNT_SRC:-1}" != 0 ]]; then
     echo "Using Nav2 params: $nav2_params_file"
     host_paths=(
         "$nav2_params_file"
+        "$ROOT/ros2_ws/src/shoot_bringup/config/nav_through_poses_real.xml"
         "$ROOT/ros2_ws/src/shoot_bringup/config/real_waypoints.yaml"
         "$ROOT/ros2_ws/src/shoot_bringup/config/slam_toolbox.yaml"
         "$ROOT/ros2_ws/src/shoot_bringup/config/real_car.rviz"
@@ -1057,6 +1058,7 @@ if [[ "${SHOOT_MOUNT_SRC:-1}" != 0 ]]; then
     )
     container_paths=(
         "/ws/ros2_ws/install/shoot_bringup/share/shoot_bringup/config/nav2_params_real.yaml"
+        "/ws/ros2_ws/install/shoot_bringup/share/shoot_bringup/config/nav_through_poses_real.xml"
         "/ws/ros2_ws/install/shoot_bringup/share/shoot_bringup/config/real_waypoints.yaml"
         "/ws/ros2_ws/install/shoot_bringup/share/shoot_bringup/config/slam_toolbox.yaml"
         "/ws/ros2_ws/install/shoot_bringup/share/shoot_bringup/config/real_car.rviz"

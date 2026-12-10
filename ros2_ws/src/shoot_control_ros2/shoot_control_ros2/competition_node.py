@@ -2804,18 +2804,19 @@ class ShootControlNode(Node):
                 exit_x,
                 station_y_val,
                 station_yaw_deg,
-                position_tolerance=0.025,
-                yaw_tolerance_deg=2.0,
+                position_tolerance=0.05,
+                yaw_tolerance_deg=4.0,
                 timeout_sec=6.0,
-                settle=True,
-                max_linear_speed=0.35,
+                settle=False,
+                max_linear_speed=0.40,
             ):
                 self.get_logger().warning(
                     "Post-shot pullout failed for {}; stopping before Nav2 continues".format(
                         station_name
                     )
                 )
-                self._publish_stop()
+            self._publish_stop()
+            self._sleep_sim_time(0.15, "pullout_brake")
 
         def skip_target_shot(target_name, reason):
             if self.use_sim_time or not rclpy.ok():

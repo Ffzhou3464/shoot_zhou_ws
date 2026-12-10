@@ -84,6 +84,23 @@ def _validated_waypoint_payload(payload):
     return result
 
 
+def _target_route_via(route_via, old_corridor_x, new_corridor_x, rotating_y, rotating_yaw, moving_y, moving_yaw):
+    corridor_delta = new_corridor_x - old_corridor_x
+
+    def target_x(name):
+        points = route_via.get(name)
+        if isinstance(points, list) and points and isinstance(points[-1], (list, tuple)) and points[-1]:
+            old_x = float(points[-1][0])
+        else:
+            old_x = old_corridor_x
+        return old_x + corridor_delta
+
+    return {
+        "ring_to_rotating": [[target_x("ring_to_rotating"), rotating_y, rotating_yaw]],
+        "rotating_to_moving": [[target_x("rotating_to_moving"), moving_y, moving_yaw]],
+    }
+
+
 def _save_waypoints(path, values):
     import yaml
 
@@ -96,21 +113,17 @@ def _save_waypoints(path, values):
     if not isinstance(route_via, dict):
         raise ValueError("Existing waypoint YAML has no route_via mapping")
 
+    old_corridor_x = _finite_number(waypoints.get("corridor_x", values["corridor_x"]), "corridor_x")
+    updated_route_via = _target_route_via(
+        route_via, old_corridor_x, values["corridor_x"],
+        values["rotating"][1], values["rotating"][2],
+        values["moving"][1], values["moving"][2],
+    )
     for name in WAYPOINT_NAMES:
         waypoints[name] = values[name]
     corridor_x = values["corridor_x"]
     waypoints["corridor_x"] = corridor_x
-    ring_y = values["ring"][1]
-    rotating_y, rotating_yaw = values["rotating"][1], values["rotating"][2]
-    moving_y, moving_yaw = values["moving"][1], values["moving"][2]
-    route_via["ring_to_rotating"] = [
-        [corridor_x, ring_y, rotating_yaw],
-        [corridor_x, rotating_y, rotating_yaw],
-    ]
-    route_via["rotating_to_moving"] = [
-        [corridor_x, rotating_y, moving_yaw],
-        [corridor_x, moving_y, moving_yaw],
-    ]
+    route_via.update(updated_route_via)
 
     backup_path = path.with_name(path.name + ".bak")
     shutil.copy2(path, backup_path)
@@ -238,18 +251,16 @@ def run_ros_node(port, map_yaml, waypoints_yaml):
             with self.save_lock:
                 backup_path = _save_waypoints(self.waypoints_path, values)
                 with self.state_lock:
+                    route_via = self.waypoints["route_via"]
+                    updated_route_via = _target_route_via(
+                        route_via, self.waypoints["corridor_x"], values["corridor_x"],
+                        values["rotating"][1], values["rotating"][2],
+                        values["moving"][1], values["moving"][2],
+                    )
                     for name in WAYPOINT_NAMES:
                         self.waypoints[name] = values[name]
                     self.waypoints["corridor_x"] = values["corridor_x"]
-                    route_via = self.waypoints["route_via"]
-                    route_via["ring_to_rotating"] = [
-                        [values["corridor_x"], values["ring"][1], values["rotating"][2]],
-                        [values["corridor_x"], values["rotating"][1], values["rotating"][2]],
-                    ]
-                    route_via["rotating_to_moving"] = [
-                        [values["corridor_x"], values["rotating"][1], values["moving"][2]],
-                        [values["corridor_x"], values["moving"][1], values["moving"][2]],
-                    ]
+                    route_via.update(updated_route_via)
                     saved_waypoints = copy.deepcopy(self.waypoints)
             return backup_path, saved_waypoints
 
@@ -870,20 +881,16 @@ def run_host_ui(port, map_yaml):
             waypoints = dict(self.state["waypoints"])
             for name in WAYPOINT_NAMES:
                 waypoints[name] = [spin.get_value() for spin in self.fields[name]]
+            old_corridor_x = _finite_number(waypoints.get("corridor_x"), "corridor_x")
             corridor_x = self.corridor_spin.get_value()
             waypoints["corridor_x"] = corridor_x
             route_via = dict(waypoints.get("route_via", {}))
-            ring = waypoints["ring"]
             rotating = waypoints["rotating"]
             moving = waypoints["moving"]
-            route_via["ring_to_rotating"] = [
-                [corridor_x, ring[1], rotating[2]],
-                [corridor_x, rotating[1], rotating[2]],
-            ]
-            route_via["rotating_to_moving"] = [
-                [corridor_x, rotating[1], moving[2]],
-                [corridor_x, moving[1], moving[2]],
-            ]
+            route_via.update(_target_route_via(
+                route_via, old_corridor_x, corridor_x,
+                rotating[1], rotating[2], moving[1], moving[2],
+            ))
             waypoints["route_via"] = route_via
             return waypoints
 

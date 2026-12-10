@@ -496,7 +496,7 @@ def generate(map_yaml):
         if baffle is None:
             continue
         baffle_front_u = baffle[3]
-        baffle_tail_u = max(baffle_front_u - 1.20, corridor_u + 0.35)
+        baffle_tail_u = max(min(baffle_front_u - 1.20, baffle[2] - 0.06), corridor_u + 0.32)
         if baffle_tail_u >= baffle_front_u - 0.10:
             print(
                 f"警告: 挡板 {idx} 过短或紧贴走廊 (tail_u={baffle_tail_u:.2f}, front_u={baffle_front_u:.2f})，跳过生成该条 virtual_baffles"
@@ -574,11 +574,9 @@ def generate(map_yaml):
             _nearest_sdf_safe_point((corridor_u, escape_v), route_clearance_local, resolution)
         ],
         "ring_to_rotating": [
-            _nearest_sdf_safe_point((corridor_u, ring_local[1]), route_clearance_local, resolution),
             _nearest_sdf_safe_point((corridor_u, rotating_local[1]), route_clearance_local, resolution),
         ],
         "rotating_to_moving": [
-            _nearest_sdf_safe_point((corridor_u, rotating_local[1]), route_clearance_local, resolution),
             _nearest_sdf_safe_point((corridor_u, moving_local[1]), route_clearance_local, resolution),
         ],
     }

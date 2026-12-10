@@ -487,7 +487,11 @@ def run_host_ui(port, map_yaml):
             self.add(root)
             self.canvas = Gtk.DrawingArea()
             self.canvas.set_size_request(600, 500)
+            # 允许画布持有焦点并接收点击：点地图即可把焦点从右侧 SpinButton 抢回来
+            self.canvas.set_can_focus(True)
+            self.canvas.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
             self.canvas.connect("draw", self._draw_map)
+            self.canvas.connect("button-press-event", self._canvas_press)
             root.pack_start(self.canvas, True, True, 0)
 
             panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=7)
@@ -567,12 +571,19 @@ def run_host_ui(port, map_yaml):
             )
             for title, col, row, key in buttons:
                 button = Gtk.Button(label=title)
-                button_key = "button:" + key
-                button.add_events(
-                    Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK
-                )
-                button.connect("button-press-event", self._button_press, button_key)
-                button.connect("button-release-event", self._button_release, button_key)
+                if key == "stop":
+                    # 网格中央“停止”按钮是真急停：按下立即清空按键状态并发送 /stop，
+                    # 再兜底绑定 clicked，覆盖键盘激活等未触发 button-press 的路径
+                    button.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
+                    button.connect("button-press-event", self._button_press, "button:stop")
+                    button.connect("clicked", self._stop)
+                else:
+                    button_key = "button:" + key
+                    button.add_events(
+                        Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK
+                    )
+                    button.connect("button-press-event", self._button_press, button_key)
+                    button.connect("button-release-event", self._button_release, button_key)
                 drive_grid.attach(button, col, row, 1, 1)
 
             stop = Gtk.Button(label="空格 / 立即停止")
@@ -651,12 +662,20 @@ def run_host_ui(port, map_yaml):
                 self.status.set_text("停止请求未送达；节点心跳超时会归零")
 
         def _button_press(self, _widget, _event, key):
+            if key == "button:stop":
+                self._stop()
+                return True
             self.pressed_buttons.add(key)
             return True
 
         def _button_release(self, _widget, _event, key):
             self.pressed_buttons.discard(key)
             return True
+
+        def _canvas_press(self, _widget, _event):
+            # 点击左侧地图即夺回键盘焦点，立刻恢复 W/A/S/D 控车
+            self.canvas.grab_focus()
+            return False
 
         def _focus_out(self, *_args):
             self._stop()
@@ -667,12 +686,15 @@ def run_host_ui(port, map_yaml):
             return isinstance(focus, (Gtk.Entry, Gtk.SpinButton))
 
         def _key_press(self, _widget, event):
+            # keyval_name 对死键/无符号键可能返回 None，统一降级为空串防御
+            key = (Gdk.keyval_name(event.keyval) or "").lower()
+            # 空格 / Esc 全局急停：即使焦点在 SpinButton 内也立即停车并夺回焦点
+            if key in ("space", "spacebar", "escape"):
+                self._stop()
+                self.canvas.grab_focus()
+                return True
             if self._focused_editor():
                 return False
-            key = Gdk.keyval_name(event.keyval).lower()
-            if key in ("space", "spacebar"):
-                self._stop()
-                return True
             if key in ("w", "s", "a", "d", "q", "e"):
                 self.pressed_keys.add(key)
                 self.shift_pressed = bool(event.state & Gdk.ModifierType.SHIFT_MASK)
@@ -680,7 +702,7 @@ def run_host_ui(port, map_yaml):
             return False
 
         def _key_release(self, _widget, event):
-            key = Gdk.keyval_name(event.keyval).lower()
+            key = (Gdk.keyval_name(event.keyval) or "").lower()
             self.pressed_keys.discard(key)
             self.shift_pressed = bool(event.state & Gdk.ModifierType.SHIFT_MASK)
             return key in ("w", "s", "a", "d", "q", "e")

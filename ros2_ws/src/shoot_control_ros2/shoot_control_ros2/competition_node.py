@@ -1521,12 +1521,11 @@ class ShootControlNode(Node):
 
     def _wait_rotating_window(self, target_id):
         started = self.get_clock().now()
-        deadline = time.monotonic() + self.vision_timeout_sec
         stable = 0
         last_stamp = None
         last_logged_stamp = None
-        lost_since = self.latest_rotating_codes_wall or time.monotonic()
-        while rclpy.ok() and time.monotonic() < deadline:
+        lost_since = time.monotonic()
+        while rclpy.ok():
             observation = self._rotating_observation(target_id)
             command = Twist()
             if observation is not None:
@@ -1655,9 +1654,14 @@ class ShootControlNode(Node):
                 stable = 0
                 last_stamp = None
                 if lost_since is None:
-                    lost_since = self.latest_rotating_codes_wall or time.monotonic()
+                    lost_since = time.monotonic()
                 if time.monotonic() - lost_since >= VISION_LOST_TIMEOUT_SEC:
                     self._publish_stop()
+                    self.get_logger().info(
+                        "RESULT stage=target_aim target=rotating target_id={} status=VISION_LOST sim_sec={:.3f}".format(
+                            target_id, self._elapsed_sim(started)
+                        )
+                    )
                     return None
             self.cmd_vel_pub.publish(command)
             self._spin_once(0.05)
@@ -1672,12 +1676,11 @@ class ShootControlNode(Node):
         return False
     def _wait_moving_window(self, target_id):
         started = self.get_clock().now()
-        deadline = time.monotonic() + self.vision_timeout_sec
         stable = 0
         last_stamp = None
         last_logged_stamp = None
-        lost_since = self.latest_moving_center_wall or time.monotonic()
-        while rclpy.ok() and time.monotonic() < deadline:
+        lost_since = time.monotonic()
+        while rclpy.ok():
             sample = self.latest_moving_center
             command = Twist()
             if sample is not None:
@@ -1745,9 +1748,14 @@ class ShootControlNode(Node):
                 or self.latest_moving_center_wall is None
                 or time.monotonic() - self.latest_moving_center_wall > 0.5
             ):
-                lost_since = self.latest_moving_center_wall or time.monotonic()
+                lost_since = time.monotonic()
             if lost_since is not None and time.monotonic() - lost_since >= VISION_LOST_TIMEOUT_SEC:
                 self._publish_stop()
+                self.get_logger().info(
+                    "RESULT stage=target_aim target=moving target_id={} status=VISION_LOST sim_sec={:.3f}".format(
+                        target_id, self._elapsed_sim(started)
+                    )
+                )
                 return None
             self.cmd_vel_pub.publish(command)
             self._spin_once(0.05)
@@ -2695,11 +2703,11 @@ class ShootControlNode(Node):
                 exit_x,
                 station_y_val,
                 station_yaw_deg,
-                position_tolerance=0.06,
-                yaw_tolerance_deg=5.0,
+                position_tolerance=0.025,
+                yaw_tolerance_deg=2.0,
                 timeout_sec=6.0,
-                settle=False,
-                max_linear_speed=0.45,
+                settle=True,
+                max_linear_speed=0.35,
             ):
                 self.get_logger().warning(
                     "Post-shot pullout failed for {}; stopping before Nav2 continues".format(

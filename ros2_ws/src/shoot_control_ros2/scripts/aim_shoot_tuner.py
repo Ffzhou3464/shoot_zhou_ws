@@ -139,6 +139,12 @@ def run_ros_node(port):
 
             self.markers = {}
             self.detections_wall = 0.0
+            self.detections_stamp_ns = 0
+            self.dirty = False
+            self.prev_pred_x = None
+            self.prev_pred_y = None
+            self.last_pred_y = 0.0
+            self.last_rotating_fit = None
             self.marker_velocities = {}
             self.marker_history = {}
             self.rotating_angle_history = deque(maxlen=40)
@@ -339,6 +345,11 @@ def run_ros_node(port):
 
         def _detections_cb(self, message):
             now = time.monotonic()
+            stamp = getattr(message.header, "stamp", None)
+            if stamp is not None:
+                self.detections_stamp_ns = int(stamp.sec) * 1_000_000_000 + int(stamp.nanosec)
+            else:
+                self.detections_stamp_ns = 0
             current = {}
             velocities = {}
             for marker in message.markers:
@@ -353,15 +364,22 @@ def run_ros_node(port):
                     history = deque(maxlen=20)
                     self.marker_history[target_id] = history
                 history.append((now, pose[0], pose[1], pose[2]))
-                slopes_x = []
-                slopes_y = []
-                samples = list(history)
+                pref_x, pref_y = [], []
+                fall_x, fall_y = [], []
+                samples = list(history)[-12:]
                 for index, first in enumerate(samples):
                     for second in samples[index + 1:]:
                         dt = second[0] - first[0]
-                        if 0.08 <= dt <= 0.60:
-                            slopes_x.append((second[1] - first[1]) / dt)
-                            slopes_y.append((second[2] - first[2]) / dt)
+                        if dt > 1e-6:
+                            sx = (second[1] - first[1]) / dt
+                            sy = (second[2] - first[2]) / dt
+                            fall_x.append(sx)
+                            fall_y.append(sy)
+                            if 0.08 <= dt <= 0.80:
+                                pref_x.append(sx)
+                                pref_y.append(sy)
+                slopes_x = pref_x if pref_x else fall_x
+                slopes_y = pref_y if pref_y else fall_y
                 velocities[target_id] = (
                     median(slopes_x) if slopes_x else 0.0,
                     median(slopes_y) if slopes_y else 0.0,
@@ -682,7 +700,10 @@ def run_ros_node(port):
             if pose is None:
                 return None
             dx, dy, distance, source = pose
-            age = max(0.0, min(0.15, time.monotonic() - self.detections_wall))
+            if self.detections_stamp_ns > 0:
+                age = max(0.0, min(0.50, (self.get_clock().now().nanoseconds - self.detections_stamp_ns) / 1e9))
+            else:
+                age = max(0.0, min(0.15, time.monotonic() - self.detections_wall))
             rotating = (
                 self._infer_rotating_target(self.target_id)
                 if self.kind == "rotating" else None
@@ -746,6 +767,8 @@ def run_ros_node(port):
                     predicted_pose=predicted_pose,
                     ready=ready,
                 )
+            self.last_pred_y = pred_y
+            self.last_rotating_fit = rotating
             return dx, dy, distance, vx, pred_x, height_ok, ready, source
 
         def _fire_once(self):
@@ -774,6 +797,8 @@ def run_ros_node(port):
             self.auto_phase = ""
             self.auto_settled_since = None
             self.auto_ready_count = 0
+            self.prev_pred_x = None
+            self.prev_pred_y = None
 
         def _begin_auto(self, mode):
             self._clear_auto()
@@ -833,6 +858,7 @@ def run_ros_node(port):
                             cur_u + self.fx * pose[0] / pose[2],
                             cur_v + self.fy * pose[1] / pose[2],
                         )
+                        self.dirty = True
                 elif op == "adjust" and len(fields) == 3:
                     dx_cm, dy_cm = float(fields[1]), float(fields[2])
                     distance = self._current_metrics()
@@ -842,33 +868,42 @@ def run_ros_node(port):
                         cur_u + self.fx * dx_cm / 100.0 / max(0.1, z),
                         cur_v + self.fy * dy_cm / 100.0 / max(0.1, z),
                     )
+                    self.dirty = True
                 elif op == "reset":
                     self._set_active_aim(self.cx, self.cy)
+                    self.dirty = True
                 elif op == "lead" and len(fields) == 3:
                     delta = float(fields[2])
                     if fields[1] == "rotating":
                         self.rotating_lead = max(-150.0, min(500.0, self.rotating_lead + delta))
+                        self.dirty = True
                     elif fields[1] == "moving":
                         self.moving_lead = max(-150.0, min(500.0, self.moving_lead + delta))
+                        self.dirty = True
                 elif op == "window" and len(fields) == 3:
                     name, value = fields[1], float(fields[2])
                     if name == "low" and value < self.rotating_y_high:
                         self.rotating_y_low = value
+                        self.dirty = True
                     elif name == "high" and value > self.rotating_y_low:
                         self.rotating_y_high = value
+                        self.dirty = True
                 elif op == "tolerance" and len(fields) == 2:
                     self.lateral_tolerance = max(0.002, min(0.05, self.lateral_tolerance + float(fields[1])))
+                    self.dirty = True
                 elif op == "distance" and len(fields) == 2:
                     value = float(fields[1])
                     if value <= 0.1 or not math.isfinite(value):
                         raise ValueError("fixed target distance must be greater than 0.1 m")
                     self.distance = value
                     self._set_detector_parameters(fixed_target_distance=value)
+                    self.dirty = True
                 elif op == "pulse" and len(fields) == 2:
                     updated = max(40, min(500, self.pulse_ms + int(fields[1])))
                     if updated != self.pulse_ms:
                         self.pulse_ms = updated
                         self._restart_shooter()
+                        self.dirty = True
                 elif op == "save":
                     self._save_car_env()
             except (ValueError, OSError) as exc:
@@ -941,6 +976,7 @@ def run_ros_node(port):
                     updated_lines.append(assignment)
                 lines = updated_lines
             path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            self.dirty = False
             os.environ.update(updates)
             self.status_text = "已保存 car_env.sh：{} aim=({:.0f},{:.0f}) z={:.2f}m rot={:.0f}ms move={:.0f}ms pulse={}ms".format(
                 self.kind,
@@ -1005,31 +1041,78 @@ def run_ros_node(port):
                 elif self.auto_phase == "waiting_window":
                     self._publish_stop()
                     stopped = self.odom_speed <= 0.015 and self.odom_wz <= 0.025
-                    target_ready = metrics is not None and metrics[6]
                     if self.kind == "rotating":
                         history = self.rotating_angle_history
                         history_ready = (
-                            len(history) >= 8
-                            and history[-1][0] - history[0][0] >= 0.20
+                            len(history) >= 5
+                            and history[-1][0] - history[0][0] >= 0.12
                         )
-                        target_ready = target_ready and metrics[7] == "hub" and history_ready
+                        if stopped and metrics is not None and metrics[7] == "hub" and history_ready:
+                            pred_x = metrics[4]
+                            pred_y = self.last_pred_y
+                            rot = self.last_rotating_fit
+                            side_crossing = (
+                                rot is not None
+                                and rot.get("hub") is not None
+                                and abs(rot["hub"][1]) < 0.15 * rot.get("scale", 1.0)
+                            )
+                            if side_crossing:
+                                fire_hit = abs(pred_x) <= 0.006 and (
+                                    abs(pred_y) <= 0.002
+                                    or (
+                                        self.prev_pred_y is not None
+                                        and self.prev_pred_y * pred_y <= 0.0
+                                        and abs(pred_y) <= 0.008
+                                    )
+                                )
+                            else:
+                                fire_hit = abs(pred_y) <= 0.015 and (
+                                    abs(pred_x) <= 0.002
+                                    or (
+                                        self.prev_pred_x is not None
+                                        and self.prev_pred_x * pred_x <= 0.0
+                                        and abs(pred_x) <= 0.008
+                                    )
+                                )
+                            if fire_hit and self._fire_once():
+                                self._clear_auto()
+                            else:
+                                self.prev_pred_x = pred_x
+                                self.prev_pred_y = pred_y
+                        else:
+                            self.prev_pred_x = None
+                            self.prev_pred_y = None
                     elif self.kind == "moving":
                         history = self.marker_history.get(self.target_id, ())
                         history_ready = (
                             len(history) >= 6
                             and history[-1][0] - history[0][0] >= 0.20
                         )
-                        target_ready = target_ready and history_ready
-                    if stopped and target_ready:
-                        if self.auto_settled_since is None:
-                            self.auto_settled_since = now
-                        self.auto_ready_count += 1
-                        if now - self.auto_settled_since >= 0.20 and self.auto_ready_count >= 2:
-                            if self._fire_once():
+                        if stopped and metrics is not None and history_ready:
+                            pred_x = metrics[4]
+                            fire_hit = abs(pred_x) <= 0.003 or (
+                                self.prev_pred_x is not None
+                                and self.prev_pred_x * pred_x <= 0.0
+                                and abs(pred_x) <= 0.008
+                            )
+                            if fire_hit and self._fire_once():
                                 self._clear_auto()
+                            else:
+                                self.prev_pred_x = pred_x
+                        else:
+                            self.prev_pred_x = None
                     else:
-                        self.auto_settled_since = None
-                        self.auto_ready_count = 0
+                        target_ready = metrics is not None and metrics[6]
+                        if stopped and target_ready:
+                            if self.auto_settled_since is None:
+                                self.auto_settled_since = now
+                            self.auto_ready_count += 1
+                            if now - self.auto_settled_since >= 0.20 and self.auto_ready_count >= 2:
+                                if self._fire_once():
+                                    self._clear_auto()
+                        else:
+                            self.auto_settled_since = None
+                            self.auto_ready_count = 0
                     if metrics is None or (
                         self.kind == "rotating" and metrics[7] != "hub"
                     ):
@@ -1113,6 +1196,7 @@ def run_ros_node(port):
                 "{:.3f}".format(self.distance), display_source,
                 "{:+.4f}".format(fit_status["omega"]) if fit_status else "0.0000",
                 "{:.4f}".format(fit_status["scale"]) if fit_status else "1.0000",
+                "1" if self.dirty else "0",
             )
             now = time.monotonic()
             if now - self.last_state_sent_wall >= 0.05:
@@ -1341,7 +1425,8 @@ def run_host_ui(port):
             self._build_calibration_card(right)
             self._build_parameter_card(right)
 
-            save = self._button("保存参数到 car_env.sh", lambda _b: self._send("save"), "shoot")
+            self.save_button = self._button("保存参数到 car_env.sh", lambda _b: self._send("save"), "shoot")
+            save = self.save_button
             root.pack_end(save, False, False, 0)
             self.status = Gtk.Label(label="正在启动并连接后台服务…")
             self.status.set_ellipsize(Pango.EllipsizeMode.END)
@@ -1673,10 +1758,19 @@ def run_host_ui(port):
                 self._syncing_controls = False
             self.tolerance.set_text("{} m".format(fields[22]))
             self.pulse.set_text("{} ms".format(fields[23]))
+            dirty_flag = fields[28] if len(fields) > 28 else "0"
+            self.dirty_state = dirty_flag == "1"
+            if self.dirty_state:
+                self.save_button.set_label("* 有未保存修改 — 点击保存到 car_env.sh")
+            else:
+                self.save_button.set_label("保存参数到 car_env.sh")
 
         def _close(self, *_args):
             try:
                 if self.sock is not None:
+                    if getattr(self, "dirty_state", False):
+                        self._send("save")
+                        time.sleep(0.25)
                     self._send("stop")
                     self.sock.close()
                     self.sock = None

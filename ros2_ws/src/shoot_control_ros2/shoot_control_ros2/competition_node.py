@@ -3037,19 +3037,27 @@ class ShootControlNode(Node):
                 "end_translation", [tuple(finish_goal)]
             )
         elif not self.use_sim_time:
-            if "moving_to_finish" in self.route_via:
-                finish_nav2_poses = [
-                    *self.route_via["moving_to_finish"], tuple(finish_goal)
-                ]
+            via_poses = list(self.route_via.get("moving_to_finish") or [])
+            approach_origin = (
+                via_poses[-1]
+                if via_poses
+                else tuple(self.real_waypoints["moving"])
+            )
+            dx = float(approach_origin[0]) - float(finish_goal[0])
+            dy = float(approach_origin[1]) - float(finish_goal[1])
+            dist = math.hypot(dx, dy)
+            if dist > 0.30:
+                finish_stage_goal = (
+                    float(finish_goal[0]) + 0.28 * dx / dist,
+                    float(finish_goal[1]) + 0.28 * dy / dist,
+                    float(finish_goal[2]),
+                )
             else:
-                corridor_x = float(self.real_waypoints["corridor_x"])
-                finish_nav2_poses = [
-                    (corridor_x, prev_y, finish_goal[2]),
-                    tuple(finish_goal),
-                ]
+                finish_stage_goal = tuple(finish_goal)
+            finish_nav2_poses = [*via_poses, finish_stage_goal]
             end_arrived = self._navigate_route(
                 "end_translation",
-                [tuple(finish_goal)],
+                [finish_stage_goal],
                 nav2_poses=finish_nav2_poses,
             )
         else:
@@ -3059,7 +3067,12 @@ class ShootControlNode(Node):
             self._publish_stop()
             return False
         finish_pose = (1.60, 1.64, -90.0) if self.use_sim_time else tuple(self.real_waypoints["finish"])
-        if not self._trim_pose("finish", *finish_pose):
+        if not self._trim_pose(
+            "finish",
+            *finish_pose,
+            timeout_sec=None if self.use_sim_time else 6.0,
+            max_linear_speed=None if self.use_sim_time else 0.35,
+        ):
             if self.use_sim_time:
                 self.get_logger().error("Competition aborted: final vehicle projection is outside the finish tolerance")
                 self._publish_stop()

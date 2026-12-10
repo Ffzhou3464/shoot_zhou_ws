@@ -227,7 +227,7 @@ local_costmap:
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
         cost_scaling_factor: 10.0         # 障碍物代价值衰减陡度（调大衰减更陡、仅贴近障碍时高代价；调小缓冲梯度更平缓；推荐 5.0~12.0）
-        inflation_radius: 0.10            # 膨胀半径 m（当前 0.10 取消外圈软缓冲以利窄通道通行；若拐弯蹭隔板可回调至 0.18~0.28）
+        inflation_radius: 0.28            # 膨胀半径 m（略大于车体外接圆半径 0.276 m，为过弯留出隔板缓冲；若窄道卡顿可回调至 0.18~0.25）
       obstacle_layer:
         plugin: "nav2_costmap_2d::ObstacleLayer"
         enabled: True
@@ -294,7 +294,7 @@ global_costmap:
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
         cost_scaling_factor: 10.0         # 障碍物代价值衰减陡度（调大衰减更陡、路径更敢贴近墙边；调小更靠通道中央；推荐 5.0~12.0）
-        inflation_radius: 0.10            # 膨胀半径 m（当前 0.10 取消外圈软缓冲以利窄通道通行；若拐弯蹭隔板可回调至 0.18~0.28）
+        inflation_radius: 0.28            # 膨胀半径 m（略大于车体外接圆半径 0.276 m，为过弯留出隔板缓冲；若窄道卡顿可回调至 0.18~0.25）
       always_send_full_costmap: False
 
 # The yaml_filename does not need to be specified since it going to be set by defaults in launch.

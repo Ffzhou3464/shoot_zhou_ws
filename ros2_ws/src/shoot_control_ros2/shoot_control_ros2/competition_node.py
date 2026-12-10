@@ -2871,10 +2871,7 @@ class ShootControlNode(Node):
             if not self._post_shot_dwell():
                 return False
             if not self.use_sim_time and name in ("ring", "rotating"):
-                exit_x = max(
-                    float(self.real_waypoints["corridor_x"]) + 0.25,
-                    x - 0.55,
-                )
+                exit_x = float(self.real_waypoints["corridor_x"])
                 if not self._trim_pose(
                     "{}_exit".format(name),
                     exit_x,
@@ -2882,7 +2879,7 @@ class ShootControlNode(Node):
                     yaw_deg,
                     position_tolerance=0.06,
                     yaw_tolerance_deg=5.0,
-                    timeout_sec=4.0,
+                    timeout_sec=6.0,
                 ):
                     self.get_logger().warning(
                         "Post-shot pullout failed for {}; stopping before Nav2 continues".format(name)

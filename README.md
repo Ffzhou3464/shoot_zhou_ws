@@ -10,7 +10,7 @@
 
 ## 实车命令行部署
 
-实车部署使用 `docker/run_real_car.sh` 热挂载选定的 ROS 2 源码、launch 与 YAML，无需因这些文件改动重建镜像。UVC 相机默认 640×480 MJPG/60 Hz、旋转 180°，sharpness/contrast 为 3/32，Soft AE 目标亮度为 110、曝光上限 140；目标码默认 5 cm `alvar_5x5`，固定相机靶距 1.35 m。实车完整流程默认使用 Nav2+MPPI，`fast_omni_executor:=false`。`docker/aim_shoot_tune.sh` 启动车端 ROS 2 调参节点和宿主机原生 GTK 3 瞄准界面，界面逻辑位于 `aim_shoot_tuner.py`。实车开关见 `docker/shoot_config.yaml`，也可复制到车端桌面 `~/Desktop/shoot_config.yaml`，控制 `enable_rviz`、`enable_rviz_camera`、`camera_debug_fps`、`camera_soft_ae`、`camera_rotate_180`、`doubao_disable_thinking`。具体环境变量、雷达/音频接入和现场验收步骤见[实车部署文档](REAL_CAR_DEPLOY.md)。
+实车部署使用 `docker/run_real_car.sh` 热挂载选定的 ROS 2 源码、launch 与 YAML，无需因这些文件改动重建镜像。UVC 相机默认 640×480 MJPG/60 Hz、旋转 180°，sharpness/contrast 为 3/32，Soft AE 目标亮度为 110、曝光上限 140；目标码默认 5 cm `alvar_5x5`，固定相机靶距 1.35 m。实车完整流程默认使用 Nav2+MPPI，`fast_omni_executor:=false`。`docker/aim_shoot_tune.sh` 启动车端 ROS 2 调参节点和宿主机原生 GTK 3 瞄准界面，界面逻辑位于 `aim_shoot_tuner.py`；`docker/waypoint_tune.sh` 启动地图点位标定流程，`waypoint_tuner.py` 提供容器 ROS 2 节点和宿主机 GTK 3 地图界面。运行 `docker/install_desktop_shortcuts.sh` 可在车端桌面生成点位标定快捷方式。实车开关见 `docker/shoot_config.yaml`，也可复制到车端桌面 `~/Desktop/shoot_config.yaml`，控制 `enable_rviz`、`enable_rviz_camera`、`camera_debug_fps`、`camera_soft_ae`、`camera_rotate_180`、`doubao_disable_thinking`。具体环境变量、雷达/音频接入和现场验收步骤见[实车部署文档](REAL_CAR_DEPLOY.md)。
 
 首次部署时，将仓库和离线镜像包复制到实车并导入镜像：
 

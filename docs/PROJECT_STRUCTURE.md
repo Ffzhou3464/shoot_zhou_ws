@@ -17,6 +17,8 @@ shoot_zhou_ws/
 │   ├── Dockerfile.real
 │   ├── entrypoint.sh
 │   ├── aim_shoot_tune.sh
+│   ├── waypoint_tune.sh
+│   ├── install_desktop_shortcuts.sh
 │   ├── run_real_car.sh
 │   ├── shoot_config.yaml
 │   └── README_DOCKER.md
@@ -58,6 +60,8 @@ shoot_zhou_ws/
 - 运行开关优先级：命令行显式环境变量 > `SHOOT_CONFIG_YAML` 指定文件 > 桌面 `shoot_config.yaml` > 仓内 `docker/shoot_config.yaml` > `real_maps/car_env.sh`。
 - `docker/aim_shoot_tune.sh`：以热挂载启动实车相机、目标检测和调参节点，再打开宿主机 GTK 3 瞄准调参窗口；快捷方式为 `~/Desktop/Abot瞄准调参.desktop`。
 - `shoot_control_ros2/scripts/aim_shoot_tuner.py`：`--mode node` 负责容器内 ROS 2 参数、遥测和预览传输，`--mode host-ui` 负责宿主机 GTK 3 控制台及准星/射击参数调整。
+- `docker/waypoint_tune.sh`：以热挂载启动点位标定用 ROS 2 节点和宿主机地图界面；`shoot_control_ros2/scripts/waypoint_tuner.py` 提供 `--mode node` 与 `--mode host-ui`，通过本机回环接口传输位姿、遥控和点位保存请求。
+- `docker/install_desktop_shortcuts.sh`：在 `~/Desktop` 或 `~/桌面` 安装 `Abot点位标定.desktop`，双击后在终端运行点位标定入口；不覆盖瞄准快捷方式或桌面 `shoot_config.yaml`。
 - `docker/README_DOCKER.md`：当前实车架构、热挂载文件清单和 Docker 运行入口。
 
 离线镜像包导入与运行（假设仓库和镜像包已复制到实车主机）：

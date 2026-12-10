@@ -15,9 +15,11 @@
 ./docker/run_real_car.sh imu-cal # IMU 静止校准
 ./docker/run_real_car.sh imu-monitor # 只运行 IMU 状态监视
 ./docker/aim_shoot_tune.sh       # 专用相机、目标检测与原生 GTK 3 调参窗口
+./docker/waypoint_tune.sh        # 地图点位标定与键盘遥控窗口
+./docker/install_desktop_shortcuts.sh # 安装车端点位标定桌面快捷方式
 ```
 
-完整实车导航默认 `fast_omni_executor:=false`，由 Nav2+MPPI 控制。`slam` 启动在线 `slam_toolbox` 建图，不启动 Nav2 规划/控制。调参快捷方式为 `~/Desktop/Abot瞄准调参.desktop`；`aim_shoot_tuner.py` 的容器节点与宿主机 GTK 窗口分属 `--mode node` 和 `--mode host-ui`。
+完整实车导航默认 `fast_omni_executor:=false`，由 Nav2+MPPI 控制。`slam` 启动在线 `slam_toolbox` 建图，不启动 Nav2 规划/控制。瞄准调参快捷方式为 `~/Desktop/Abot瞄准调参.desktop`；`aim_shoot_tuner.py` 的容器节点与宿主机 GTK 窗口分属 `--mode node` 和 `--mode host-ui`。点位标定入口 `waypoint_tune.sh` 启动容器内 ROS 2 节点，`waypoint_tuner.py --mode host-ui` 在车端宿主机绘制地图并提供键盘点位编辑；`install_desktop_shortcuts.sh` 自动选择 `~/Desktop` 或 `~/桌面` 安装 `Abot点位标定.desktop`，不会改动瞄准快捷方式或 `shoot_config.yaml`。
 
 `docker/shoot_config.yaml` 是实车运行功能开关模板，也可复制到车端桌面 `~/Desktop/shoot_config.yaml`。正式比赛默认 `enable_rviz: 0`、`enable_rviz_camera: 0`，节省双核 CPU；开关优先级为命令行显式环境变量 > `SHOOT_CONFIG_YAML` > 桌面配置 > 仓内模板 > `real_maps/car_env.sh`。
 

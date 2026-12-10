@@ -439,13 +439,19 @@ def run_host_ui(port, map_yaml):
     css = b"""
     window { background: #101820; color: #e6edf3; }
     label { color: #e6edf3; }
-    frame { background: #18232d; border: 1px solid #354553; border-radius: 7px; padding: 5px; }
+    label.tf-ok { color: #3fb950; font-weight: bold; }
+    label.tf-wait { color: #f0883e; font-weight: bold; }
+    label.status-ok { color: #66d9e8; }
+    label.status-saved { color: #3fb950; font-weight: bold; }
+    label.status-dirty { color: #f0883e; font-weight: bold; }
+    label.status-err { color: #ff7b72; font-weight: bold; }
+    frame { background: #18232d; border: 1px solid #354553; border-radius: 7px; padding: 4px; }
     frame > label { color: #66d9e8; font-weight: bold; }
-    button { background: #263744; color: #f3f6f8; border: 1px solid #435968; border-radius: 5px; padding: 5px 8px; }
+    button { background: #263744; color: #f3f6f8; border: 1px solid #435968; border-radius: 5px; padding: 4px 6px; }
     button:hover { background: #344b5a; }
     button.stop { background: #a9363c; color: white; font-weight: bold; }
     button.save { background: #176b62; color: white; font-weight: bold; }
-    entry, spinbutton { background: #17232d; color: #e6edf3; border: 1px solid #405563; padding: 3px; }
+    entry, spinbutton { background: #17232d; color: #e6edf3; border: 1px solid #405563; padding: 2px 3px; }
     """
     provider = Gtk.CssProvider()
     provider.load_from_data(css)
@@ -456,12 +462,15 @@ def run_host_ui(port, map_yaml):
     class WaypointWindow(Gtk.Window):
         def __init__(self):
             super().__init__(title="Abot 地图点位标定")
-            self.set_default_size(1180, 760)
+            self.set_default_size(1160, 660)
             self.set_resizable(True)
             self.port = int(port)
             self.state = {}
             self.fields = {}
             self.fields_initialized = False
+            self._loading_fields = False
+            self.dirty = False
+            self.saved_notice = False
             self.pressed_keys = set()
             self.pressed_buttons = set()
             self.shift_pressed = False
@@ -489,11 +498,11 @@ def run_host_ui(port, map_yaml):
                 return json.loads(response.read().decode("utf-8"))
 
         def _build_ui(self, Gtk):
-            root = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-            root.set_border_width(10)
+            root = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            root.set_border_width(8)
             self.add(root)
             self.canvas = Gtk.DrawingArea()
-            self.canvas.set_size_request(600, 500)
+            self.canvas.set_size_request(520, 460)
             # 允许画布持有焦点并接收点击：点地图即可把焦点从右侧 SpinButton 抢回来
             self.canvas.set_can_focus(True)
             self.canvas.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
@@ -501,22 +510,25 @@ def run_host_ui(port, map_yaml):
             self.canvas.connect("button-press-event", self._canvas_press)
             root.pack_start(self.canvas, True, True, 0)
 
-            panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=7)
+            panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
             panel.set_size_request(380, -1)
             root.pack_start(panel, False, True, 0)
+
+            top_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            panel.pack_start(top_row, False, False, 0)
             self.pose_label = Gtk.Label(label="TF 等待中")
             self.pose_label.set_xalign(0)
-            panel.pack_start(self.pose_label, False, False, 0)
-            self.velocity_label = Gtk.Label(label="速度 0.00 / 0.00 / 0.00")
+            self.pose_label.get_style_context().add_class("tf-wait")
+            top_row.pack_start(self.pose_label, True, True, 0)
+            rotate = Gtk.Button(label="旋转 90°")
+            rotate.connect("clicked", self._toggle_rotation)
+            top_row.pack_start(rotate, False, False, 0)
+
+            self.velocity_label = Gtk.Label(
+                label="速度 0.00/0.00/0.00 | W/A/S/D/Q/E · Shift慢速 · 空格急停"
+            )
             self.velocity_label.set_xalign(0)
             panel.pack_start(self.velocity_label, False, False, 0)
-            self.mode_label = Gtk.Label(label="键盘 W/S A/D Q/E，空格急停")
-            self.mode_label.set_xalign(0)
-            panel.pack_start(self.mode_label, False, False, 0)
-
-            rotate = Gtk.Button(label="旋转视图 90°")
-            rotate.connect("clicked", self._toggle_rotation)
-            panel.pack_start(rotate, False, False, 0)
 
             frame = Gtk.Frame(label="站点坐标  x / y / yaw°")
             panel.pack_start(frame, False, False, 0)
@@ -593,32 +605,51 @@ def run_host_ui(port, map_yaml):
                     button.connect("button-release-event", self._button_release, button_key)
                 drive_grid.attach(button, col, row, 1, 1)
 
+            action_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            action_row.set_homogeneous(True)
+            panel.pack_start(action_row, False, False, 0)
             stop = Gtk.Button(label="空格 / 立即停止")
             stop.get_style_context().add_class("stop")
             stop.connect("clicked", self._stop)
-            panel.pack_start(stop, False, False, 0)
-            save = Gtk.Button(label="保存并备份到 real_waypoints.yaml")
+            action_row.pack_start(stop, True, True, 0)
+            save = Gtk.Button(label="保存并备份")
             save.get_style_context().add_class("save")
             save.connect("clicked", self._save)
-            panel.pack_start(save, False, False, 0)
+            action_row.pack_start(save, True, True, 0)
             self.status = Gtk.Label(label=self.last_error)
             self.status.set_xalign(0)
             self.status.set_line_wrap(True)
-            panel.pack_start(self.status, True, True, 0)
+            self.status.get_style_context().add_class("status-ok")
+            panel.pack_start(self.status, False, False, 0)
+
+        def _set_status(self, text, style="status-ok"):
+            ctx = self.status.get_style_context()
+            for cls in ("status-ok", "status-saved", "status-dirty", "status-err"):
+                ctx.remove_class(cls)
+            ctx.add_class(style)
+            self.status.set_text(text)
+
+        def _apply_waypoints_to_fields(self, waypoints):
+            self._loading_fields = True
+            try:
+                for name in WAYPOINT_NAMES:
+                    for spin, value in zip(self.fields[name], waypoints[name]):
+                        spin.set_value(float(value))
+                self.corridor_spin.set_value(float(waypoints["corridor_x"]))
+            finally:
+                self._loading_fields = False
+            self.fields_initialized = True
 
         def _initialize_fields(self):
             try:
                 state = self._request("GET", "/state")
                 self.state = state
-                waypoints = state["waypoints"]
-                for name in WAYPOINT_NAMES:
-                    for spin, value in zip(self.fields[name], waypoints[name]):
-                        spin.set_value(float(value))
-                self.corridor_spin.set_value(float(waypoints["corridor_x"]))
-                self.fields_initialized = True
+                self._apply_waypoints_to_fields(state["waypoints"])
                 self.last_error = "本机服务已连接"
+                self._set_status(self.last_error, "status-ok")
             except (URLError, TimeoutError, ValueError, KeyError) as error:
                 self.last_error = "等待本机服务：{}".format(error)
+                self._set_status(self.last_error, "status-err")
 
         def _payload(self):
             return {
@@ -634,29 +665,44 @@ def run_host_ui(port, map_yaml):
         def _set_station(self, _button, name):
             pose = self.state.get("x"), self.state.get("y"), self.state.get("yaw_deg")
             if not self.state.get("tf_ok") or any(value is None for value in pose):
-                self.status.set_text("TF 尚未就绪，不能采点")
+                self._set_status("TF 尚未就绪，不能采点", "status-err")
                 return
-            for spin, value in zip(self.fields[name], pose):
-                spin.set_value(value)
-            self.status.set_text("已将当前 TF 填入 {}".format(name))
+            self._loading_fields = True
+            try:
+                for spin, value in zip(self.fields[name], pose):
+                    spin.set_value(value)
+            finally:
+                self._loading_fields = False
+            self.dirty = True
+            self.saved_notice = False
+            self._set_status("已将当前 TF 填入 {}（未保存）".format(name), "status-dirty")
             self.canvas.queue_draw()
 
         def _set_corridor(self, _button):
             pose = self.state.get("x")
             if not self.state.get("tf_ok") or pose is None:
-                self.status.set_text("TF 尚未就绪，不能采走廊 X")
+                self._set_status("TF 尚未就绪，不能采走廊 X", "status-err")
                 return
-            self.corridor_spin.set_value(pose)
+            self._loading_fields = True
+            try:
+                self.corridor_spin.set_value(pose)
+            finally:
+                self._loading_fields = False
+            self.dirty = True
+            self.saved_notice = False
+            self._set_status("已将当前 TF X 填入走廊（未保存）", "status-dirty")
             self.canvas.queue_draw()
 
         def _save(self, _button):
             try:
                 result = self._request("POST", "/save", self._payload())
                 self.state["waypoints"] = result["waypoints"]
-                self.status.set_text("已保存并备份：{}".format(result["backup"]))
+                self.dirty = False
+                self.saved_notice = True
+                self._set_status("已保存并备份：{}".format(result["backup"]), "status-saved")
                 self.canvas.queue_draw()
             except (URLError, TimeoutError, ValueError, KeyError) as error:
-                self.status.set_text("保存失败：{}".format(error))
+                self._set_status("保存失败：{}".format(error), "status-err")
 
         def _stop(self, *_args):
             self.pressed_keys.clear()
@@ -664,9 +710,13 @@ def run_host_ui(port, map_yaml):
             self.shift_pressed = False
             try:
                 self._request("POST", "/stop", {})
-                self.status.set_text("已发送停止指令")
+                if self.dirty:
+                    self._set_status("已发送停止指令（仍有未保存坐标）", "status-dirty")
+                else:
+                    self.saved_notice = False
+                    self._set_status("已发送停止指令", "status-ok")
             except (URLError, TimeoutError, ValueError):
-                self.status.set_text("停止请求未送达；节点心跳超时会归零")
+                self._set_status("停止请求未送达；节点心跳超时会归零", "status-err")
 
         def _button_press(self, _widget, _event, key):
             if key == "button:stop":
@@ -733,23 +783,23 @@ def run_host_ui(port, map_yaml):
                     self.state = self._request("GET", "/state")
                     pose = self.state
                     if not self.fields_initialized:
-                        waypoints = pose["waypoints"]
-                        for name in WAYPOINT_NAMES:
-                            for spin, value in zip(self.fields[name], waypoints[name]):
-                                spin.set_value(float(value))
-                        self.corridor_spin.set_value(float(waypoints["corridor_x"]))
-                        self.fields_initialized = True
+                        self._apply_waypoints_to_fields(pose["waypoints"])
+                    pose_ctx = self.pose_label.get_style_context()
                     if pose.get("tf_ok"):
+                        pose_ctx.remove_class("tf-wait")
+                        pose_ctx.add_class("tf-ok")
                         self.pose_label.set_text(
                             "TF map (x={:.2f}, y={:.2f}, yaw={:.1f}°)".format(
                                 pose["x"], pose["y"], pose["yaw_deg"]
                             )
                         )
                     else:
+                        pose_ctx.remove_class("tf-ok")
+                        pose_ctx.add_class("tf-wait")
                         self.pose_label.set_text("TF map -> base_footprint 等待中")
                     velocity = pose.get("velocity", {})
                     self.velocity_label.set_text(
-                        "速度 {:.2f} / {:.2f} / {:.2f}".format(
+                        "速度 {:.2f}/{:.2f}/{:.2f} | W/A/S/D/Q/E · Shift慢速 · 空格急停".format(
                             velocity.get("vx", 0.0),
                             velocity.get("vy", 0.0),
                             velocity.get("wz", 0.0),
@@ -757,11 +807,12 @@ def run_host_ui(port, map_yaml):
                     )
                     self.last_state_request = now
                     self.last_error = "本机服务已连接"
-                    self.status.set_text(self.last_error)
+                    if not self.dirty and not self.saved_notice:
+                        self._set_status(self.last_error, "status-ok")
                     self.canvas.queue_draw()
             except (URLError, TimeoutError, ValueError, KeyError) as error:
                 self.last_error = "本机服务连接中断：{}".format(error)
-                self.status.set_text(self.last_error)
+                self._set_status(self.last_error, "status-err")
             return True
 
         def _toggle_rotation(self, *_args):
@@ -769,6 +820,10 @@ def run_host_ui(port, map_yaml):
             self.canvas.queue_draw()
 
         def _coordinate_changed(self, *_args):
+            if self.fields_initialized and not self._loading_fields:
+                self.dirty = True
+                self.saved_notice = False
+                self._set_status("有未保存的坐标修改，请点击「保存并备份」", "status-dirty")
             self.canvas.queue_draw()
 
         def _pixel(self, x, y):
@@ -808,6 +863,7 @@ def run_host_ui(port, map_yaml):
 
             if self.state:
                 self._draw_overlays(context, scale, offset_x, offset_y)
+            self._draw_legend(context, width, height)
             return False
 
         def _preview_waypoints(self):
@@ -915,6 +971,14 @@ def run_host_ui(port, map_yaml):
                 "moving": (0.35, 0.91, 0.48),
                 "finish": (1.0, 0.90, 0.25),
             }
+            label_offsets = {
+                "start": (-42, 18),
+                "clue": (10, -14),
+                "ring": (10, 18),
+                "rotating": (10, -10),
+                "moving": (10, -10),
+                "finish": (10, 18),
+            }
             for name, label in station_labels.items():
                 point = waypoints.get(name)
                 if not point:
@@ -931,7 +995,8 @@ def run_host_ui(port, map_yaml):
                     py,
                     math.radians(point[2]),
                 )
-                self._draw_text_label(context, px + 9, py - 10, label)
+                dx, dy = label_offsets.get(name, (9, -10))
+                self._draw_text_label(context, px + dx, py + dy, label)
 
             if self.state.get("tf_ok"):
                 robot_x, robot_y = self._to_screen(
@@ -1018,6 +1083,54 @@ def run_host_ui(port, map_yaml):
             context.move_to(box_x + padding_x, box_y + padding_y)
             context.set_source_rgb(0.97, 0.98, 1.0)
             PangoCairo.show_layout(context, layout)
+
+        def _draw_legend(self, context, width, height):
+            items = (
+                ("小车", (0.2, 1.0, 0.65), "box"),
+                ("路线", (0.12, 0.92, 0.94), "line"),
+                ("隔板/禁越线", (1.0, 0.12, 0.78), "line"),
+                ("走廊X", (1.0, 0.78, 0.22), "dash"),
+            )
+            layout = PangoCairo.create_layout(context)
+            layout.set_font_description(Pango.FontDescription("Sans 9"))
+            total_width = 12
+            measured = []
+            for text, color, kind in items:
+                layout.set_text(text, -1)
+                tw, th = layout.get_pixel_size()
+                measured.append((text, color, kind, tw, th))
+                total_width += 16 + tw + 12
+            box_x = 10.0
+            box_h = 22.0
+            box_y = max(8.0, float(height) - box_h - 8.0)
+            context.set_source_rgba(0.035, 0.055, 0.075, 0.78)
+            context.rectangle(box_x, box_y, min(float(width) - 20.0, float(total_width)), box_h)
+            context.fill()
+            cur_x = box_x + 8.0
+            mid_y = box_y + box_h / 2.0
+            for text, color, kind, tw, th in measured:
+                context.set_source_rgb(*color)
+                if kind == "box":
+                    context.rectangle(cur_x, mid_y - 4.0, 10.0, 8.0)
+                    context.fill()
+                elif kind == "dash":
+                    context.set_line_width(2.0)
+                    context.set_dash([4, 3])
+                    context.move_to(cur_x, mid_y)
+                    context.line_to(cur_x + 12.0, mid_y)
+                    context.stroke()
+                    context.set_dash([])
+                else:
+                    context.set_line_width(2.2)
+                    context.move_to(cur_x, mid_y)
+                    context.line_to(cur_x + 12.0, mid_y)
+                    context.stroke()
+                cur_x += 16.0
+                layout.set_text(text, -1)
+                context.move_to(cur_x, mid_y - th / 2.0)
+                context.set_source_rgb(0.92, 0.95, 0.98)
+                PangoCairo.show_layout(context, layout)
+                cur_x += tw + 12.0
 
         def _draw_no_go_wall(self, context, waypoints, trace):
             ring = waypoints["ring"]

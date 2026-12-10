@@ -1215,8 +1215,8 @@ class ShootControlNode(Node):
                 else:
                     linear_gain = 2.2
                     linear_limit = 0.22 if max_linear_speed is None else float(max_linear_speed)
-                    angular_gain = 3.2
-                    angular_limit = 0.90
+                    angular_gain = 2.4
+                    angular_limit = 0.60
                 command.linear.x = self._clamp(linear_gain * eff_x, -linear_limit, linear_limit)
                 command.linear.y = self._clamp(linear_gain * eff_y, -linear_limit, linear_limit)
                 if not self.use_sim_time and distance > position_tolerance:
@@ -1256,7 +1256,7 @@ class ShootControlNode(Node):
                         target_speed > prev_speed
                         and (prev_speed == 0.0 or target_vx * prev_vx + target_vy * prev_vy >= 0.0)
                     ):
-                        clamped_speed = min(target_speed, prev_speed + 1.0 * dt)
+                        clamped_speed = min(target_speed, prev_speed + 1.2 * dt)
                         if target_speed > 0.0:
                             scale = clamped_speed / target_speed
                             command.linear.x = target_vx * scale
@@ -2808,7 +2808,7 @@ class ShootControlNode(Node):
                 yaw_tolerance_deg=2.0,
                 timeout_sec=6.0,
                 settle=True,
-                max_linear_speed=0.45,
+                max_linear_speed=0.35,
             ):
                 self.get_logger().warning(
                     "Post-shot pullout failed for {}; stopping before Nav2 continues".format(
@@ -3071,7 +3071,7 @@ class ShootControlNode(Node):
             "finish",
             *finish_pose,
             timeout_sec=None if self.use_sim_time else 6.0,
-            max_linear_speed=None if self.use_sim_time else 0.40,
+            max_linear_speed=None if self.use_sim_time else 0.35,
         ):
             if self.use_sim_time:
                 self.get_logger().error("Competition aborted: final vehicle projection is outside the finish tolerance")

@@ -1209,12 +1209,12 @@ class ShootControlNode(Node):
                 command = Twist()
                 if distance < 0.05:
                     linear_gain = 1.8
-                    linear_limit = 0.12
+                    linear_limit = 0.10
                     angular_gain = 1.8
                     angular_limit = 0.30
                 else:
                     linear_gain = 2.2
-                    linear_limit = 0.28 if max_linear_speed is None else float(max_linear_speed)
+                    linear_limit = 0.22 if max_linear_speed is None else float(max_linear_speed)
                     angular_gain = 2.4
                     angular_limit = 0.60
                 command.linear.x = self._clamp(linear_gain * eff_x, -linear_limit, linear_limit)
@@ -2799,44 +2799,23 @@ class ShootControlNode(Node):
             if self.use_sim_time or station_name not in ("ring", "rotating"):
                 return
             exit_x = float(self.real_waypoints["corridor_x"])
-            target_x, target_y, target_yaw_deg = self._field_pose(
-                exit_x, station_y_val, station_yaw_deg
-            )
-            target_yaw = math.radians(target_yaw_deg)
-            started = self.get_clock().now()
-            deadline = time.monotonic() + 4.5
-            while rclpy.ok() and time.monotonic() < deadline:
-                pose = self._lookup_pose(timeout_sec=0.1)
-                if pose is None:
-                    self._spin_once(0.02)
-                    continue
-                px, py, pyaw = pose
-                if px <= target_x + 0.08:
-                    self.get_logger().info(
-                        "RESULT stage=pullout target={}_exit status=SUCCEEDED tf_x={:.3f} target_x={:.3f} sim_sec={:.3f}".format(
-                            station_name, px, target_x, self._elapsed_sim(started)
-                        )
+            if not self._trim_pose(
+                "{}_exit".format(station_name),
+                exit_x,
+                station_y_val,
+                station_yaw_deg,
+                position_tolerance=0.025,
+                yaw_tolerance_deg=2.0,
+                timeout_sec=6.0,
+                settle=True,
+                max_linear_speed=0.35,
+            ):
+                self.get_logger().warning(
+                    "Post-shot pullout failed for {}; stopping before Nav2 continues".format(
+                        station_name
                     )
-                    return
-                ex = target_x - px
-                ey = target_y - py
-                eyaw = self._wrap_angle(target_yaw - pyaw)
-                c = math.cos(pyaw)
-                s = math.sin(pyaw)
-                lx = c * ex + s * ey
-                ly = -s * ex + c * ey
-                cmd = Twist()
-                cmd.linear.x = self._clamp(2.2 * lx, -0.40, 0.40)
-                cmd.linear.y = self._clamp(2.2 * ly, -0.40, 0.40)
-                cmd.angular.z = self._clamp(2.0 * eyaw, -0.50, 0.50)
-                self.cmd_vel_pub.publish(cmd)
-                self._spin_once(0.02)
-            self._publish_stop()
-            self.get_logger().warning(
-                "Post-shot pullout timed out for {}; stopping before Nav2 continues".format(
-                    station_name
                 )
-            )
+                self._publish_stop()
 
         def skip_target_shot(target_name, reason):
             if self.use_sim_time or not rclpy.ok():

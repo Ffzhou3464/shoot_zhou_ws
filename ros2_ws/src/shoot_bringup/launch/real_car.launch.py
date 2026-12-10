@@ -138,7 +138,7 @@ def generate_launch_description():
                     "extra_min_x": 0.28,
                     "extra_max_x": 0.49,
                     "extra_min_y": -0.065,
-                    "extra_max_y": 0.045,
+                    "extra_max_y": 0.14,
                 }],
             ),
         ]

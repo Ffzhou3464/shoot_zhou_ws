@@ -129,10 +129,10 @@ controller_server:
       vx_std: 0.22
       vy_std: 0.22
       wz_std: 0.3
-      vx_max: 0.85                        # 最大前进速度 m/s（调大跑得快但惯性大，调小更稳；推荐 0.50~0.90）
-      vx_min: -0.85                       # 最大后退速度 m/s（通常与 -vx_max 对称；推荐 -0.50~-0.90）
-      vy_max: 0.80                        # 最大左/右横移速度 m/s（全向车侧移上限，调小可抑制横移抖动；推荐 0.40~0.85）
-      vy_min: -0.80
+      vx_max: 0.82                        # 最大前进速度 m/s（调大跑得快但惯性大，调小更稳；推荐 0.50~0.90）
+      vx_min: -0.82                       # 最大后退速度 m/s（通常与 -vx_max 对称；推荐 -0.50~-0.90）
+      vy_max: 0.78                        # 最大左/右横移速度 m/s（全向车侧移上限，调小可抑制横移抖动；推荐 0.40~0.85）
+      vy_min: -0.78
       wz_max: 2.4                         # 最大旋转角速度 rad/s（调大掉头快但易过冲，调小更稳；推荐 1.5~2.8）
       iteration_count: 1
       prune_distance: 1.7
@@ -168,7 +168,7 @@ controller_server:
       CostCritic:                         # 障碍物代价权重（避障/贴边惩罚；调大更远离隔板但窄道易犹豫，调小敢贴边；推荐 2.5~5.0）
         enabled: true
         cost_power: 1
-        cost_weight: 4.2
+        cost_weight: 4.0
         near_collision_cost: 253
         critical_cost: 300.0
         consider_footprint: true
@@ -226,7 +226,7 @@ local_costmap:
           expected_update_rate: 0.0
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
-        cost_scaling_factor: 6.0          # 障碍物代价值衰减陡度（调大衰减更陡、仅贴近障碍时高代价；调小缓冲梯度更平缓；推荐 5.0~12.0）
+        cost_scaling_factor: 7.0          # 障碍物代价值衰减陡度（调大衰减更陡、仅贴近障碍时高代价；调小缓冲梯度更平缓；推荐 5.0~12.0）
         inflation_radius: 0.28            # 膨胀半径 m（略大于车体外接圆半径 0.276 m，为过弯留出隔板缓冲；若窄道卡顿可回调至 0.18~0.25）
       obstacle_layer:
         plugin: "nav2_costmap_2d::ObstacleLayer"
@@ -411,8 +411,8 @@ velocity_smoother:
     stamp_smoothed_velocity_with_smoothing_time: False
     scale_velocities: True
     feedback: "OPEN_LOOP"
-    max_velocity: [0.85, 0.80, 2.4]       # 平滑器速度上限 [vx, vy, wz]（m/s, m/s, rad/s；应与 MPPI 一致或略宽松）
-    min_velocity: [-0.85, -0.80, -2.4]    # 平滑器速度下限 [vx, vy, wz]（通常与 max_velocity 对称）
+    max_velocity: [0.82, 0.78, 2.4]       # 平滑器速度上限 [vx, vy, wz]（m/s, m/s, rad/s；应与 MPPI 一致或略宽松）
+    min_velocity: [-0.82, -0.78, -2.4]    # 平滑器速度下限 [vx, vy, wz]（通常与 max_velocity 对称）
     max_accel: [1.5, 1.5, 2.5]            # 平滑器最大加速度 [ax, ay, az]（调大加速更凌厉，调小起步更柔和）
     max_decel: [-2.5, -2.5, -4.0]         # 平滑器最大减速度 [ax, ay, az]（负值；调小绝对值刹车更柔和，调大刹车更急停）
     odom_topic: "odom"

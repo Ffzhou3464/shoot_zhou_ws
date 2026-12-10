@@ -2796,7 +2796,47 @@ class ShootControlNode(Node):
             finish_goal = tuple(wp["finish"])
 
         def pullout_from_bay(station_name, station_y_val, station_yaw_deg):
-            return
+            if self.use_sim_time or station_name not in ("ring", "rotating"):
+                return
+            exit_x = float(self.real_waypoints["corridor_x"])
+            target_x, target_y, target_yaw_deg = self._field_pose(
+                exit_x, station_y_val, station_yaw_deg
+            )
+            target_yaw = math.radians(target_yaw_deg)
+            started = self.get_clock().now()
+            deadline = time.monotonic() + 4.5
+            while rclpy.ok() and time.monotonic() < deadline:
+                pose = self._lookup_pose(timeout_sec=0.1)
+                if pose is None:
+                    self._spin_once(0.02)
+                    continue
+                px, py, pyaw = pose
+                if px <= target_x + 0.08:
+                    self.get_logger().info(
+                        "RESULT stage=pullout target={}_exit status=SUCCEEDED tf_x={:.3f} target_x={:.3f} sim_sec={:.3f}".format(
+                            station_name, px, target_x, self._elapsed_sim(started)
+                        )
+                    )
+                    return
+                ex = target_x - px
+                ey = target_y - py
+                eyaw = self._wrap_angle(target_yaw - pyaw)
+                c = math.cos(pyaw)
+                s = math.sin(pyaw)
+                lx = c * ex + s * ey
+                ly = -s * ex + c * ey
+                cmd = Twist()
+                cmd.linear.x = self._clamp(2.2 * lx, -0.40, 0.40)
+                cmd.linear.y = self._clamp(2.2 * ly, -0.40, 0.40)
+                cmd.angular.z = self._clamp(2.0 * eyaw, -0.50, 0.50)
+                self.cmd_vel_pub.publish(cmd)
+                self._spin_once(0.02)
+            self._publish_stop()
+            self.get_logger().warning(
+                "Post-shot pullout timed out for {}; stopping before Nav2 continues".format(
+                    station_name
+                )
+            )
 
         def skip_target_shot(target_name, reason):
             if self.use_sim_time or not rclpy.ok():

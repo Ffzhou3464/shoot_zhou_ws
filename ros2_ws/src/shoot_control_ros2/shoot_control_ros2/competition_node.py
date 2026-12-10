@@ -1209,12 +1209,12 @@ class ShootControlNode(Node):
                 command = Twist()
                 if distance < 0.05:
                     linear_gain = 1.8
-                    linear_limit = 0.10
+                    linear_limit = 0.12
                     angular_gain = 1.8
                     angular_limit = 0.30
                 else:
                     linear_gain = 2.2
-                    linear_limit = 0.22 if max_linear_speed is None else float(max_linear_speed)
+                    linear_limit = 0.28 if max_linear_speed is None else float(max_linear_speed)
                     angular_gain = 2.4
                     angular_limit = 0.60
                 command.linear.x = self._clamp(linear_gain * eff_x, -linear_limit, linear_limit)
@@ -2796,26 +2796,7 @@ class ShootControlNode(Node):
             finish_goal = tuple(wp["finish"])
 
         def pullout_from_bay(station_name, station_y_val, station_yaw_deg):
-            if self.use_sim_time or station_name not in ("ring", "rotating"):
-                return
-            exit_x = float(self.real_waypoints["corridor_x"])
-            if not self._trim_pose(
-                "{}_exit".format(station_name),
-                exit_x,
-                station_y_val,
-                station_yaw_deg,
-                position_tolerance=0.025,
-                yaw_tolerance_deg=2.0,
-                timeout_sec=6.0,
-                settle=True,
-                max_linear_speed=0.35,
-            ):
-                self.get_logger().warning(
-                    "Post-shot pullout failed for {}; stopping before Nav2 continues".format(
-                        station_name
-                    )
-                )
-                self._publish_stop()
+            return
 
         def skip_target_shot(target_name, reason):
             if self.use_sim_time or not rclpy.ok():

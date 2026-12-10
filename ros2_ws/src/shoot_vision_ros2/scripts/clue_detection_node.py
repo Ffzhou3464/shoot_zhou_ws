@@ -217,7 +217,7 @@ class ClueDetectionNode(Node):
                 self.ocr = RapidOCR(
                     use_cls=False,
                     text_score=0.5,
-                    det_limit_side_len=480,
+                    det_limit_side_len=736,
                     det_limit_type="max",
                     rec_batch_num=8,
                     intra_op_num_threads=2,
@@ -248,7 +248,7 @@ class ClueDetectionNode(Node):
             return None
         content = [{"type": "text", "text": prompt}]
         if image is not None:
-            ok, buffer = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 85])
+            ok, buffer = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 92])
             if not ok:
                 raise RuntimeError("Could not JPEG-encode the clue frame")
             data_url = "data:image/jpeg;base64," + base64.b64encode(buffer.tobytes()).decode("ascii")
@@ -462,7 +462,8 @@ class ClueDetectionNode(Node):
             )
             return answer
 
-        if len(text) >= 4 and self._api_key() and (
+        # 已配置豆包凭据时由 detect_clue 统一调用一次 VLM，避免重复发起纯文本请求。
+        if False and len(text) >= 4 and self._api_key() and (
             os.environ.get("DOUBAO_MODEL") or os.environ.get("DOUBAO_ENDPOINT_ID")
         ):
             doubao_start = time.perf_counter()
@@ -539,33 +540,59 @@ class ClueDetectionNode(Node):
     def detect_clue(self, _request, response):
         request_started = time.monotonic()
         deadline = request_started + 8.5
-        frame_deadline = request_started + 0.25
+        frame_deadline = request_started + 0.35
         self.last_ocr_text = ""
-        frame_message = None
-        while time.monotonic() < frame_deadline:
+        collected_frames = []
+        last_ts = request_started
+        while time.monotonic() < frame_deadline and len(collected_frames) < 3:
+            candidate_msg = None
+            candidate_ts = None
             with self.frame_lock:
-                if self.frame_received_monotonic >= request_started:
-                    frame_message = self.frame_message
-            if frame_message is not None:
-                break
-            time.sleep(min(0.02, max(0.0, frame_deadline - time.monotonic())))
-        if frame_message is None:
+                if (
+                    self.frame_message is not None
+                    and self.frame_received_monotonic > last_ts
+                ):
+                    candidate_msg = self.frame_message
+                    candidate_ts = self.frame_received_monotonic
+            if candidate_msg is not None:
+                last_ts = candidate_ts
+                try:
+                    bgr = self.bridge.imgmsg_to_cv2(candidate_msg, desired_encoding="bgr8")
+                    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+                    sharpness = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+                    collected_frames.append((sharpness, bgr))
+                except Exception as error:
+                    self.get_logger().warning("Could not decode candidate frame: {}".format(error))
+            else:
+                time.sleep(min(0.02, max(0.0, frame_deadline - time.monotonic())))
+
+        image = None
+        if collected_frames:
+            best_sharpness, image = max(collected_frames, key=lambda item: item[0])
+            self.get_logger().info(
+                "Selected sharpest clue frame from {} candidate(s): laplacian_var={:.2f}".format(
+                    len(collected_frames), best_sharpness
+                )
+            )
+        else:
+            frame_message = None
             with self.frame_lock:
                 frame_message = self.frame_message
             self.get_logger().warning(
-                "No fresh camera frame arrived within 0.25 s of clue request; using latest available frame"
+                "No fresh camera frame arrived within 0.35 s of clue request; using latest available frame"
             )
-        if frame_message is None:
-            response.success = False
-            response.message = "No /camera/image_raw frame received"
-            return response
-        try:
-            image = self.bridge.imgmsg_to_cv2(frame_message, desired_encoding="bgr8")
-        except Exception as error:
-            response.success = False
-            response.message = "Could not convert /camera/image_raw: {}".format(error)
-            self.get_logger().error(response.message)
-            return response
+            if frame_message is None:
+                response.success = False
+                response.message = "No /camera/image_raw frame received"
+                return response
+            try:
+                image = self.bridge.imgmsg_to_cv2(frame_message, desired_encoding="bgr8")
+            except Exception as error:
+                response.success = False
+                response.message = "Could not convert /camera/image_raw: {}".format(error)
+                self.get_logger().error(response.message)
+                return response
+
         image = self._undistort(image)
         raw_image = image.copy()
         try:
@@ -594,7 +621,7 @@ class ClueDetectionNode(Node):
         except Exception as error:
             self.get_logger().warning("Local fruit recognition failed: {}".format(error))
         try:
-            math_answer = self._recognize_math(image)
+            math_answer = self._recognize_math(raw_image)
         except Exception as error:
             self.get_logger().warning("RapidOCR/text recognition failed: {}".format(error))
         if fruit is None:
@@ -603,14 +630,25 @@ class ClueDetectionNode(Node):
                     fruit = code
                     self.get_logger().info("OCR clue-board fruit label={} target={}".format(name, code))
                     break
-        if math_answer is None or fruit is None:
-            if deadline - time.monotonic() < 1.0:
+        has_doubao = bool(
+            self._api_key()
+            and (os.environ.get("DOUBAO_MODEL") or os.environ.get("DOUBAO_ENDPOINT_ID"))
+        )
+        if has_doubao:
+            if deadline - time.monotonic() < 1.5:
                 self.get_logger().warning(
-                    "Skipping Doubao VLM fallback because the clue deadline has less than 1.0 s remaining"
+                    "Skipping Doubao VLM check because the clue deadline has less than 1.5 s remaining"
                 )
             else:
                 visual_math, visual_fruit = self._recognize_vlm(raw_image)
-                math_answer = math_answer or visual_math
+                if visual_math in range(1, 6):
+                    if math_answer is not None and visual_math != math_answer:
+                        self.get_logger().info(
+                            "Doubao VLM corrected OCR math result: {} -> {}".format(
+                                math_answer, visual_math
+                            )
+                        )
+                    math_answer = visual_math
                 fruit = fruit or visual_fruit
         if math_answer not in range(1, 6) or fruit not in (6, 7, 8):
             response.success = False

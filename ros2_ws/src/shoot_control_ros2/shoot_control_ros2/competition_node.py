@@ -1130,6 +1130,10 @@ class ShootControlNode(Node):
         deadline = time.monotonic() + timeout_sec
         target_yaw = math.radians(target_yaw_deg)
         stable = 0
+        prev_vx = 0.0
+        prev_vy = 0.0
+        prev_wz = 0.0
+        prev_cmd_time = time.monotonic()
         while rclpy.ok() and time.monotonic() < deadline:
             pose = self._lookup_pose(timeout_sec=0.5)
             if pose is None:
@@ -1153,6 +1157,10 @@ class ShootControlNode(Node):
                     return True
                 stable += 1
                 self._publish_stop()
+                prev_vx = 0.0
+                prev_vy = 0.0
+                prev_wz = 0.0
+                prev_cmd_time = time.monotonic()
                 if stable >= 3:
                     if not self._settle_robot(label):
                         return False
@@ -1227,6 +1235,25 @@ class ShootControlNode(Node):
                     and abs(command.angular.z) < 0.035
                 ):
                     command.angular.z = math.copysign(0.035, error_yaw)
+                if not self.use_sim_time:
+                    now = time.monotonic()
+                    dt = max(0.01, min(0.2, now - prev_cmd_time))
+                    dvx = command.linear.x - prev_vx
+                    dvy = command.linear.y - prev_vy
+                    dv_norm = math.hypot(dvx, dvy)
+                    max_dv = 0.9 * dt
+                    if dv_norm > max_dv and dv_norm > 0.0:
+                        dv_scale = max_dv / dv_norm
+                        command.linear.x = prev_vx + dvx * dv_scale
+                        command.linear.y = prev_vy + dvy * dv_scale
+                    dwz = command.angular.z - prev_wz
+                    max_dwz = 1.8 * dt
+                    if abs(dwz) > max_dwz:
+                        command.angular.z = prev_wz + math.copysign(max_dwz, dwz)
+                    prev_vx = command.linear.x
+                    prev_vy = command.linear.y
+                    prev_wz = command.angular.z
+                    prev_cmd_time = now
                 self.cmd_vel_pub.publish(command)
             self._spin_once(0.02)
         self._publish_stop()

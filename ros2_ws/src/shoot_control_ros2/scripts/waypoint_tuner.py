@@ -1,0 +1,914 @@
+#!/usr/bin/env python3
+"""Loopback ROS 2 waypoint editor with a native GTK 3 host interface."""
+
+import argparse
+import copy
+import json
+import math
+import os
+import re
+import shutil
+import tempfile
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.error import URLError
+from urllib.request import Request, urlopen
+
+
+DEFAULT_PORT = 18766
+WAYPOINT_NAMES = ("clue", "ring", "rotating", "moving", "finish")
+MAX_LINEAR_SPEED = 0.25
+MAX_ANGULAR_SPEED = 0.70
+HEARTBEAT_TIMEOUT = 0.30
+
+
+def _finite_number(value, label):
+    if isinstance(value, bool):
+        raise ValueError("{} must be a finite number".format(label))
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("{} must be a finite number".format(label))
+    return number
+
+
+def _load_yaml(path):
+    import yaml
+
+    data = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("{} must contain a YAML mapping".format(path))
+    return data
+
+
+def _load_map_metadata(path):
+    data = _load_yaml(path)
+    image = data.get("image")
+    origin = data.get("origin")
+    resolution = _finite_number(data.get("resolution"), "map resolution")
+    if resolution <= 0.0:
+        raise ValueError("Map resolution must be greater than zero")
+    if not image or not isinstance(origin, (tuple, list)) or len(origin) < 3:
+        raise ValueError("Map YAML needs image, resolution, and a three-value origin")
+    return {
+        "image": str((Path(path).parent / image).resolve()),
+        "resolution": resolution,
+        "origin": [_finite_number(value, "map origin") for value in origin[:3]],
+    }
+
+
+def _validated_waypoint_payload(payload):
+    values = payload.get("waypoints")
+    if not isinstance(values, dict):
+        raise ValueError("waypoints must be an object")
+    result = {}
+    for name in WAYPOINT_NAMES:
+        point = values.get(name)
+        if not isinstance(point, list) or len(point) != 3:
+            raise ValueError("{} must contain [x, y, yaw_deg]".format(name))
+        result[name] = [
+            _finite_number(value, "{}.{}".format(name, index))
+            for index, value in enumerate(point)
+        ]
+    result["corridor_x"] = _finite_number(
+        values.get("corridor_x"), "corridor_x"
+    )
+    return result
+
+
+def _save_waypoints(path, values):
+    import yaml
+
+    path = Path(path)
+    current = _load_yaml(path)
+    waypoints = current.get("waypoints")
+    if not isinstance(waypoints, dict):
+        raise ValueError("Existing waypoint YAML has no waypoints mapping")
+    route_via = waypoints.get("route_via")
+    if not isinstance(route_via, dict):
+        raise ValueError("Existing waypoint YAML has no route_via mapping")
+
+    for name in WAYPOINT_NAMES:
+        waypoints[name] = values[name]
+    corridor_x = values["corridor_x"]
+    waypoints["corridor_x"] = corridor_x
+    ring_y = values["ring"][1]
+    rotating_y, rotating_yaw = values["rotating"][1], values["rotating"][2]
+    moving_y, moving_yaw = values["moving"][1], values["moving"][2]
+    route_via["ring_to_rotating"] = [
+        [corridor_x, ring_y, rotating_yaw],
+        [corridor_x, rotating_y, rotating_yaw],
+    ]
+    route_via["rotating_to_moving"] = [
+        [corridor_x, rotating_y, moving_yaw],
+        [corridor_x, moving_y, moving_yaw],
+    ]
+
+    backup_path = path.with_name(path.name + ".bak")
+    shutil.copy2(path, backup_path)
+    temporary_path = None
+    try:
+        descriptor, temporary_name = tempfile.mkstemp(
+            prefix=path.name + ".", suffix=".tmp", dir=str(path.parent)
+        )
+        temporary_path = Path(temporary_name)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as output:
+            yaml.safe_dump(
+                current,
+                output,
+                allow_unicode=True,
+                sort_keys=False,
+                default_flow_style=False,
+            )
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(str(temporary_path), str(path))
+    finally:
+        if temporary_path is not None and temporary_path.exists():
+            temporary_path.unlink()
+    return str(backup_path)
+
+
+def run_ros_node(port, map_yaml, waypoints_yaml):
+    import rclpy
+    from geometry_msgs.msg import Twist
+    from rclpy.duration import Duration
+    from rclpy.node import Node
+    from rclpy.time import Time
+    from tf2_ros import Buffer, TransformException, TransformListener
+
+    class WaypointTunerNode(Node):
+        def __init__(self):
+            super().__init__("waypoint_tuner")
+            self.waypoints_path = Path(waypoints_yaml)
+            loaded = _load_yaml(self.waypoints_path).get("waypoints")
+            if not isinstance(loaded, dict):
+                raise ValueError("Waypoint YAML has no waypoints mapping")
+            self.waypoints = loaded
+            self.map_metadata = _load_map_metadata(map_yaml)
+            self.tf_buffer = Buffer()
+            self.tf_listener = TransformListener(self.tf_buffer, self, spin_thread=False)
+            self.cmd_pub = self.create_publisher(Twist, "/cmd_vel", 10)
+            self.state_lock = threading.Lock()
+            self.save_lock = threading.Lock()
+            self.command = {"vx": 0.0, "vy": 0.0, "wz": 0.0}
+            self.last_heartbeat = 0.0
+            self.closing = False
+            self.tf_state = {
+                "tf_ok": False,
+                "x": None,
+                "y": None,
+                "yaw_deg": None,
+            }
+            self.server = None
+            self.server_thread = None
+            self.create_timer(0.05, self._tick)
+
+        def _tick(self):
+            try:
+                transform = self.tf_buffer.lookup_transform(
+                    "map", "base_footprint", Time(), timeout=Duration(seconds=0.0)
+                )
+                translation = transform.transform.translation
+                rotation = transform.transform.rotation
+                yaw = math.atan2(
+                    2.0 * (rotation.w * rotation.z + rotation.x * rotation.y),
+                    1.0 - 2.0 * (rotation.y * rotation.y + rotation.z * rotation.z),
+                )
+                pose = {
+                    "tf_ok": True,
+                    "x": float(translation.x),
+                    "y": float(translation.y),
+                    "yaw_deg": math.degrees(yaw),
+                }
+            except TransformException:
+                pose = {"tf_ok": False, "x": None, "y": None, "yaw_deg": None}
+            now = time.monotonic()
+            with self.state_lock:
+                self.tf_state = pose
+                if now - self.last_heartbeat > HEARTBEAT_TIMEOUT:
+                    self.command = {"vx": 0.0, "vy": 0.0, "wz": 0.0}
+                command = dict(self.command)
+            message = Twist()
+            message.linear.x = command["vx"]
+            message.linear.y = command["vy"]
+            message.angular.z = command["wz"]
+            self.cmd_pub.publish(message)
+
+        def state(self):
+            with self.state_lock:
+                result = dict(self.tf_state)
+                result["velocity"] = dict(self.command)
+                result["waypoints"] = copy.deepcopy(self.waypoints)
+                result["map"] = self.map_metadata
+                return result
+
+        def set_velocity(self, payload):
+            values = {
+                "vx": _finite_number(payload.get("vx"), "vx"),
+                "vy": _finite_number(payload.get("vy"), "vy"),
+                "wz": _finite_number(payload.get("wz"), "wz"),
+            }
+            values["vx"] = max(-MAX_LINEAR_SPEED, min(MAX_LINEAR_SPEED, values["vx"]))
+            values["vy"] = max(-MAX_LINEAR_SPEED, min(MAX_LINEAR_SPEED, values["vy"]))
+            values["wz"] = max(-MAX_ANGULAR_SPEED, min(MAX_ANGULAR_SPEED, values["wz"]))
+            with self.state_lock:
+                if self.closing:
+                    raise ValueError("Waypoint tuner is shutting down")
+                self.command = values
+                self.last_heartbeat = time.monotonic()
+            return values
+
+        def stop_motion(self):
+            with self.state_lock:
+                self.command = {"vx": 0.0, "vy": 0.0, "wz": 0.0}
+                self.last_heartbeat = 0.0
+            self.cmd_pub.publish(Twist())
+
+        def save(self, payload):
+            values = _validated_waypoint_payload(payload)
+            with self.save_lock:
+                backup_path = _save_waypoints(self.waypoints_path, values)
+                with self.state_lock:
+                    for name in WAYPOINT_NAMES:
+                        self.waypoints[name] = values[name]
+                    self.waypoints["corridor_x"] = values["corridor_x"]
+                    route_via = self.waypoints["route_via"]
+                    route_via["ring_to_rotating"] = [
+                        [values["corridor_x"], values["ring"][1], values["rotating"][2]],
+                        [values["corridor_x"], values["rotating"][1], values["rotating"][2]],
+                    ]
+                    route_via["rotating_to_moving"] = [
+                        [values["corridor_x"], values["rotating"][1], values["moving"][2]],
+                        [values["corridor_x"], values["moving"][1], values["moving"][2]],
+                    ]
+                    saved_waypoints = copy.deepcopy(self.waypoints)
+            return backup_path, saved_waypoints
+
+        def start_server(self):
+            node = self
+
+            class Handler(BaseHTTPRequestHandler):
+                def _send_json(self, status, data):
+                    body = json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")
+                    self.send_response(status)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                def _read_json(self):
+                    length = int(self.headers.get("Content-Length", "0"))
+                    if length <= 0 or length > 16384:
+                        raise ValueError("Invalid JSON request size")
+                    payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                    if not isinstance(payload, dict):
+                        raise ValueError("Request body must be a JSON object")
+                    return payload
+
+                def do_GET(self):
+                    if self.path != "/state":
+                        self._send_json(404, {"error": "not found"})
+                        return
+                    self._send_json(200, node.state())
+
+                def do_POST(self):
+                    try:
+                        if self.path == "/stop":
+                            node.stop_motion()
+                            self._send_json(200, {"ok": True})
+                        elif self.path == "/cmd_vel":
+                            command = node.set_velocity(self._read_json())
+                            self._send_json(200, {"ok": True, "velocity": command})
+                        elif self.path == "/save":
+                            backup_path, waypoints = node.save(self._read_json())
+                            self._send_json(
+                                200,
+                                {"ok": True, "backup": backup_path, "waypoints": waypoints},
+                            )
+                        else:
+                            self._send_json(404, {"error": "not found"})
+                    except (ValueError, OSError, KeyError, TypeError) as error:
+                        self._send_json(400, {"error": str(error)})
+
+                def log_message(self, *_args):
+                    return
+
+            class LocalHTTPServer(ThreadingHTTPServer):
+                daemon_threads = True
+                allow_reuse_address = True
+
+            self.server = LocalHTTPServer(("127.0.0.1", port), Handler)
+            self.server_thread = threading.Thread(
+                target=self.server.serve_forever,
+                name="waypoint-tuner-http",
+                daemon=True,
+            )
+            self.server_thread.start()
+
+        def close(self):
+            with self.state_lock:
+                self.closing = True
+                self.command = {"vx": 0.0, "vy": 0.0, "wz": 0.0}
+                self.last_heartbeat = 0.0
+            if self.server is not None:
+                self.server.shutdown()
+                self.server.server_close()
+            if self.server_thread is not None:
+                self.server_thread.join(timeout=2.0)
+            self.cmd_pub.publish(Twist())
+
+    rclpy.init()
+    node = WaypointTunerNode()
+    try:
+        node.start_server()
+        node.get_logger().info(
+            "Waypoint tuner listening on http://127.0.0.1:{}/state".format(port)
+        )
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.close()
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+def _parse_map_yaml(path):
+    values = {}
+    for raw_line in Path(path).read_text(encoding="utf-8").splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if ":" not in line:
+            continue
+        key, value = (part.strip() for part in line.split(":", 1))
+        if key in ("image", "resolution", "origin"):
+            values[key] = value
+    image = values["image"].strip("'\"")
+    origin_text = values["origin"].strip().strip("[]")
+    origin = [float(value.strip()) for value in origin_text.split(",")]
+    if len(origin) < 3:
+        raise ValueError("Map origin must contain x, y, and yaw")
+    return {
+        "image": str((Path(path).parent / image).resolve()),
+        "resolution": float(values["resolution"]),
+        "origin": origin[:3],
+    }
+
+
+def _read_pgm(path):
+    data = Path(path).read_bytes()
+    position = 0
+
+    def token():
+        nonlocal position
+        while position < len(data):
+            if data[position] in b" \t\r\n":
+                position += 1
+            elif data[position] == ord("#"):
+                while position < len(data) and data[position] not in b"\r\n":
+                    position += 1
+            else:
+                break
+        start = position
+        while position < len(data) and data[position] not in b" \t\r\n#":
+            position += 1
+        return data[start:position].decode("ascii")
+
+    magic = token()
+    width, height, maximum = int(token()), int(token()), int(token())
+    if width <= 0 or height <= 0 or not 0 < maximum <= 65535:
+        raise ValueError("Invalid PGM dimensions or maximum value")
+    if magic == "P2":
+        pixel_data = re.sub(rb"#[^\r\n]*", b"", data[position:])
+        pixels = [int(value) for value in pixel_data.split()]
+    elif magic == "P5":
+        if position >= len(data) or data[position] not in b" \t\r\n":
+            raise ValueError("PGM header has no pixel separator")
+        if data[position:position + 2] == b"\r\n":
+            position += 2
+        else:
+            position += 1
+        raw = data[position:]
+        if maximum < 256:
+            pixels = list(raw[:width * height])
+        else:
+            pixels = [int.from_bytes(raw[i:i + 2], "big") for i in range(0, width * height * 2, 2)]
+    else:
+        raise ValueError("Only P2 and P5 PGM maps are supported")
+    if len(pixels) != width * height:
+        raise ValueError("PGM pixel data length does not match its dimensions")
+    grayscale = bytes(max(0, min(255, round(value * 255 / maximum))) for value in pixels)
+    rgb = bytearray(width * height * 3)
+    rgb[0::3] = grayscale
+    rgb[1::3] = grayscale
+    rgb[2::3] = grayscale
+    return width, height, bytes(rgb)
+
+
+def run_host_ui(port, map_yaml):
+    import gi
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import Gdk, GdkPixbuf, GLib, Gtk
+    import cairo
+
+    map_metadata = _parse_map_yaml(map_yaml)
+    map_width, map_height, map_rgb = _read_pgm(map_metadata["image"])
+    rowstride = map_width * 3
+    pixbuf = GdkPixbuf.Pixbuf.new_from_data(
+        map_rgb,
+        GdkPixbuf.Colorspace.RGB,
+        False,
+        8,
+        map_width,
+        map_height,
+        rowstride,
+    )
+    endpoint = "http://127.0.0.1:{}".format(int(port))
+
+    css = b"""
+    window { background: #101820; color: #e6edf3; }
+    label { color: #e6edf3; }
+    frame { background: #18232d; border: 1px solid #354553; border-radius: 7px; padding: 5px; }
+    frame > label { color: #66d9e8; font-weight: bold; }
+    button { background: #263744; color: #f3f6f8; border: 1px solid #435968; border-radius: 5px; padding: 5px 8px; }
+    button:hover { background: #344b5a; }
+    button.stop { background: #a9363c; color: white; font-weight: bold; }
+    button.save { background: #176b62; color: white; font-weight: bold; }
+    entry, spinbutton { background: #17232d; color: #e6edf3; border: 1px solid #405563; padding: 3px; }
+    """
+    provider = Gtk.CssProvider()
+    provider.load_from_data(css)
+    Gtk.StyleContext.add_provider_for_screen(
+        Gdk.Screen.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+    )
+
+    class WaypointWindow(Gtk.Window):
+        def __init__(self):
+            super().__init__(title="Abot 地图点位标定")
+            self.set_default_size(1180, 760)
+            self.set_resizable(True)
+            self.port = int(port)
+            self.state = {}
+            self.fields = {}
+            self.fields_initialized = False
+            self.pressed_keys = set()
+            self.pressed_buttons = set()
+            self.shift_pressed = False
+            self.rotated = False
+            self.last_error = "等待本机 ROS 2 服务…"
+            self.last_state_request = 0.0
+            self._build_ui(Gtk)
+            self.add_events(Gdk.EventMask.KEY_PRESS_MASK | Gdk.EventMask.KEY_RELEASE_MASK)
+            self.connect("key-press-event", self._key_press)
+            self.connect("key-release-event", self._key_release)
+            self.connect("focus-out-event", self._focus_out)
+            self.connect("destroy", self._destroy)
+            self._initialize_fields()
+            GLib.timeout_add(100, self._heartbeat)
+
+        def _request(self, method, path, payload=None):
+            data = None if payload is None else json.dumps(payload).encode("utf-8")
+            request = Request(
+                endpoint + path,
+                data=data,
+                headers={"Content-Type": "application/json"},
+                method=method,
+            )
+            with urlopen(request, timeout=0.20) as response:
+                return json.loads(response.read().decode("utf-8"))
+
+        def _build_ui(self, Gtk):
+            root = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            root.set_border_width(10)
+            self.add(root)
+            self.canvas = Gtk.DrawingArea()
+            self.canvas.set_size_request(600, 500)
+            self.canvas.connect("draw", self._draw_map)
+            root.pack_start(self.canvas, True, True, 0)
+
+            panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=7)
+            panel.set_size_request(380, -1)
+            root.pack_start(panel, False, True, 0)
+            self.pose_label = Gtk.Label(label="TF 等待中")
+            self.pose_label.set_xalign(0)
+            panel.pack_start(self.pose_label, False, False, 0)
+            self.velocity_label = Gtk.Label(label="速度 0.00 / 0.00 / 0.00")
+            self.velocity_label.set_xalign(0)
+            panel.pack_start(self.velocity_label, False, False, 0)
+            self.mode_label = Gtk.Label(label="键盘 W/S A/D Q/E，空格急停")
+            self.mode_label.set_xalign(0)
+            panel.pack_start(self.mode_label, False, False, 0)
+
+            rotate = Gtk.Button(label="旋转视图 90°")
+            rotate.connect("clicked", self._toggle_rotation)
+            panel.pack_start(rotate, False, False, 0)
+
+            frame = Gtk.Frame(label="站点坐标  x / y / yaw°")
+            panel.pack_start(frame, False, False, 0)
+            grid = Gtk.Grid(column_spacing=4, row_spacing=4)
+            grid.set_border_width(5)
+            frame.add(grid)
+            for col, title in enumerate(("站点", "X", "Y", "角度", "采当前")):
+                label = Gtk.Label(label=title)
+                grid.attach(label, col, 0, 1, 1)
+            labels = {
+                "clue": "线索点",
+                "ring": "环靶",
+                "rotating": "旋转靶",
+                "moving": "移动靶",
+                "finish": "终点",
+            }
+            for row, name in enumerate(WAYPOINT_NAMES, 1):
+                grid.attach(Gtk.Label(label=labels[name]), 0, row, 1, 1)
+                values = []
+                for col, (lower, upper, digits, step) in enumerate(
+                    ((-10, 10, 2, 0.01), (-10, 10, 2, 0.01), (-360, 360, 1, 0.1)),
+                    1,
+                ):
+                    spin = Gtk.SpinButton.new_with_range(lower, upper, step)
+                    spin.set_digits(digits)
+                    grid.attach(spin, col, row, 1, 1)
+                    values.append(spin)
+                self.fields[name] = values
+                button = Gtk.Button(label="设为" + labels[name])
+                button.connect("clicked", self._set_station, name)
+                grid.attach(button, 4, row, 1, 1)
+
+            corridor = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            panel.pack_start(corridor, False, False, 0)
+            corridor.pack_start(Gtk.Label(label="走廊 X"), False, False, 0)
+            self.corridor_spin = Gtk.SpinButton.new_with_range(-10, 10, 0.01)
+            self.corridor_spin.set_digits(2)
+            corridor.pack_start(self.corridor_spin, True, True, 0)
+            set_corridor = Gtk.Button(label="设为走廊 X")
+            set_corridor.connect("clicked", self._set_corridor)
+            corridor.pack_start(set_corridor, False, False, 0)
+
+            drive_frame = Gtk.Frame(label="按住微调")
+            panel.pack_start(drive_frame, False, False, 0)
+            drive_grid = Gtk.Grid(column_spacing=4, row_spacing=4)
+            drive_frame.add(drive_grid)
+            buttons = (
+                ("前进", 0, 1, "w"),
+                ("左移", 1, 2, "a"),
+                ("停止", 2, 2, "stop"),
+                ("右移", 3, 2, "d"),
+                ("后退", 2, 3, "s"),
+                ("左转", 1, 3, "q"),
+                ("右转", 3, 3, "e"),
+            )
+            for title, col, row, key in buttons:
+                button = Gtk.Button(label=title)
+                button_key = "button:" + key
+                button.add_events(
+                    Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK
+                )
+                button.connect("button-press-event", self._button_press, button_key)
+                button.connect("button-release-event", self._button_release, button_key)
+                drive_grid.attach(button, col, row, 1, 1)
+
+            stop = Gtk.Button(label="空格 / 立即停止")
+            stop.get_style_context().add_class("stop")
+            stop.connect("clicked", self._stop)
+            panel.pack_start(stop, False, False, 0)
+            save = Gtk.Button(label="保存并备份到 real_waypoints.yaml")
+            save.get_style_context().add_class("save")
+            save.connect("clicked", self._save)
+            panel.pack_start(save, False, False, 0)
+            self.status = Gtk.Label(label=self.last_error)
+            self.status.set_xalign(0)
+            self.status.set_line_wrap(True)
+            panel.pack_start(self.status, True, True, 0)
+
+        def _initialize_fields(self):
+            try:
+                state = self._request("GET", "/state")
+                self.state = state
+                waypoints = state["waypoints"]
+                for name in WAYPOINT_NAMES:
+                    for spin, value in zip(self.fields[name], waypoints[name]):
+                        spin.set_value(float(value))
+                self.corridor_spin.set_value(float(waypoints["corridor_x"]))
+                self.fields_initialized = True
+                self.last_error = "本机服务已连接"
+            except (URLError, TimeoutError, ValueError, KeyError) as error:
+                self.last_error = "等待本机服务：{}".format(error)
+
+        def _payload(self):
+            return {
+                "waypoints": {
+                    **{
+                        name: [spin.get_value() for spin in self.fields[name]]
+                        for name in WAYPOINT_NAMES
+                    },
+                    "corridor_x": self.corridor_spin.get_value(),
+                }
+            }
+
+        def _set_station(self, _button, name):
+            pose = self.state.get("x"), self.state.get("y"), self.state.get("yaw_deg")
+            if not self.state.get("tf_ok") or any(value is None for value in pose):
+                self.status.set_text("TF 尚未就绪，不能采点")
+                return
+            for spin, value in zip(self.fields[name], pose):
+                spin.set_value(value)
+            self.status.set_text("已将当前 TF 填入 {}".format(name))
+            self.canvas.queue_draw()
+
+        def _set_corridor(self, _button):
+            pose = self.state.get("x")
+            if not self.state.get("tf_ok") or pose is None:
+                self.status.set_text("TF 尚未就绪，不能采走廊 X")
+                return
+            self.corridor_spin.set_value(pose)
+            self.canvas.queue_draw()
+
+        def _save(self, _button):
+            try:
+                result = self._request("POST", "/save", self._payload())
+                self.state["waypoints"] = result["waypoints"]
+                self.status.set_text("已保存并备份：{}".format(result["backup"]))
+                self.canvas.queue_draw()
+            except (URLError, TimeoutError, ValueError, KeyError) as error:
+                self.status.set_text("保存失败：{}".format(error))
+
+        def _stop(self, *_args):
+            self.pressed_keys.clear()
+            self.pressed_buttons.clear()
+            self.shift_pressed = False
+            try:
+                self._request("POST", "/stop", {})
+                self.status.set_text("已发送停止指令")
+            except (URLError, TimeoutError, ValueError):
+                self.status.set_text("停止请求未送达；节点心跳超时会归零")
+
+        def _button_press(self, _widget, _event, key):
+            self.pressed_buttons.add(key)
+            return True
+
+        def _button_release(self, _widget, _event, key):
+            self.pressed_buttons.discard(key)
+            return True
+
+        def _focus_out(self, *_args):
+            self._stop()
+            return False
+
+        def _focused_editor(self):
+            focus = self.get_focus()
+            return isinstance(focus, (Gtk.Entry, Gtk.SpinButton))
+
+        def _key_press(self, _widget, event):
+            if self._focused_editor():
+                return False
+            key = Gdk.keyval_name(event.keyval).lower()
+            if key in ("space", "spacebar"):
+                self._stop()
+                return True
+            if key in ("w", "s", "a", "d", "q", "e"):
+                self.pressed_keys.add(key)
+                self.shift_pressed = bool(event.state & Gdk.ModifierType.SHIFT_MASK)
+                return True
+            return False
+
+        def _key_release(self, _widget, event):
+            key = Gdk.keyval_name(event.keyval).lower()
+            self.pressed_keys.discard(key)
+            self.shift_pressed = bool(event.state & Gdk.ModifierType.SHIFT_MASK)
+            return key in ("w", "s", "a", "d", "q", "e")
+
+        def _button_command(self):
+            keys = set(self.pressed_keys)
+            keys.update(item.split(":", 1)[1] for item in self.pressed_buttons)
+            linear = 0.08 if self.shift_pressed else 0.20
+            angular = 0.22 if self.shift_pressed else 0.55
+            return {
+                "vx": linear * (int("w" in keys) - int("s" in keys)),
+                "vy": linear * (int("a" in keys) - int("d" in keys)),
+                "wz": angular * (int("q" in keys) - int("e" in keys)),
+            }
+
+        def _heartbeat(self):
+            try:
+                self._request("POST", "/cmd_vel", self._button_command())
+                now = time.monotonic()
+                if now - self.last_state_request >= 0.20:
+                    self.state = self._request("GET", "/state")
+                    pose = self.state
+                    if not self.fields_initialized:
+                        waypoints = pose["waypoints"]
+                        for name in WAYPOINT_NAMES:
+                            for spin, value in zip(self.fields[name], waypoints[name]):
+                                spin.set_value(float(value))
+                        self.corridor_spin.set_value(float(waypoints["corridor_x"]))
+                        self.fields_initialized = True
+                    if pose.get("tf_ok"):
+                        self.pose_label.set_text(
+                            "TF map (x={:.2f}, y={:.2f}, yaw={:.1f}°)".format(
+                                pose["x"], pose["y"], pose["yaw_deg"]
+                            )
+                        )
+                    else:
+                        self.pose_label.set_text("TF map -> base_footprint 等待中")
+                    velocity = pose.get("velocity", {})
+                    self.velocity_label.set_text(
+                        "速度 {:.2f} / {:.2f} / {:.2f}".format(
+                            velocity.get("vx", 0.0),
+                            velocity.get("vy", 0.0),
+                            velocity.get("wz", 0.0),
+                        )
+                    )
+                    self.last_state_request = now
+                    self.last_error = "本机服务已连接"
+                    self.status.set_text(self.last_error)
+                    self.canvas.queue_draw()
+            except (URLError, TimeoutError, ValueError, KeyError) as error:
+                self.last_error = "本机服务连接中断：{}".format(error)
+                self.status.set_text(self.last_error)
+            return True
+
+        def _toggle_rotation(self, *_args):
+            self.rotated = not self.rotated
+            self.canvas.queue_draw()
+
+        def _pixel(self, x, y):
+            origin_x, origin_y, origin_yaw = self.state["map"]["origin"]
+            resolution = self.state["map"]["resolution"]
+            dx, dy = x - origin_x, y - origin_y
+            cosine, sine = math.cos(origin_yaw), math.sin(origin_yaw)
+            map_x = (cosine * dx + sine * dy) / resolution
+            map_y = (-sine * dx + cosine * dy) / resolution
+            return map_x, map_height - 1 - map_y
+
+        def _draw_map(self, _area, context, width, height):
+            context.set_source_rgb(0.07, 0.10, 0.13)
+            context.paint()
+            rotated_width = map_height if self.rotated else map_width
+            rotated_height = map_width if self.rotated else map_height
+            scale = min((width - 20) / rotated_width, (height - 20) / rotated_height)
+            offset_x = (width - rotated_width * scale) / 2
+            offset_y = (height - rotated_height * scale) / 2
+            context.save()
+            context.translate(offset_x, offset_y)
+            context.scale(scale, scale)
+            if self.rotated:
+                context.translate(map_height, 0)
+                context.rotate(math.pi / 2)
+            Gdk.cairo_set_source_pixbuf(context, pixbuf, 0, 0)
+            context.paint()
+            if self.state:
+                self._draw_overlays(context)
+            context.restore()
+            return False
+
+        def _draw_overlays(self, context):
+            def trace(points):
+                for index, point in enumerate(points):
+                    px, py = self._pixel(point[0], point[1])
+                    if index == 0:
+                        context.move_to(px, py)
+                    else:
+                        context.line_to(px, py)
+
+            context.save()
+            context.set_line_width(2.0)
+            context.set_source_rgba(1.0, 0.12, 0.78, 0.95)
+            for baffle in self.state["waypoints"].get("virtual_baffles", []):
+                trace(baffle)
+                context.stroke()
+
+            corridor_x = self.corridor_spin.get_value()
+            context.set_source_rgba(1.0, 0.78, 0.22, 0.9)
+            context.set_line_width(1.5)
+            context.set_dash([8, 7])
+            origin_x, origin_y, origin_yaw = map_metadata["origin"]
+            map_height_world = map_height * map_metadata["resolution"]
+            map_width_world = map_width * map_metadata["resolution"]
+            corners = []
+            for local_x, local_y in (
+                (0.0, 0.0),
+                (map_width_world, 0.0),
+                (0.0, map_height_world),
+                (map_width_world, map_height_world),
+            ):
+                corners.append((
+                    origin_x + math.cos(origin_yaw) * local_x - math.sin(origin_yaw) * local_y,
+                    origin_y + math.sin(origin_yaw) * local_x + math.cos(origin_yaw) * local_y,
+                ))
+            min_world_y = min(point[1] for point in corners)
+            max_world_y = max(point[1] for point in corners)
+            top = self._pixel(corridor_x, max_world_y)
+            bottom = self._pixel(corridor_x, min_world_y)
+            context.move_to(*top)
+            context.line_to(*bottom)
+            context.stroke()
+            context.set_dash([])
+
+            waypoints = self.state["waypoints"]
+            route = [waypoints["ring"]]
+            route.extend(waypoints.get("route_via", {}).get("ring_to_rotating", []))
+            route.append(waypoints["rotating"])
+            route.extend(waypoints.get("route_via", {}).get("rotating_to_moving", []))
+            route.append(waypoints["moving"])
+            context.set_source_rgba(0.12, 0.92, 0.94, 0.95)
+            context.set_line_width(3.0)
+            trace(route)
+            context.stroke()
+
+            station_labels = {
+                "clue": "线索",
+                "ring": "环靶",
+                "rotating": "旋转靶",
+                "moving": "移动靶",
+                "finish": "终点",
+            }
+            colors = {
+                "clue": (0.27, 0.75, 1.0),
+                "ring": (1.0, 0.58, 0.18),
+                "rotating": (0.80, 0.43, 1.0),
+                "moving": (0.35, 0.91, 0.48),
+                "finish": (1.0, 0.90, 0.25),
+            }
+            for name, label in station_labels.items():
+                point = waypoints.get(name)
+                if not point:
+                    continue
+                px, py = self._pixel(point[0], point[1])
+                context.set_source_rgb(*colors[name])
+                context.arc(px, py, 7.0, 0, 2 * math.pi)
+                context.fill()
+                context.set_source_rgb(0.04, 0.06, 0.08)
+                context.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+                context.set_font_size(12)
+                context.move_to(px + 9, py - 8)
+                context.show_text(label)
+
+            if waypoints.get("start"):
+                px, py = self._pixel(*waypoints["start"][:2])
+                context.set_source_rgb(0.95, 0.95, 0.95)
+                context.arc(px, py, 5, 0, 2 * math.pi)
+                context.fill()
+
+            if self.state.get("tf_ok"):
+                self._draw_robot(context)
+            context.restore()
+
+        def _draw_robot(self, context):
+            pose = self.state
+            yaw = math.radians(pose["yaw_deg"])
+            cosine, sine = math.cos(yaw), math.sin(yaw)
+            outline = ((0.215, 0.15), (0.215, -0.15), (-0.135, -0.15), (-0.135, 0.15))
+            points = []
+            for local_x, local_y in outline:
+                points.append((
+                    pose["x"] + cosine * local_x - sine * local_y,
+                    pose["y"] + sine * local_x + cosine * local_y,
+                ))
+            context.set_source_rgba(0.25, 1.0, 0.62, 0.25)
+            for index, point in enumerate(points):
+                px, py = self._pixel(*point)
+                context.move_to(px, py) if index == 0 else context.line_to(px, py)
+            context.close_path()
+            context.fill_preserve()
+            context.set_source_rgb(0.2, 1.0, 0.65)
+            context.set_line_width(3)
+            context.stroke()
+            front = (
+                pose["x"] + cosine * 0.24,
+                pose["y"] + sine * 0.24,
+            )
+            center = self._pixel(pose["x"], pose["y"])
+            tip = self._pixel(*front)
+            context.move_to(*center)
+            context.line_to(*tip)
+            context.stroke()
+
+        def _destroy(self, *_args):
+            try:
+                self._request("POST", "/stop", {})
+            except (URLError, TimeoutError, ValueError):
+                pass
+            Gtk.main_quit()
+
+    window = WaypointWindow()
+    window.show_all()
+    Gtk.main()
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--mode", choices=("node", "host-ui"), default="node")
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT)
+    parser.add_argument("--map-yaml", default="/ws/real_maps/field_map.yaml")
+    parser.add_argument("--waypoints-yaml", default="/ws/real_maps/real_waypoints.yaml")
+    args = parser.parse_args()
+    if args.mode == "host-ui":
+        run_host_ui(args.port, args.map_yaml)
+    else:
+        run_ros_node(args.port, args.map_yaml, args.waypoints_yaml)
+
+
+if __name__ == "__main__":
+    main()

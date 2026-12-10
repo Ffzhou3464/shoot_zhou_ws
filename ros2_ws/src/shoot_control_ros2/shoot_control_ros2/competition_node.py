@@ -1103,16 +1103,29 @@ class ShootControlNode(Node):
             and abs(velocity.angular.z) < angular_limit
         )
 
-    def _trim_pose(self, label, target_x, target_y, target_yaw_deg):
+    def _trim_pose(
+        self,
+        label,
+        target_x,
+        target_y,
+        target_yaw_deg,
+        position_tolerance=None,
+        yaw_tolerance_deg=None,
+        timeout_sec=None,
+    ):
         target_x, target_y, target_yaw_deg = self._field_pose(
             target_x, target_y, target_yaw_deg
         )
-        position_tolerance = 0.008 if self.use_sim_time else self.real_trim_pos_tolerance
-        yaw_tolerance = math.radians(
-            0.5 if self.use_sim_time else self.real_trim_yaw_tolerance_deg
-        )
+        if position_tolerance is None:
+            position_tolerance = 0.008 if self.use_sim_time else self.real_trim_pos_tolerance
+        if yaw_tolerance_deg is None:
+            yaw_tolerance_deg = (
+                0.5 if self.use_sim_time else self.real_trim_yaw_tolerance_deg
+            )
+        yaw_tolerance = math.radians(yaw_tolerance_deg)
         started = self.get_clock().now()
-        deadline = time.monotonic() + self.pose_trim_timeout_sec
+        timeout_sec = self.pose_trim_timeout_sec if timeout_sec is None else timeout_sec
+        deadline = time.monotonic() + timeout_sec
         target_yaw = math.radians(target_yaw_deg)
         stable = 0
         while rclpy.ok() and time.monotonic() < deadline:
@@ -2857,6 +2870,24 @@ class ShootControlNode(Node):
             )
             if not self._post_shot_dwell():
                 return False
+            if not self.use_sim_time and name in ("ring", "rotating"):
+                exit_x = max(
+                    float(self.real_waypoints["corridor_x"]) + 0.25,
+                    x - 0.55,
+                )
+                if not self._trim_pose(
+                    "{}_exit".format(name),
+                    exit_x,
+                    station_y,
+                    yaw_deg,
+                    position_tolerance=0.06,
+                    yaw_tolerance_deg=5.0,
+                    timeout_sec=4.0,
+                ):
+                    self.get_logger().warning(
+                        "Post-shot pullout failed for {}; stopping before Nav2 continues".format(name)
+                    )
+                    self._publish_stop()
 
         if not self.use_sim_time:
             target_meta = UInt8()

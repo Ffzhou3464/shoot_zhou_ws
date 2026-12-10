@@ -432,8 +432,8 @@ def generate(map_yaml):
 
     station_u = back_u + 1.29
     rotating_v = 0.5 * (b1_v + b2_v)
-    ring_v = _clamp(0.5 * (top_v + b1_v), b1_v + 0.40, top_v - 0.40)
-    moving_v = _clamp(0.5 * (b2_v + bot_v), bot_v + 0.40, b2_v - 0.40)
+    ring_v = _clamp(rotating_v + 1.10, b1_v + 0.40, top_v - 0.40)
+    moving_v = _clamp(rotating_v - 1.10, bot_v + 0.40, b2_v - 0.40)
     compartment_v = {
         "ring": (b1_v + 0.40, top_v - 0.40),
         "rotating": (b2_v + 0.40, b1_v - 0.40),
@@ -687,7 +687,7 @@ def format_yaml(waypoints):
         "  corridor_x: {:.2f}".format(waypoints["corridor_x"]),
         "  # 线索墙前识别点",
         "  clue: [{:.2f}, {:.2f}, {:.2f}]".format(*waypoints["clue"]),
-        "  # 环靶、旋转靶、移动靶站位（按各自挡板隔间实测居中）",
+        "  # 环靶和移动靶按距旋转靶 1.10 m 锚点定位，并限制在各自安全隔间",
         "  ring: [{:.2f}, {:.2f}, {:.2f}]".format(*waypoints["ring"]),
         "  rotating: [{:.2f}, {:.2f}, {:.2f}]".format(*waypoints["rotating"]),
         "  moving: [{:.2f}, {:.2f}, {:.2f}]".format(*waypoints["moving"]),

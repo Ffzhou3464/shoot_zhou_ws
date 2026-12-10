@@ -188,6 +188,7 @@ def run_ros_node(port):
             self.lateral_tolerance = 0.010
             self.pulse_ms = int(os.environ.get("SHOOT_PULSE_MS", "180") or 180)
             self.projectile_speed = 15.0
+            self.camera_to_muzzle_offset = 0.21
             self.auto_mode = ""
             self.auto_phase = ""
             self.auto_settled_since = None
@@ -345,11 +346,11 @@ def run_ros_node(port):
 
         def _detections_cb(self, message):
             now = time.monotonic()
-            stamp = getattr(message.header, "stamp", None)
-            if stamp is not None:
-                self.detections_stamp_ns = int(stamp.sec) * 1_000_000_000 + int(stamp.nanosec)
-            else:
-                self.detections_stamp_ns = 0
+            self.detections_stamp_ns = max(
+                (int(marker.header.stamp.sec) * 1_000_000_000
+                 + int(marker.header.stamp.nanosec) for marker in message.markers),
+                default=0,
+            )
             current = {}
             velocities = {}
             for marker in message.markers:
@@ -714,7 +715,8 @@ def run_ros_node(port):
                 source = "hub"
                 predict_sec = max(
                     0.0,
-                    age + marker[2] / self.projectile_speed + self.rotating_lead / 1000.0,
+                    age + max(0.0, marker[2] + self.camera_to_muzzle_offset)
+                    / self.projectile_speed + self.rotating_lead / 1000.0,
                 )
                 predicted_angle = rotating["angle"] + rotating["omega"] * predict_sec
                 local_x, local_y = ROTATING_TAG_LAYOUT[self.target_id]
@@ -739,7 +741,8 @@ def run_ros_node(port):
                 if marker is not None:
                     predict_sec = max(
                         0.0,
-                        age + marker[2] / self.projectile_speed + lead_ms / 1000.0,
+                        age + max(0.0, marker[2] + self.camera_to_muzzle_offset)
+                        / self.projectile_speed + lead_ms / 1000.0,
                     )
                     pred_x = marker[0] + vx * predict_sec
                     pred_y = marker[1] + vy * predict_sec
@@ -1011,7 +1014,7 @@ def run_ros_node(port):
             ):
                 fit = self._infer_rotating_target(self.target_id)
                 if fit is not None and fit["source"] == "fit":
-                    lead_sec = fit["z"] / self.projectile_speed + self.rotating_lead / 1000.0
+                    lead_sec = max(0.0, fit["z"] + self.camera_to_muzzle_offset) / self.projectile_speed + self.rotating_lead / 1000.0
                     self.locked_rotating_side = choose_rotating_intersection_side(
                         fit, self.target_id, self.rotating_omega,
                         lead_sec=lead_sec, max_shift=0.30,
@@ -1057,12 +1060,12 @@ def run_ros_node(port):
                                 and abs(rot["hub"][1]) < 0.15 * rot.get("scale", 1.0)
                             )
                             if side_crossing:
-                                fire_hit = abs(pred_x) <= 0.006 and (
-                                    abs(pred_y) <= 0.002
+                                fire_hit = abs(pred_x) <= 0.015 and (
+                                    abs(pred_y) <= 0.003
                                     or (
                                         self.prev_pred_y is not None
                                         and self.prev_pred_y * pred_y <= 0.0
-                                        and abs(pred_y) <= 0.008
+                                        and abs(pred_y) <= 0.010
                                     )
                                 )
                             else:
@@ -1090,10 +1093,10 @@ def run_ros_node(port):
                         )
                         if stopped and metrics is not None and history_ready:
                             pred_x = metrics[4]
-                            fire_hit = abs(pred_x) <= 0.003 or (
+                            fire_hit = abs(pred_x) <= 0.004 or (
                                 self.prev_pred_x is not None
                                 and self.prev_pred_x * pred_x <= 0.0
-                                and abs(pred_x) <= 0.008
+                                and abs(pred_x) <= 0.010
                             )
                             if fire_hit and self._fire_once():
                                 self._clear_auto()

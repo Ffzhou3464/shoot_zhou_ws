@@ -96,7 +96,7 @@ class OpenCVUVCCameraNode(Node):
         self.declare_parameter("width", 640)
         self.declare_parameter("height", 480)
         self.declare_parameter("fps", 60)
-        self.declare_parameter("buffer_size", 4)
+        self.declare_parameter("buffer_size", 1)
         self.declare_parameter("frame_id", "camera_optical_frame")
         self.declare_parameter("camera_info_file", "")
         self.declare_parameter("image_topic", "/camera/image_raw")

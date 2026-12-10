@@ -405,6 +405,7 @@ class TargetDetector(Node):
         self._roi_margin = 100
         if not self.simulation_mode:
             self._last_real_ring = None
+            self._last_real_ring_stamp = None
             self._last_real_ring_valid_wall = 0.0
             self._last_real_ring_full_search_wall = 0.0
             self._last_real_ring_matched_width = 0.0
@@ -474,6 +475,7 @@ class TargetDetector(Node):
         self.active_target_id = int(message.data)
         if self.active_target_id == 255 and not self.simulation_mode:
             self._last_real_ring = None
+            self._last_real_ring_stamp = None
             self._last_real_ring_valid_wall = 0.0
             self._last_real_ring_full_search_wall = 0.0
             self._last_real_ring_matched_width = 0.0
@@ -1170,10 +1172,12 @@ class TargetDetector(Node):
                 aruco_items.append((corners[index], target_id, tx, ty, tz, rvec, tvec))
 
         ring = None
+        ring_stamp = message.header.stamp
         now_wall = time.monotonic()
         ring_allowed = self.active_target_id in (None, 0)
         if not ring_allowed:
             self._last_real_ring = None
+            self._last_real_ring_stamp = None
             self._last_real_ring_valid_wall = 0.0
             self._last_real_ring_matched_width = 0.0
             self._last_real_ring_full_search_wall = 0.0
@@ -1193,23 +1197,27 @@ class TargetDetector(Node):
             )
             if ring is not None:
                 self._last_real_ring = ring
+                self._last_real_ring_stamp = message.header.stamp
                 self._last_real_ring_valid_wall = now_wall
             else:
                 ring = self._last_real_ring
+                ring_stamp = self._last_real_ring_stamp or message.header.stamp
         elif now_wall - self._last_real_ring_full_search_wall >= 0.2:
             ring = self._ring_detection(gray, raw_image)
             if ring is not None:
                 self._last_real_ring = ring
+                self._last_real_ring_stamp = message.header.stamp
                 self._last_real_ring_valid_wall = now_wall
         elif (
             self._last_real_ring is not None
             and now_wall - self._last_real_ring_valid_wall <= 0.5
         ):
             ring = self._last_real_ring
+            ring_stamp = self._last_real_ring_stamp or message.header.stamp
         if ring is not None:
             _px, _py, lateral, vertical, distance, _score = ring
             output.markers.append(self._marker(
-                0, message.header.stamp, lateral, vertical, distance,
+                0, ring_stamp, lateral, vertical, distance,
                 0.45, (0.95, 0.35, 0.15),
             ))
         self.detections_pub.publish(output)

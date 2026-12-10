@@ -477,7 +477,7 @@ class ShootControlNode(Node):
         self.latest_detections = {}
         self.target_seen_wall = {}
         self.latest_rotating_codes_wall = None
-        self.create_subscription(MarkerArray, "/target/detections", self._target_callback, 10)
+        self.create_subscription(MarkerArray, "/target/detections", self._target_callback, 1)
         self.rotating_history = deque(maxlen=8)
         self.rotating_angle_history = deque(maxlen=40)
         self.rotating_history_source = None
@@ -1490,6 +1490,21 @@ class ShootControlNode(Node):
             return True
         align_dx, _target_y = intersection
         skip_threshold = 0.015 if self.use_sim_time else 0.005
+        if not self.use_sim_time:
+            align_samples = [align_dx]
+            sample_deadline = time.monotonic() + 0.12
+            last_sample_stamp = observation.get("stamp_ns", 0) if observation else 0
+            while rclpy.ok() and len(align_samples) < 3 and time.monotonic() < sample_deadline:
+                sample = self._rotating_observation(target_id)
+                if sample is not None and sample.get("stamp_ns", 0) != last_sample_stamp:
+                    sample_intersection = self._rotating_intersection_dx(sample, locked_side)
+                    if sample_intersection is not None:
+                        align_samples.append(sample_intersection[0])
+                        last_sample_stamp = sample.get("stamp_ns", 0)
+                        observation = sample
+                self._spin_once(0.01)
+            align_samples.sort()
+            align_dx = align_samples[len(align_samples) // 2]
         if abs(align_dx) <= skip_threshold:
             return True
 
@@ -1551,6 +1566,35 @@ class ShootControlNode(Node):
         self._publish_stop()
         if not self._settle_robot("rotating target hub centering"):
             return False
+        if not self.use_sim_time and moved < 0.25:
+            observation = self._rotating_observation(target_id)
+            intersection = self._rotating_intersection_dx(observation, locked_side) if observation else None
+            if intersection is not None and abs(intersection[0]) > 0.010:
+                correction_deadline = time.monotonic() + 1.5
+                previous_pose = self._lookup_pose(timeout_sec=0.1)
+                if previous_pose is None:
+                    return False
+                while rclpy.ok() and time.monotonic() < correction_deadline and moved < 0.25:
+                    observation = self._rotating_observation(target_id)
+                    intersection = self._rotating_intersection_dx(observation, locked_side) if observation else None
+                    if intersection is None or abs(intersection[0]) <= 0.010:
+                        break
+                    command = Twist()
+                    correction_speed = self._clamp(-1.2 * intersection[0], -0.035, 0.035)
+                    if 0.0 < abs(correction_speed) < 0.035:
+                        correction_speed = math.copysign(0.035, correction_speed)
+                    command.linear.y = math.copysign(min(abs(correction_speed), (0.25 - moved) / 0.05), correction_speed)
+                    self.cmd_vel_pub.publish(command)
+                    self._spin_once(0.05)
+                    pose = self._lookup_pose(timeout_sec=0.05)
+                    if pose is None:
+                        self._publish_stop()
+                        return False
+                    moved += math.hypot(pose[0] - previous_pose[0], pose[1] - previous_pose[1])
+                    previous_pose = pose
+                self._publish_stop()
+                if not self._settle_robot("rotating target hub correction"):
+                    return False
         hub_x_text = (
             "UNAVAILABLE"
             if observation is None or observation["hub_x"] is None
@@ -1574,7 +1618,8 @@ class ShootControlNode(Node):
         lost_since = time.monotonic()
         prev_pred_x = None
         prev_pred_y = None
-        while rclpy.ok():
+        deadline = time.monotonic() + max(self.vision_timeout_sec, 35.0)
+        while rclpy.ok() and (self.use_sim_time or time.monotonic() < deadline):
             observation = self._rotating_observation(target_id)
             command = Twist()
             if observation is not None:
@@ -1651,6 +1696,9 @@ class ShootControlNode(Node):
                             not self.rotating_use_y
                             or self.rotating_y_low <= predicted_y <= self.rotating_y_high
                         )
+                        stable_required = (
+                            self.rotating_stable_frames if self.use_sim_time else 2
+                        )
                         x_confirm = abs(predicted_x - ROTATING_X_AIM) <= confirm_tolerance
                         if self.use_sim_time:
                             x_fire = abs(predicted_x - ROTATING_X_AIM) <= fire_tolerance
@@ -1659,12 +1707,12 @@ class ShootControlNode(Node):
                             and observation.get("hub_y") is not None
                             and abs(observation["hub_y"]) < 0.15 * observation.get("scale", 1.0)
                         ):
-                            x_fire = abs(predicted_x - ROTATING_X_AIM) <= 0.006 and (
-                                abs(predicted_y) <= 0.002
+                            x_fire = abs(predicted_x - ROTATING_X_AIM) <= 0.015 and (
+                                abs(predicted_y) <= 0.003
                                 or (
                                     prev_pred_y is not None
                                     and prev_pred_y * predicted_y <= 0.0
-                                    and abs(predicted_y) <= 0.008
+                                    and abs(predicted_y) <= 0.010
                                 )
                             )
                         else:
@@ -1715,8 +1763,6 @@ class ShootControlNode(Node):
                                 if angle_history_ready:
                                     prev_pred_x = predicted_x
                                     prev_pred_y = predicted_y
-                            stable = 0
-                            last_stamp = stamp_ns
                         if stamp_ns != last_logged_stamp:
                             angle_text = "UNAVAILABLE" if observation["angle"] is None else "{:.2f}".format(math.degrees(observation["angle"]))
                             self.get_logger().info(
@@ -1726,7 +1772,7 @@ class ShootControlNode(Node):
                                     target_id, source, observation["visible_count"], angle_text,
                                     observation["x"], observation["y"], velocity_text,
                                     predicted_x, predicted_y, lead * 1000.0,
-                                    stable, self.rotating_stable_frames,
+                                    stable, stable_required,
                                 )
                             )
                             last_logged_stamp = stamp_ns
@@ -1768,7 +1814,8 @@ class ShootControlNode(Node):
         last_logged_stamp = None
         lost_since = time.monotonic()
         prev_predicted = None
-        while rclpy.ok():
+        deadline = time.monotonic() + max(self.vision_timeout_sec, 18.0)
+        while rclpy.ok() and (self.use_sim_time or time.monotonic() < deadline):
             sample = self.latest_moving_center
             command = Twist()
             if sample is not None:
@@ -1794,10 +1841,10 @@ class ShootControlNode(Node):
                         if self.use_sim_time:
                             in_fire_window = abs(predicted - MOVING_AIM) <= MOVING_AIM_TOLERANCE
                         else:
-                            in_fire_window = abs(predicted - MOVING_AIM) <= 0.002 or (
+                            in_fire_window = abs(predicted - MOVING_AIM) <= 0.004 or (
                                 prev_predicted is not None
                                 and (prev_predicted - MOVING_AIM) * (predicted - MOVING_AIM) <= 0.0
-                                and abs(predicted - MOVING_AIM) <= 0.008
+                                and abs(predicted - MOVING_AIM) <= 0.010
                             )
                         if in_confirm_window:
                             if stamp_ns != last_stamp:

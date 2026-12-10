@@ -159,7 +159,7 @@ controller_server:
         enabled: true
         cost_power: 1
         cost_weight: 10.0
-        threshold_to_consider: 1.4
+        threshold_to_consider: 0.55
       GoalAngleCritic:                    # 目标朝向对齐权重（临近终点时调整车头角度；调大更早摆正车头；推荐 4.0~12.0）
         enabled: true
         cost_power: 1
@@ -189,7 +189,7 @@ controller_server:
         cost_power: 1
         cost_weight: 12.0
         offset_from_furthest: 5
-        threshold_to_consider: 1.4
+        threshold_to_consider: 0.55
       TwirlingCritic:                     # 抑制无意义原地打转/扭动权重（调大直行更稳不左右晃，过大影响原地转向；推荐 4.0~10.0）
         enabled: true
         twirling_cost_power: 1

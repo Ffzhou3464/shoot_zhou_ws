@@ -74,6 +74,7 @@ class ClueDetectionNode(Node):
         self.session = None
         self.ocr = None
         self.last_ocr_text = ""
+        self.last_ocr_min_score = 0.0
         self.last_fruit_confidence = 0.0
         self.client = None
         self.model_path = Path(str(self.get_parameter("fruit_model_path").value))
@@ -315,6 +316,14 @@ class ClueDetectionNode(Node):
             ocr_start = time.perf_counter()
             result, _ = ocr(frame, use_cls=False)
             ocr_ms += (time.perf_counter() - ocr_start) * 1000.0
+            scores = []
+            for item in (result or []):
+                if len(item) > 2:
+                    try:
+                        scores.append(float(item[2]))
+                    except (TypeError, ValueError):
+                        pass
+            self.last_ocr_min_score = min(scores) if scores else 0.0
             return " ".join(" ".join(str(item[1]) for item in (result or []) if len(item) > 1).split())
 
         def local_answer(text):
@@ -448,7 +457,11 @@ class ClueDetectionNode(Node):
 
         roi = image[:max(1, int(image.shape[0] * 0.82)), :]
         text = read_text(roi)
-        self.get_logger().info("RapidOCR ROI text: {}".format(text[:180] or "<empty>"))
+        self.get_logger().info(
+            "RapidOCR ROI text (min_score={:.2f}): {}".format(
+                self.last_ocr_min_score, text[:180] or "<empty>"
+            )
+        )
         self.last_ocr_text = text
         answer = local_answer(text)
         if answer is not None:
@@ -542,6 +555,7 @@ class ClueDetectionNode(Node):
         deadline = request_started + 8.5
         frame_deadline = request_started + 0.35
         self.last_ocr_text = ""
+        self.last_ocr_min_score = 0.0
         collected_frames = []
         last_ts = request_started
         while time.monotonic() < frame_deadline and len(collected_frames) < 3:
@@ -634,7 +648,12 @@ class ClueDetectionNode(Node):
             self._api_key()
             and (os.environ.get("DOUBAO_MODEL") or os.environ.get("DOUBAO_ENDPOINT_ID"))
         )
-        if has_doubao:
+        need_vlm = (
+            (math_answer not in range(1, 6))
+            or (fruit not in (6, 7, 8))
+            or (self.last_ocr_min_score < 0.88)
+        )
+        if has_doubao and need_vlm:
             if deadline - time.monotonic() < 1.5:
                 self.get_logger().warning(
                     "Skipping Doubao VLM check because the clue deadline has less than 1.5 s remaining"
@@ -650,6 +669,12 @@ class ClueDetectionNode(Node):
                         )
                     math_answer = visual_math
                 fruit = fruit or visual_fruit
+        elif has_doubao:
+            self.get_logger().info(
+                "Skipping Doubao VLM (math={}, fruit={}, last_ocr_min_score={:.2f})".format(
+                    math_answer, fruit, self.last_ocr_min_score
+                )
+            )
         if math_answer not in range(1, 6) or fruit not in (6, 7, 8):
             response.success = False
             response.message = "Clue incomplete: math={}, fruit={}; configure Doubao credentials/model for fallback".format(math_answer, fruit)

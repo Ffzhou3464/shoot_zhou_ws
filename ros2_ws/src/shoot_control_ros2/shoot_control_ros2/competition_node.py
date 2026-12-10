@@ -1112,6 +1112,8 @@ class ShootControlNode(Node):
         position_tolerance=None,
         yaw_tolerance_deg=None,
         timeout_sec=None,
+        settle=True,
+        max_linear_speed=None,
     ):
         target_x, target_y, target_yaw_deg = self._field_pose(
             target_x, target_y, target_yaw_deg
@@ -1138,6 +1140,17 @@ class ShootControlNode(Node):
             error_yaw = self._wrap_angle(target_yaw - yaw)
             distance = math.hypot(error_x, error_y)
             if distance <= position_tolerance and abs(error_yaw) <= yaw_tolerance:
+                if not settle:
+                    self.get_logger().info(
+                        "RESULT stage=pose_trim target={} status=SUCCEEDED tf_center=({:.3f},{:.3f}) "
+                        "target=({:.3f},{:.3f}) center_error_cm={:.2f} yaw_error_deg={:.2f} sim_sec={:.3f}".format(
+                            label,
+                            x, y, target_x, target_y,
+                            distance * 100.0, math.degrees(abs(error_yaw)),
+                            self._elapsed_sim(started),
+                        )
+                    )
+                    return True
                 stable += 1
                 self._publish_stop()
                 if stable >= 3:
@@ -1183,7 +1196,7 @@ class ShootControlNode(Node):
                     angular_limit = 0.30
                 else:
                     linear_gain = 2.2
-                    linear_limit = 0.22
+                    linear_limit = 0.22 if max_linear_speed is None else float(max_linear_speed)
                     angular_gain = 2.4
                     angular_limit = 0.60
                 command.linear.x = self._clamp(linear_gain * eff_x, -linear_limit, linear_limit)
@@ -1266,7 +1279,13 @@ class ShootControlNode(Node):
         if center_error > trim_threshold or yaw_error > yaw_threshold:
             if not self._navigate(label + "_precision_approach", x, target_y, yaw_deg):
                 return False
-        return self._trim_pose(label, x, target_y, yaw_deg)
+        return self._trim_pose(
+            label,
+            x,
+            target_y,
+            yaw_deg,
+            timeout_sec=None if self.use_sim_time else 5.0,
+        )
 
     def _reset_aim_history(self, target_id=None):
         self.rotating_history.clear()
@@ -2679,6 +2698,8 @@ class ShootControlNode(Node):
                 position_tolerance=0.06,
                 yaw_tolerance_deg=5.0,
                 timeout_sec=6.0,
+                settle=False,
+                max_linear_speed=0.45,
             ):
                 self.get_logger().warning(
                     "Post-shot pullout failed for {}; stopping before Nav2 continues".format(

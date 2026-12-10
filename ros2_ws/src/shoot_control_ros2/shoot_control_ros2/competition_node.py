@@ -2667,6 +2667,26 @@ class ShootControlNode(Node):
             routes = tuple((name, *wp[name], tid, None) for name, tid in (("ring", 0), ("rotating", rotating_id), ("moving", moving_id)))
             finish_goal = tuple(wp["finish"])
 
+        def pullout_from_bay(station_name, station_y_val, station_yaw_deg):
+            if self.use_sim_time or station_name not in ("ring", "rotating"):
+                return
+            exit_x = float(self.real_waypoints["corridor_x"])
+            if not self._trim_pose(
+                "{}_exit".format(station_name),
+                exit_x,
+                station_y_val,
+                station_yaw_deg,
+                position_tolerance=0.06,
+                yaw_tolerance_deg=5.0,
+                timeout_sec=6.0,
+            ):
+                self.get_logger().warning(
+                    "Post-shot pullout failed for {}; stopping before Nav2 continues".format(
+                        station_name
+                    )
+                )
+                self._publish_stop()
+
         def skip_target_shot(target_name, reason):
             if self.use_sim_time or not rclpy.ok():
                 return False
@@ -2674,11 +2694,14 @@ class ShootControlNode(Node):
             self.get_logger().warning(
                 "RESULT stage=shot_skipped target={} reason={}".format(target_name, reason)
             )
+            if entered_bay:
+                pullout_from_bay(name, station_y, yaw_deg)
             return True
 
         shots_sent = 0
         prev_y = None
         for index, (name, x, y, yaw_deg, target_id, entry_x) in enumerate(routes):
+            entered_bay = False
             station_y = y if not self.use_sim_time else y + BASE_LINK_OFFSET_X
             target_meta = UInt8()
             target_meta.data = 255 if not self.use_sim_time else int(target_id)
@@ -2737,6 +2760,7 @@ class ShootControlNode(Node):
                     continue
                 self.get_logger().error("Competition aborted while navigating {}".format(name))
                 return False
+            entered_bay = True
             prev_y = station_y
             if not self.use_sim_time:
                 target_meta.data = int(target_id)
@@ -2870,21 +2894,7 @@ class ShootControlNode(Node):
             )
             if not self._post_shot_dwell():
                 return False
-            if not self.use_sim_time and name in ("ring", "rotating"):
-                exit_x = float(self.real_waypoints["corridor_x"])
-                if not self._trim_pose(
-                    "{}_exit".format(name),
-                    exit_x,
-                    station_y,
-                    yaw_deg,
-                    position_tolerance=0.06,
-                    yaw_tolerance_deg=5.0,
-                    timeout_sec=6.0,
-                ):
-                    self.get_logger().warning(
-                        "Post-shot pullout failed for {}; stopping before Nav2 continues".format(name)
-                    )
-                    self._publish_stop()
+            pullout_from_bay(name, station_y, yaw_deg)
 
         if not self.use_sim_time:
             target_meta = UInt8()

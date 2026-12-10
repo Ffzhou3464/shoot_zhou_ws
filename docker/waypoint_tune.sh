@@ -34,6 +34,15 @@ container_log_pid=""
 
 export DISPLAY="${DISPLAY:-:0}"
 
+nav2_params_file="$ROOT/ros2_ws/src/shoot_bringup/config/nav2_params_real.yaml"
+for candidate in "${NAV2_PARAMS_YAML:-}" "$HOME/Desktop/nav2_params_real.yaml" "$HOME/桌面/nav2_params_real.yaml" "$ROOT/ros2_ws/src/shoot_bringup/config/nav2_params_real.yaml"; do
+    if [[ -n "$candidate" && -f "$candidate" ]]; then
+        nav2_params_file="$candidate"
+        break
+    fi
+done
+echo "Using Nav2 params: $nav2_params_file"
+
 for required in \
     "$ROOT/real_maps/field_map.yaml" \
     "$ROOT/real_maps/real_waypoints.yaml" \
@@ -43,7 +52,7 @@ for required in \
     "$ROOT/ros2_ws/src/abot_driver_ros2/config/driver.yaml" \
     "$ROOT/ros2_ws/src/abot_driver_ros2/config/hardware_ekf.yaml" \
     "$ROOT/ros2_ws/src/shoot_bringup/launch/real_car.launch.py" \
-    "$ROOT/ros2_ws/src/shoot_bringup/config/nav2_params_real.yaml" \
+    "$nav2_params_file" \
     "$ROOT/ros2_ws/src/shoot_bringup/config/fastdds_local_shm.xml" \
     "$ROOT/ros2_ws/src/shoot_bringup/scripts/scan_box_filter.py" \
     "$ROOT/ros2_ws/src/abot_model/urdf/abot_model.urdf" \
@@ -161,7 +170,7 @@ docker_args=(
     -v "$ROOT/ros2_ws/src/abot_driver_ros2/config/driver.yaml:/ws/ros2_ws/install/abot_driver_ros2/share/abot_driver_ros2/config/driver.yaml:ro"
     -v "$ROOT/ros2_ws/src/abot_driver_ros2/config/hardware_ekf.yaml:/ws/ros2_ws/install/abot_driver_ros2/share/abot_driver_ros2/config/hardware_ekf.yaml:ro"
     -v "$ROOT/ros2_ws/src/shoot_bringup/launch/real_car.launch.py:/ws/ros2_ws/install/shoot_bringup/share/shoot_bringup/launch/real_car.launch.py:ro"
-    -v "$ROOT/ros2_ws/src/shoot_bringup/config/nav2_params_real.yaml:/ws/ros2_ws/install/shoot_bringup/share/shoot_bringup/config/nav2_params_real.yaml:ro"
+    -v "$nav2_params_file:/ws/ros2_ws/install/shoot_bringup/share/shoot_bringup/config/nav2_params_real.yaml:ro"
     -v "$ROOT/ros2_ws/src/shoot_bringup/config/fastdds_local_shm.xml:/ws/ros2_ws/install/shoot_bringup/share/shoot_bringup/config/fastdds_local_shm.xml:ro"
     -v "$ROOT/ros2_ws/src/shoot_bringup/scripts/scan_box_filter.py:/ws/ros2_ws/install/shoot_bringup/lib/shoot_bringup/scan_box_filter.py:ro"
     -v "$ROOT/ros2_ws/src/abot_model/urdf/abot_model.urdf:/ws/ros2_ws/install/abot_model/share/abot_model/urdf/abot_model.urdf:ro"

@@ -49,6 +49,13 @@ if [[ -f "$shoot_config" ]]; then
         esac
     done < "$shoot_config"
 fi
+nav2_params_file="$ROOT/ros2_ws/src/shoot_bringup/config/nav2_params_real.yaml"
+for candidate in "${NAV2_PARAMS_YAML:-}" "$HOME/Desktop/nav2_params_real.yaml" "$HOME/桌面/nav2_params_real.yaml" "$ROOT/ros2_ws/src/shoot_bringup/config/nav2_params_real.yaml"; do
+    if [[ -n "$candidate" && -f "$candidate" ]]; then
+        nav2_params_file="$candidate"
+        break
+    fi
+done
 if [[ -z "${LIDAR_PORT:-}" ]]; then
     if [[ -e /dev/rplidar ]]; then
         LIDAR_PORT="/dev/rplidar"
@@ -906,8 +913,9 @@ docker_args=(
     -e "NUMEXPR_NUM_THREADS=${NUMEXPR_NUM_THREADS:-2}"
 )
 if [[ "${SHOOT_MOUNT_SRC:-1}" != 0 ]]; then
+    echo "Using Nav2 params: $nav2_params_file"
     host_paths=(
-        "$ROOT/ros2_ws/src/shoot_bringup/config/nav2_params_real.yaml"
+        "$nav2_params_file"
         "$ROOT/ros2_ws/src/shoot_bringup/config/real_waypoints.yaml"
         "$ROOT/ros2_ws/src/shoot_bringup/config/slam_toolbox.yaml"
         "$ROOT/ros2_ws/src/shoot_bringup/config/real_car.rviz"

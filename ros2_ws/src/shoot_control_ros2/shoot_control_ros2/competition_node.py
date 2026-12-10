@@ -1238,18 +1238,24 @@ class ShootControlNode(Node):
                 if not self.use_sim_time:
                     now = time.monotonic()
                     dt = max(0.01, min(0.2, now - prev_cmd_time))
-                    dvx = command.linear.x - prev_vx
-                    dvy = command.linear.y - prev_vy
-                    dv_norm = math.hypot(dvx, dvy)
-                    max_dv = 0.9 * dt
-                    if dv_norm > max_dv and dv_norm > 0.0:
-                        dv_scale = max_dv / dv_norm
-                        command.linear.x = prev_vx + dvx * dv_scale
-                        command.linear.y = prev_vy + dvy * dv_scale
-                    dwz = command.angular.z - prev_wz
-                    max_dwz = 1.8 * dt
-                    if abs(dwz) > max_dwz:
-                        command.angular.z = prev_wz + math.copysign(max_dwz, dwz)
+                    target_vx = command.linear.x
+                    target_vy = command.linear.y
+                    target_speed = math.hypot(target_vx, target_vy)
+                    prev_speed = math.hypot(prev_vx, prev_vy)
+                    if (
+                        target_speed > prev_speed
+                        and (prev_speed == 0.0 or target_vx * prev_vx + target_vy * prev_vy >= 0.0)
+                    ):
+                        clamped_speed = min(target_speed, prev_speed + 1.2 * dt)
+                        if target_speed > 0.0:
+                            scale = clamped_speed / target_speed
+                            command.linear.x = target_vx * scale
+                            command.linear.y = target_vy * scale
+                    target_wz = command.angular.z
+                    if abs(target_wz) > abs(prev_wz) and target_wz * prev_wz >= 0.0:
+                        max_wz = abs(prev_wz) + 2.4 * dt
+                        if abs(target_wz) > max_wz:
+                            command.angular.z = math.copysign(max_wz, target_wz)
                     prev_vx = command.linear.x
                     prev_vy = command.linear.y
                     prev_wz = command.angular.z

@@ -14,11 +14,11 @@ shoot_zhou_ws/
 ├── docs/
 │   ├── PROJECT_STRUCTURE.md
 ├── docker/
-│   ├── 99-shoot-car.rules
 │   ├── Dockerfile.real
 │   ├── entrypoint.sh
 │   ├── aim_shoot_tune.sh
 │   ├── run_real_car.sh
+│   ├── shoot_config.yaml
 │   └── README_DOCKER.md
 ├── real_maps/
 │   └── .gitkeep
@@ -53,7 +53,9 @@ shoot_zhou_ws/
 
 - `docker/Dockerfile.real`：目标平台 `linux/amd64`；安装 ROS Jazzy 导航、相机和视觉依赖；从仓库内 vendored 的 `ros2_ws/src/rplidar_ros` 构建 S2 驱动；复制 `ros2_ws/src` 并执行全量 `colcon build`，验证并预热 RapidOCR 模型。
 - `docker/entrypoint.sh`：source ROS Jazzy 与 overlay，并设置 `FASTRTPS_DEFAULT_PROFILES_FILE`。
+- `docker/shoot_config.yaml`：实车运行功能开关模板，可控制 RViz2、轻量摄像头预览、Soft AE、图像旋转和豆包思考模式。
 - `docker/run_real_car.sh`：host 网络/IPC、设备访问、地图和日志挂载；支持 `shell`、`slam`、`start`、`shoot`、`imu-cal` 等子命令。选定源码、launch 与 YAML 以只读热挂载覆盖，无需重建镜像；UVC 默认 640×480 MJPG/60 Hz、旋转 180°，锐度/对比度为 3/32，Soft AE 目标亮度 110、曝光上限 140；实车码边长 0.05 m、字典 `alvar_5x5`、固定相机靶距 1.35 m、检测处理率参数 120 Hz。实车完整导航流程默认 Nav2+MPPI，`fast_omni_executor:=false`；日志按模块存于 `real_logs/`。
+- 运行开关优先级：命令行显式环境变量 > `SHOOT_CONFIG_YAML` 指定文件 > 桌面 `shoot_config.yaml` > 仓内 `docker/shoot_config.yaml` > `real_maps/car_env.sh`。
 - `docker/aim_shoot_tune.sh`：以热挂载启动实车相机、目标检测和调参节点，再打开宿主机 GTK 3 瞄准调参窗口；快捷方式为 `~/Desktop/Abot瞄准调参.desktop`。
 - `shoot_control_ros2/scripts/aim_shoot_tuner.py`：`--mode node` 负责容器内 ROS 2 参数、遥测和预览传输，`--mode host-ui` 负责宿主机 GTK 3 控制台及准星/射击参数调整。
 - `docker/README_DOCKER.md`：当前实车架构、热挂载文件清单和 Docker 运行入口。

@@ -432,8 +432,8 @@ def generate(map_yaml):
 
     station_u = back_u + 1.29
     rotating_v = 0.5 * (b1_v + b2_v)
-    ring_v = _clamp(rotating_v + 1.10, b1_v + 0.40, top_v - 0.40)
-    moving_v = _clamp(rotating_v - 1.10, bot_v + 0.40, b2_v - 0.40)
+    ring_v = _clamp(0.5 * (top_v + b1_v), b1_v + 0.40, top_v - 0.40)
+    moving_v = _clamp(0.5 * (b2_v + bot_v), bot_v + 0.40, b2_v - 0.40)
     compartment_v = {
         "ring": (b1_v + 0.40, top_v - 0.40),
         "rotating": (b2_v + 0.40, b1_v - 0.40),
@@ -574,10 +574,12 @@ def generate(map_yaml):
             _nearest_sdf_safe_point((corridor_u, escape_v), route_clearance_local, resolution)
         ],
         "ring_to_rotating": [
-            _nearest_sdf_safe_point((corridor_u, b1_v), route_clearance_local, resolution)
+            _nearest_sdf_safe_point((corridor_u, ring_local[1]), route_clearance_local, resolution),
+            _nearest_sdf_safe_point((corridor_u, rotating_local[1]), route_clearance_local, resolution),
         ],
         "rotating_to_moving": [
-            _nearest_sdf_safe_point((corridor_u, b2_v), route_clearance_local, resolution)
+            _nearest_sdf_safe_point((corridor_u, rotating_local[1]), route_clearance_local, resolution),
+            _nearest_sdf_safe_point((corridor_u, moving_local[1]), route_clearance_local, resolution),
         ],
     }
 
@@ -587,8 +589,14 @@ def generate(map_yaml):
 
     waypoints["route_via"] = {
         "start_to_clue": [map_route_pose(via_local["start_to_clue"][0], waypoints["start"][2])],
-        "ring_to_rotating": [map_route_pose(via_local["ring_to_rotating"][0], waypoints["rotating"][2])],
-        "rotating_to_moving": [map_route_pose(via_local["rotating_to_moving"][0], waypoints["moving"][2])],
+        "ring_to_rotating": [
+            map_route_pose(point, waypoints["rotating"][2])
+            for point in via_local["ring_to_rotating"]
+        ],
+        "rotating_to_moving": [
+            map_route_pose(point, waypoints["moving"][2])
+            for point in via_local["rotating_to_moving"]
+        ],
         "moving_to_finish": [],
     }
     moving_to_finish_length = float(np.linalg.norm(
@@ -679,7 +687,7 @@ def format_yaml(waypoints):
         "  corridor_x: {:.2f}".format(waypoints["corridor_x"]),
         "  # 线索墙前识别点",
         "  clue: [{:.2f}, {:.2f}, {:.2f}]".format(*waypoints["clue"]),
-        "  # 环靶、旋转靶、移动靶站位（相邻靶位按 1.10 m 锚点求交安全隔间）",
+        "  # 环靶、旋转靶、移动靶站位（按各自挡板隔间实测居中）",
         "  ring: [{:.2f}, {:.2f}, {:.2f}]".format(*waypoints["ring"]),
         "  rotating: [{:.2f}, {:.2f}, {:.2f}]".format(*waypoints["rotating"]),
         "  moving: [{:.2f}, {:.2f}, {:.2f}]".format(*waypoints["moving"]),

@@ -21,8 +21,14 @@
 | `AIM_PIXEL_X/Y` | 空 | 留空时采用相机光心 |
 | `SHOOT_PULSE_MS` | `180` ms | 发射器脉冲时长 |
 | `fast_omni_executor` | `false` | 实车使用 Nav2+MPPI 控制路径 |
+| `shoot_config.yaml` | `docker/shoot_config.yaml` | 六项实车开关模板，可复制到 `~/Desktop/shoot_config.yaml` |
+| `enable_rviz` / `enable_rviz_camera` | `0` / `0` | 默认关闭 RViz2 与摄像头预览 |
+| `camera_debug_fps` | `10` Hz | 摄像头调试预览帧率，仅在预览开启时生效 |
+| `camera_soft_ae` / `camera_rotate_180` | `1` / `1` | 开启 Soft AE 与 180° 旋正 |
+| `doubao_disable_thinking` | `1` | 默认关闭豆包深度思考 |
+| `navigation_timeout_sec` / `vision_timeout_sec` | `45.0` / `12.0` s | `shoot_control.launch.py` 默认值，可由启动参数覆盖 |
 
-`real_maps/car_env.sh` 可覆盖启动脚本透传的环境变量，例如：
+开关配置优先级为命令行显式环境变量 > `SHOOT_CONFIG_YAML` 指定文件 > `~/Desktop/shoot_config.yaml`（或 `~/桌面/shoot_config.yaml`）> 仓内 `docker/shoot_config.yaml` > `real_maps/car_env.sh`。六项开关为 `enable_rviz`、`enable_rviz_camera`、`camera_debug_fps`、`camera_soft_ae`、`camera_rotate_180`、`doubao_disable_thinking`。`real_maps/car_env.sh` 还可保存其他本机环境变量，例如：
 
 ```bash
 export FIXED_TARGET_DISTANCE=1.35
@@ -37,9 +43,10 @@ export SHOOT_PULSE_MS=180
 ## 视觉链路
 
 - UVC 输出 640×480、MJPG、60 Hz。默认旋正 180° 并翻转 CameraInfo 光心；硬件锐度/对比度默认 3/32。Soft AE 以亮度 110 为目标，曝光上限 140，增益上限 75。
-- 实车 Alvar 5×5 检测先做 2× 放大解码；真实检出角点会生成局部灰度模板块，短暂漏检时在小范围内匹配接力。`ARUCO_LK_MAX_MISS=8` 在 60 Hz 下约覆盖 133 ms；匹配分数阈值为 0.72。画面 HUD 使用 ID 固定槽位显示检出与缺失状态。
+- Soft AE 启动时读取 V4L2 控件并自动选择可用别名，兼容旧版 `exposure_auto` / `exposure_absolute` 和 Ubuntu 24.04 常见的 `auto_exposure` / `exposure_time_absolute`。
+- 实车 Alvar 5×5 检测先做 2× 放大解码；真实检出角点会生成局部灰度模板块，短暂漏检时在小范围内匹配接力。`ARUCO_LK_MAX_MISS=8` 在 60 Hz 下约覆盖 133 ms；匹配分数阈值为 0.72。环靶站（`target_id == 0`）跳过 60 Hz ArUco 放大检测以降低 CPU 占用；画面 HUD 使用 ID 固定槽位显示检出与缺失状态。
 - 环形靶实车模板为 80×80 纯圆盘；模板命中后用同心椭圆层精修圆心，模板未命中时使用全帧同心椭圆检测回退。
-- 线索识别使用本地 ONNX 模型分类水果；数学题先由 RapidOCR 提取文字，再请求豆包文本 API，接口不可用时使用本地算术解析。车端按需配置 `DOUBAO_API_KEY='<本地填写>'` 与 `DOUBAO_MODEL='Doubao-Seed-2.1-lite'`（也可按接口配置 `DOUBAO_ENDPOINT_ID`）；真实凭据不写入仓库。
+- 线索识别采用双线程执行器和图像/服务独立回调组；取帧前最多等待 `0.25 s` 获取请求后的新鲜帧，超时后警告并使用最新缓存帧。水果 ONNX 线程限制为 `intra=2, inter=1`；数学题由 RapidOCR 识字后优先请求豆包文本 API，未配置或请求失败时使用本地算术解析。豆包默认超时 `4.0 s`、重试 `1` 次，识别服务总 deadline `8.5 s`；控制端最多请求 `2` 次，每次响应等待 `10.0 s`。模型名统一为 `Doubao-Seed-2.1-lite`。车端按需配置 `DOUBAO_API_KEY='<本地填写>'` 与 `DOUBAO_MODEL='Doubao-Seed-2.1-lite'`（也可按接口配置 `DOUBAO_ENDPOINT_ID`）；真实凭据不写入仓库。
 
 ## 原生桌面瞄准调参
 
@@ -62,6 +69,8 @@ export SHOOT_PULSE_MS=180
 ```
 
 视觉标定时，以车体中心距靶面 1.50 m 为例，扣除约 0.15 m 的相机前置量后，将相机到靶面的固定距离设为 1.35 m；按画面准星与实测落点调整 `AIM_PIXEL_X/Y` 等参数。建图时确认雷达路径和角度，结束后核对 `real_maps/field_map.yaml` 与图像文件。
+
+实车比赛采用逐靶降级策略：线索站位置误差或对齐失败只告警并继续识图/默认兜底；打靶站的非致命导航、对准或视觉失败会停止当前动作、跳过该靶并继续后续站点与终点；终点精对准失败时仍会停止并尝试停稳，随后播报 `end.mp3` 并发布完成标志。
 
 ## Git bundle 车端快进同步
 

@@ -2436,7 +2436,7 @@ class ShootControlNode(Node):
         started = self.get_clock().now()
         response = self._wait_future(
             self.clue_client.call_async(Trigger.Request()),
-            15.0,
+            10.0,
             "/clue_detection response",
         )
         if response is None or not response.success:

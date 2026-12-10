@@ -8,12 +8,18 @@
 ./docker/run_real_car.sh shell   # 进入镜像 shell
 ./docker/run_real_car.sh slam    # 在线建图
 ./docker/run_real_car.sh start   # 完整实车流程：硬件、感知、Nav2+MPPI 与比赛控制
+./docker/run_real_car.sh nav     # 单独运行实车导航栈
+./docker/run_real_car.sh control # 单独运行比赛控制节点
+./docker/run_real_car.sh auto-waypoints # 根据已保存地图生成实车点位
 ./docker/run_real_car.sh shoot   # 单独测试射击驱动
 ./docker/run_real_car.sh imu-cal # IMU 静止校准
+./docker/run_real_car.sh imu-monitor # 只运行 IMU 状态监视
 ./docker/aim_shoot_tune.sh       # 专用相机、目标检测与原生 GTK 3 调参窗口
 ```
 
 完整实车导航默认 `fast_omni_executor:=false`，由 Nav2+MPPI 控制。`slam` 启动在线 `slam_toolbox` 建图，不启动 Nav2 规划/控制。调参快捷方式为 `~/Desktop/Abot瞄准调参.desktop`；`aim_shoot_tuner.py` 的容器节点与宿主机 GTK 窗口分属 `--mode node` 和 `--mode host-ui`。
+
+`docker/shoot_config.yaml` 是实车运行功能开关模板，也可复制到车端桌面 `~/Desktop/shoot_config.yaml`。正式比赛默认 `enable_rviz: 0`、`enable_rviz_camera: 0`，节省双核 CPU；开关优先级为命令行显式环境变量 > `SHOOT_CONFIG_YAML` > 桌面配置 > 仓内模板 > `real_maps/car_env.sh`。
 
 ## 当前实车基线
 
@@ -22,8 +28,8 @@
 | 雷达 | RPLIDAR S2；脚本优先使用 `/dev/rplidar`，否则按 `/dev/serial/by-id/` 自动解析设备；DenseBoost、10 Hz。车端记录的安装偏航校准参考为 `laser_yaw=+176.64°`；`scan_box_filter` 在 `/scan_raw` 到 `/scan` 之间裁剪车体区域。 |
 | 相机 | Orbbec 第一代 Gemini 以 UVC 接入，`opencv_uvc`、640×480 MJPG、60 Hz；默认旋转 180° 并同步翻转 CameraInfo 光心；硬件 sharpness=3、contrast=32（设备支持控件时设置）。Soft AE 目标亮度 110，优先曝光至 70 后调增益，曝光硬上限 140、增益上限 75。 |
 | AR 目标 | tag 边长 0.05 m，`alvar_5x5`；2× 放大解码，局部模板块可接力最多 8 帧（`ARUCO_LK_MAX_MISS`），HUD 使用固定 ID 槽位。 |
-| 环形靶 | 实车使用从 `templates/52.png` 截取的 80×80 纯圆盘；模板中心由同心椭圆层精修，模板未命中时以整帧同心椭圆检测回退。 |
-| 线索识别 | 本地 ONNX 识别水果；RapidOCR 提取数学题文字后优先请求豆包文本 API，未配置或请求失败时使用本地算术解析。模型名为 `Doubao-Seed-2.1-lite`。 |
+| 环形靶 | 实车使用从 `templates/52.png` 截取的 80×80 纯圆盘；模板中心由同心椭圆层精修，模板未命中时以整帧同心椭圆检测回退。`target_id == 0` 时跳过 60 Hz ArUco 放大检测。 |
+| 线索识别 | 双线程执行器和图像/服务独立回调组；服务请求后最多等待 `0.25 s` 获取车辆停稳后的新鲜帧。水果 ONNX 线程为 `intra=2, inter=1`；RapidOCR 提取数学题后优先请求豆包，默认超时 `4.0 s`、重试 `1` 次，服务总 deadline `8.5 s`，控制端最多重试 `2` 次、单次等待 `10.0 s`。模型名为 `Doubao-Seed-2.1-lite`。 |
 | 音频 | 容器经临时请求/应答 FIFO 将相对 MP3 路径交给宿主机；宿主机校验路径后由 ffmpeg 播放，多个文件单进程 concat。检测到 paplay 时通过 WAV 管道并等待播放完成，否则走 ffmpeg PulseAudio 输出；退出时清理临时 FIFO 与桥接进程。 |
 
 更多实车默认参数（`FIXED_TARGET_DISTANCE=1.35`、`TARGET_RATE=120.0`、准星、脉冲等）以 `REAL_CAR_DEPLOY.md` 表格为准。真实 API 凭据只配置在车端 `real_maps/car_env.sh`；不要写入仓库。示例只使用占位符：
@@ -39,16 +45,17 @@ export DOUBAO_MODEL='Doubao-Seed-2.1-lite'
 
 默认 `SHOOT_MOUNT_SRC=1` 时，脚本将下列仓库源文件以 `:ro` 覆盖镜像安装位置；文件不存在时跳过：
 
-- `shoot_bringup/config/`：`nav2_params_real.yaml`、`real_waypoints.yaml`、`slam_toolbox.yaml`、`real_car.rviz`
-- `shoot_bringup/launch/real_car.launch.py`、`shoot_bringup/scripts/scan_box_filter.py`
+- `shoot_bringup/config/`：`nav2_params_real.yaml`、`real_waypoints.yaml`、`slam_toolbox.yaml`、`real_car.rviz`、`fastdds_local_shm.xml`
+- `shoot_bringup/launch/real_car.launch.py`、`shoot_bringup/scripts/scan_box_filter.py`、`field_overlay_publisher.py`
 - `abot_model/urdf/abot_model.urdf`
 - `abot_driver_ros2/config/driver.yaml`、`hardware_ekf.yaml`
 - `abot_driver_ros2/launch/hardware.launch.py`、`rplidar_ros2_template.launch.py`
 - `shoot_control_ros2/shoot_control_ros2/competition_node.py`、`shoot_control_ros2/scripts/aim_shoot_tuner.py`（挂载至 `/tmp`，仅供调参入口使用）、`shoot_control_ros2/launch/shoot_control.launch.py`
-- `shoot_vision_ros2/scripts/opencv_uvc_camera_node.py`、`target_detector_node.py`、`clue_detection_node.py`
+- `shoot_vision_ros2/launch/vision.launch.py`
+- `shoot_vision_ros2/scripts/opencv_uvc_camera_node.py`、`target_detector_node.py`、`clue_detection_node.py`、`illumination.py`
 - `shoot_vision_ros2/config/camera_calibration.yaml`
 
-设置 `SHOOT_MOUNT_SRC=0` 可关闭以上覆盖。调参入口还只读挂载 `shoot_vision_ros2/scripts/illumination.py`，并使用 `real_maps/car_env.sh` 作为本地运行配置。普通运行流程不调用 `/tmp/aim_shoot_tuner.py`。C++ 源文件、构建清单和未挂载资源不会因上述 Python/launch/YAML 热挂载而更新。
+以上为 `run_real_car.sh` 的 22 条只读热挂载映射。`illumination.py` 属于普通视觉热挂载，不是调参入口专属文件；`aim_shoot_tuner.py` 挂载至 `/tmp/aim_shoot_tuner.py`，仅由调参入口使用。设置 `SHOOT_MOUNT_SRC=0` 可关闭这些源码覆盖。C++ 源文件、构建清单和未挂载资源不会因上述 Python/launch/YAML 热挂载而更新。
 
 ## 部署与诊断
 

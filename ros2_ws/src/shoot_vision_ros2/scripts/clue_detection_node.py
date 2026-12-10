@@ -15,6 +15,8 @@ import numpy as np
 import rclpy
 from ament_index_python.packages import get_package_share_directory
 from cv_bridge import CvBridge
+from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
+from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import CameraInfo, Image
@@ -59,7 +61,10 @@ class ClueDetectionNode(Node):
         self.declare_parameter("illumination_target_luma", 128.0)
         self.bridge = CvBridge()
         self.frame_message = None
+        self.frame_received_monotonic = 0.0
         self.frame_lock = threading.Lock()
+        self._image_cb_group = MutuallyExclusiveCallbackGroup()
+        self._service_cb_group = MutuallyExclusiveCallbackGroup()
         self.undistort_image = bool(self.get_parameter("undistort_image").value)
         self.camera_matrix = None
         self.distortion = None
@@ -90,6 +95,7 @@ class ClueDetectionNode(Node):
             str(self.get_parameter("image_topic").value),
             self.image_callback,
             qos_profile_sensor_data,
+            callback_group=self._image_cb_group,
         )
         self.create_subscription(
             CameraInfo,
@@ -97,13 +103,19 @@ class ClueDetectionNode(Node):
             self.camera_info_callback,
             qos_profile_sensor_data,
         )
-        self.service = self.create_service(Trigger, "/clue_detection", self.detect_clue)
+        self.service = self.create_service(
+            Trigger,
+            "/clue_detection",
+            self.detect_clue,
+            callback_group=self._service_cb_group,
+        )
         self._warmup()
         self.get_logger().info("/clue_detection ready; expecting a full 640x480 camera frame")
 
     def image_callback(self, message):
         with self.frame_lock:
             self.frame_message = message
+            self.frame_received_monotonic = time.monotonic()
 
     def camera_info_callback(self, message):
         if len(message.k) != 9 or message.k[0] <= 0.0:
@@ -525,10 +537,24 @@ class ClueDetectionNode(Node):
             self.get_logger().warning("RapidOCR warmup unavailable: {}".format(error))
 
     def detect_clue(self, _request, response):
-        deadline = time.monotonic() + 8.5
+        request_started = time.monotonic()
+        deadline = request_started + 8.5
+        frame_deadline = request_started + 0.25
         self.last_ocr_text = ""
-        with self.frame_lock:
-            frame_message = self.frame_message
+        frame_message = None
+        while time.monotonic() < frame_deadline:
+            with self.frame_lock:
+                if self.frame_received_monotonic >= request_started:
+                    frame_message = self.frame_message
+            if frame_message is not None:
+                break
+            time.sleep(min(0.02, max(0.0, frame_deadline - time.monotonic())))
+        if frame_message is None:
+            with self.frame_lock:
+                frame_message = self.frame_message
+            self.get_logger().warning(
+                "No fresh camera frame arrived within 0.25 s of clue request; using latest available frame"
+            )
         if frame_message is None:
             response.success = False
             response.message = "No /camera/image_raw frame received"
@@ -599,11 +625,14 @@ class ClueDetectionNode(Node):
 def main(args=None):
     rclpy.init(args=args)
     node = ClueDetectionNode()
+    executor = MultiThreadedExecutor(num_threads=2)
+    executor.add_node(node)
     try:
-        rclpy.spin(node)
+        executor.spin()
     except KeyboardInterrupt:
         pass
     finally:
+        executor.shutdown()
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()

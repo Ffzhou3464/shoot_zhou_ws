@@ -11,7 +11,23 @@ CONTAINER_NAME="shoot_zhou_real_active"
 UI_PORT="${WAYPOINT_TUNER_PORT:-18766}"
 BASE_PORT="${BASE_PORT:-/dev/abot}"
 SHOOT_PORT="${SHOOT_PORT:-/dev/shoot}"
-LIDAR_PORT="${LIDAR_PORT:-/dev/rplidar}"
+if [[ -z "${LIDAR_PORT:-}" ]]; then
+    if [[ -e /dev/rplidar ]]; then
+        LIDAR_PORT="/dev/rplidar"
+    else
+        shopt -s nullglob
+        for candidate in /dev/serial/by-id/*b400e7a8b66def119b9ce7c2c169b110*; do
+            if [[ -e "$candidate" ]]; then
+                LIDAR_PORT="$candidate"
+                break
+            fi
+        done
+        shopt -u nullglob
+        if [[ -z "${LIDAR_PORT:-}" ]]; then
+            LIDAR_PORT="/dev/rplidar"
+        fi
+    fi
+fi
 HOST_UID="$(id -u)"
 container_started=false
 container_log_pid=""
@@ -89,7 +105,8 @@ trap 'exit 143' TERM
 setsid ros2 launch abot_driver_ros2 hardware.launch.py \
     base_port:="${BASE_PORT:-/dev/abot}" \
     shoot_port:="${SHOOT_PORT:-/dev/shoot}" \
-    perform_calibration:=false use_shooter:=false use_ekf:=true \
+    perform_calibration:=false imu_calibration_file:=/ws/real_maps/imu_calibration.yaml \
+    use_shooter:=false use_ekf:=true \
     > /ws/real_logs/waypoint_hardware.log 2>&1 &
 hardware_pid=$!
 
@@ -98,6 +115,9 @@ setsid ros2 launch shoot_bringup real_car.launch.py \
     use_camera:=false use_lidar:=true use_slam:=false \
     map:=/ws/real_maps/field_map.yaml \
     serial_port:="${LIDAR_PORT:-/dev/rplidar}" \
+    "serial_baudrate:=${LIDAR_BAUDRATE:-1000000}" \
+    "scan_mode:=${LIDAR_SCAN_MODE-DenseBoost}" \
+    "scan_frequency:=${LIDAR_SCAN_FREQUENCY:-10.0}" \
     > /ws/real_logs/waypoint_navigation.log 2>&1 &
 nav_pid=$!
 
@@ -149,6 +169,9 @@ docker_args=(
     -e "BASE_PORT=$BASE_PORT"
     -e "SHOOT_PORT=$SHOOT_PORT"
     -e "LIDAR_PORT=$LIDAR_PORT"
+    -e "LIDAR_BAUDRATE=${LIDAR_BAUDRATE:-1000000}"
+    -e "LIDAR_SCAN_MODE=${LIDAR_SCAN_MODE-DenseBoost}"
+    -e "LIDAR_SCAN_FREQUENCY=${LIDAR_SCAN_FREQUENCY:-10.0}"
     -e "WAYPOINT_TUNER_PORT=$UI_PORT"
 )
 

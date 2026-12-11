@@ -31,6 +31,21 @@ WAYPOINTS = (
 )
 
 
+def corridor_x_at(waypoints, y_val):
+    base_x = float(waypoints["corridor_x"])
+    ring = waypoints.get("ring")
+    moving = waypoints.get("moving")
+    if ring is not None and moving is not None:
+        delta_y = float(moving[1]) - float(ring[1])
+        if abs(delta_y) >= 0.05:
+            slope = max(
+                -0.25,
+                min(0.25, (float(moving[0]) - float(ring[0])) / delta_y),
+            )
+            return base_x + slope * (float(y_val) - float(ring[1]))
+    return base_x
+
+
 def load_waypoints():
     path = WAYPOINT_PATH if WAYPOINT_PATH.is_file() else FALLBACK_WAYPOINT_PATH
     with path.open(encoding="utf-8") as stream:
@@ -149,23 +164,24 @@ class FieldOverlayPublisher(Node):
         rotating = tuple(float(value) for value in wp["rotating"])
         moving = tuple(float(value) for value in wp["moving"])
         finish = tuple(float(value) for value in wp["finish"])
-        corridor_x = float(wp["corridor_x"])
         dy = clue[1] - start[1]
         escape_y = start[1] + (
             math.copysign(min(0.25, abs(dy) * 0.5), dy) if dy != 0.0 else 0.0
         )
         route_via = wp.get("route_via")
         if isinstance(route_via, dict):
-            start_fallback = [(corridor_x, escape_y, start[2])]
+            start_fallback = [(corridor_x_at(wp, escape_y), escape_y, start[2])]
             ring_rotating_fallback = [
-                (corridor_x, ring[1], ring[2]),
-                (corridor_x, rotating[1], rotating[2]),
+                (corridor_x_at(wp, ring[1]), ring[1], ring[2]),
+                (corridor_x_at(wp, rotating[1]), rotating[1], rotating[2]),
             ]
             rotating_moving_fallback = [
-                (corridor_x, rotating[1], rotating[2]),
-                (corridor_x, moving[1], moving[2]),
+                (corridor_x_at(wp, rotating[1]), rotating[1], rotating[2]),
+                (corridor_x_at(wp, moving[1]), moving[1], moving[2]),
             ]
-            moving_finish_fallback = [(corridor_x, moving[1], finish[2])]
+            moving_finish_fallback = [
+                (corridor_x_at(wp, moving[1]), moving[1], finish[2])
+            ]
             route = [start]
             route.extend(tuple(point) for point in route_via.get("start_to_clue", start_fallback))
             route.extend((clue, ring))
@@ -178,16 +194,16 @@ class FieldOverlayPublisher(Node):
             return route
         return [
             start,
-            (corridor_x, escape_y, start[2]),
+            (corridor_x_at(wp, escape_y), escape_y, start[2]),
             clue,
             ring,
-            (corridor_x, ring[1], ring[2]),
-            (corridor_x, rotating[1], rotating[2]),
+            (corridor_x_at(wp, ring[1]), ring[1], ring[2]),
+            (corridor_x_at(wp, rotating[1]), rotating[1], rotating[2]),
             rotating,
-            (corridor_x, rotating[1], rotating[2]),
-            (corridor_x, moving[1], moving[2]),
+            (corridor_x_at(wp, rotating[1]), rotating[1], rotating[2]),
+            (corridor_x_at(wp, moving[1]), moving[1], moving[2]),
             moving,
-            (corridor_x, moving[1], moving[2]),
+            (corridor_x_at(wp, moving[1]), moving[1], moving[2]),
             finish,
         ]
 

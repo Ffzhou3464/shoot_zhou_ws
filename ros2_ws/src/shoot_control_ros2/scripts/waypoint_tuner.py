@@ -40,6 +40,21 @@ def _finite_number(value, label):
     return number
 
 
+def corridor_x_at(waypoints, y_val):
+    base_x = float(waypoints["corridor_x"])
+    ring = waypoints.get("ring")
+    moving = waypoints.get("moving")
+    if ring is not None and moving is not None:
+        delta_y = float(moving[1]) - float(ring[1])
+        if abs(delta_y) >= 0.05:
+            slope = max(
+                -0.25,
+                min(0.25, (float(moving[0]) - float(ring[0])) / delta_y),
+            )
+            return base_x + slope * (float(y_val) - float(ring[1]))
+    return base_x
+
+
 def _load_yaml(path):
     import yaml
 
@@ -476,6 +491,7 @@ def run_host_ui(port, map_yaml):
             self.set_default_size(1160, 660)
             self.set_resizable(True)
             self.port = int(port)
+            self.map_yaml = Path(map_yaml)
             self.state = {}
             self.fields = {}
             self.fields_initialized = False
@@ -517,7 +533,7 @@ def run_host_ui(port, map_yaml):
             # 允许画布持有焦点并接收点击：点地图即可把焦点从右侧 SpinButton 抢回来
             self.canvas.set_can_focus(True)
             self.canvas.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
-            self.canvas.connect("draw", self._draw_map)
+            self.canvas.connect("draw", self._on_draw)
             self.canvas.connect("button-press-event", self._canvas_press)
             root.pack_start(self.canvas, True, True, 0)
 
@@ -710,7 +726,16 @@ def run_host_ui(port, map_yaml):
                 self.state["waypoints"] = result["waypoints"]
                 self.dirty = False
                 self.saved_notice = True
-                self._set_status("已保存并备份：{}".format(result["backup"]), "status-saved")
+                try:
+                    preview_path = self._export_preview()
+                    status = "已保存并备份：{}；预览图已更新：{}".format(
+                        result["backup"], preview_path
+                    )
+                except Exception as error:
+                    status = "已保存并备份：{}；预览图导出失败：{}".format(
+                        result["backup"], error
+                    )
+                self._set_status(status, "status-saved")
                 self.canvas.queue_draw()
             except (URLError, TimeoutError, ValueError, KeyError) as error:
                 self._set_status("保存失败：{}".format(error), "status-err")
@@ -852,9 +877,16 @@ def run_host_ui(port, map_yaml):
                 pixel_x, pixel_y = map_height - pixel_y, pixel_x
             return offset_x + pixel_x * scale, offset_y + pixel_y * scale
 
-        def _draw_map(self, area, context):
+        def _on_draw(self, area, context):
             width = area.get_allocated_width()
             height = area.get_allocated_height()
+            waypoints = self._preview_waypoints() if self.state else None
+            self._render_map(context, width, height, waypoints)
+            return False
+
+        def _render_map(
+            self, context, width, height, waypoints, draw_robot=True
+        ):
             context.set_source_rgb(0.07, 0.10, 0.13)
             context.paint()
             rotated_width = map_height if self.rotated else map_width
@@ -872,10 +904,32 @@ def run_host_ui(port, map_yaml):
             context.paint()
             context.restore()
 
-            if self.state:
-                self._draw_overlays(context, scale, offset_x, offset_y)
+            if waypoints is not None:
+                self._draw_overlays(
+                    context, scale, offset_x, offset_y, waypoints, draw_robot
+                )
             self._draw_legend(context, width, height)
-            return False
+
+        def _export_preview(self):
+            width = 1000
+            rotated_width = map_height if self.rotated else map_width
+            rotated_height = map_width if self.rotated else map_height
+            height = max(1, int(round(width * rotated_height / float(rotated_width))))
+            preview_path = self.map_yaml.with_name("waypoints_preview.png")
+            surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, width, height)
+            try:
+                context = cairo.Context(surface)
+                self._render_map(
+                    context,
+                    width,
+                    height,
+                    self._preview_waypoints(),
+                    draw_robot=False,
+                )
+                surface.write_to_png(str(preview_path))
+            finally:
+                surface.finish()
+            return preview_path
 
         def _preview_waypoints(self):
             waypoints = dict(self.state["waypoints"])
@@ -894,7 +948,9 @@ def run_host_ui(port, map_yaml):
             waypoints["route_via"] = route_via
             return waypoints
 
-        def _draw_overlays(self, context, scale, offset_x, offset_y):
+        def _draw_overlays(
+            self, context, scale, offset_x, offset_y, waypoints, draw_robot=True
+        ):
             def trace(points):
                 for index, point in enumerate(points):
                     px, py = self._to_screen(
@@ -905,7 +961,6 @@ def run_host_ui(port, map_yaml):
                     else:
                         context.line_to(px, py)
 
-            waypoints = self._preview_waypoints()
             context.set_line_width(2.0)
             context.set_source_rgba(1.0, 0.12, 0.78, 0.95)
             for baffle in waypoints.get("virtual_baffles", []) or []:
@@ -915,7 +970,6 @@ def run_host_ui(port, map_yaml):
             if "no_go_offset" in waypoints:
                 self._draw_no_go_wall(context, waypoints, trace)
 
-            corridor_x = waypoints["corridor_x"]
             context.set_source_rgba(1.0, 0.78, 0.22, 0.9)
             context.set_line_width(1.5)
             context.set_dash([8, 7])
@@ -936,10 +990,18 @@ def run_host_ui(port, map_yaml):
             min_world_y = min(point[1] for point in corners)
             max_world_y = max(point[1] for point in corners)
             top = self._to_screen(
-                corridor_x, max_world_y, scale, offset_x, offset_y
+                corridor_x_at(waypoints, max_world_y),
+                max_world_y,
+                scale,
+                offset_x,
+                offset_y,
             )
             bottom = self._to_screen(
-                corridor_x, min_world_y, scale, offset_x, offset_y
+                corridor_x_at(waypoints, min_world_y),
+                min_world_y,
+                scale,
+                offset_x,
+                offset_y,
             )
             context.move_to(*top)
             context.line_to(*bottom)
@@ -1005,7 +1067,7 @@ def run_host_ui(port, map_yaml):
                 dx, dy = label_offsets.get(name, (9, -10))
                 self._draw_text_label(context, px + dx, py + dy, label)
 
-            if self.state.get("tf_ok"):
+            if draw_robot and self.state.get("tf_ok"):
                 robot_x, robot_y = self._to_screen(
                     self.state["x"], self.state["y"], scale, offset_x, offset_y
                 )

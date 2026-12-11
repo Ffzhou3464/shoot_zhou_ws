@@ -2576,17 +2576,7 @@ class ShootControlNode(Node):
         )
 
     def _adaptive_corridor_x(self, y_val):
-        ring = self.real_waypoints["ring"]
-        rotating = self.real_waypoints["rotating"]
-        moving = self.real_waypoints["moving"]
-        base_x = float(self.real_waypoints["corridor_x"])
-        y_span = float(moving[1]) - float(ring[1])
-        if abs(y_span) > 0.20:
-            slope = self._clamp(
-                (float(moving[0]) - float(ring[0])) / y_span, -0.25, 0.25
-            )
-            return base_x + slope * (float(y_val) - float(rotating[1]))
-        return base_x
+        return float(self.real_waypoints["corridor_x"])
 
     def _direct_bay_transfer(self, route_name, prev_y, target_x, target_y, target_yaw_deg):
         exit_x = self._adaptive_corridor_x(prev_y)
@@ -2621,14 +2611,14 @@ class ShootControlNode(Node):
         )
         if not self._trim_pose(
             route_name + "_corridor", enter_x, target_y, target_yaw_deg,
-            position_tolerance=0.05, yaw_tolerance_deg=4.0,
+            position_tolerance=0.025, yaw_tolerance_deg=4.0,
             timeout_sec=corridor_timeout, settle=False,
             max_linear_speed=self.direct_bay_speed,
         ):
             self._publish_stop()
             return False
         self._publish_stop()
-        if not self._sleep_sim_time(0.05, route_name + "_corridor_brake"):
+        if not self._sleep_sim_time(0.15, route_name + "_corridor_brake"):
             return False
         pose = self._lookup_pose(timeout_sec=0.1)
         if pose is None:
@@ -3074,7 +3064,7 @@ class ShootControlNode(Node):
                 exit_x,
                 station_y_val,
                 station_yaw_deg,
-                position_tolerance=0.05,
+                position_tolerance=0.025,
                 yaw_tolerance_deg=4.0,
                 timeout_sec=timeout_sec,
                 settle=False,
@@ -3338,10 +3328,10 @@ class ShootControlNode(Node):
             dx = float(approach_origin[0]) - float(finish_goal[0])
             dy = float(approach_origin[1]) - float(finish_goal[1])
             dist = math.hypot(dx, dy)
-            if dist > 0.20:
+            if dist > 0.34:
                 finish_stage_goal = (
-                    float(finish_goal[0]) + 0.18 * dx / dist,
-                    float(finish_goal[1]) + 0.18 * dy / dist,
+                    float(finish_goal[0]) + 0.32 * dx / dist,
+                    float(finish_goal[1]) + 0.32 * dy / dist,
                     float(finish_goal[2]),
                 )
             else:

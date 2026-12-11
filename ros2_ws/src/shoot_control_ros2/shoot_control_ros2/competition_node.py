@@ -1232,6 +1232,20 @@ class ShootControlNode(Node):
         prev_wz = 0.0
         prev_cmd_time = time.monotonic()
         int_x = 0.0
+        x_min = None
+        x_max = None
+        max_yaw_err_deg = 0.0
+        max_track_x_err_cm = 0.0
+
+        def straightness_suffix():
+            x_span = (
+                "({:.3f}..{:.3f})".format(x_min, x_max)
+                if x_min is not None else "(None..None)"
+            )
+            suffix = " x_span={} max_yaw_deg={:.2f}".format(x_span, max_yaw_err_deg)
+            if hold_x:
+                suffix += " max_x_err_cm={:.2f}".format(max_track_x_err_cm)
+            return suffix
 
         def within_position(px, py, tolerance):
             if x_range is not None:
@@ -1247,15 +1261,21 @@ class ShootControlNode(Node):
             error_y = target_y - y
             error_yaw = self._wrap_angle(target_yaw - yaw)
             distance = math.hypot(error_x, error_y)
+            x_min = x if x_min is None else min(x_min, x)
+            x_max = x if x_max is None else max(x_max, x)
+            max_yaw_err_deg = max(max_yaw_err_deg, math.degrees(abs(error_yaw)))
+            if hold_x:
+                max_track_x_err_cm = max(max_track_x_err_cm, abs(target_x - x) * 100.0)
             if within_position(x, y, position_tolerance) and abs(error_yaw) <= yaw_tolerance:
                 if not settle:
                     self.get_logger().info(
                         "RESULT stage=pose_trim target={} status=SUCCEEDED tf_center=({:.3f},{:.3f}) "
-                        "target=({:.3f},{:.3f}) center_error_cm={:.2f} yaw_error_deg={:.2f} sim_sec={:.3f}".format(
+                        "target=({:.3f},{:.3f}) center_error_cm={:.2f} yaw_error_deg={:.2f} sim_sec={:.3f}{}".format(
                             label,
                             x, y, target_x, target_y,
                             distance * 100.0, math.degrees(abs(error_yaw)),
                             self._elapsed_sim(started),
+                            straightness_suffix(),
                         )
                     )
                     return True
@@ -1276,12 +1296,13 @@ class ShootControlNode(Node):
                     ok = within_position(final_pose[0], final_pose[1], position_tolerance) and final_yaw_error <= yaw_tolerance
                     self.get_logger().info(
                         "RESULT stage=pose_trim target={} status={} tf_center=({:.3f},{:.3f}) "
-                        "target=({:.3f},{:.3f}) center_error_cm={:.2f} yaw_error_deg={:.2f} sim_sec={:.3f}".format(
+                        "target=({:.3f},{:.3f}) center_error_cm={:.2f} yaw_error_deg={:.2f} sim_sec={:.3f}{}".format(
                             label,
                             "SUCCEEDED" if ok else "OUT_OF_TOLERANCE",
                             final_pose[0], final_pose[1], target_x, target_y,
                             final_error * 100.0, math.degrees(final_yaw_error),
                             self._elapsed_sim(started),
+                            straightness_suffix(),
                         )
                     )
                     if self.use_sim_time or ok:
@@ -1331,6 +1352,7 @@ class ShootControlNode(Node):
                         desired_x = target_x
                         line_slope = 0.0
                     track_error_x = desired_x - x
+                    max_track_x_err_cm = max(max_track_x_err_cm, abs(track_error_x) * 100.0)
                     eff_track_x = track_error_x - 0.10 * v_map_cur_x
                     v_map_y = self._clamp(
                         linear_gain * eff_map_y, -linear_limit, linear_limit
@@ -1438,7 +1460,7 @@ class ShootControlNode(Node):
                 return True
         self.get_logger().error(
             "RESULT stage=pose_trim target={} status=TIMEOUT tf_center={} target=({:.3f},{:.3f}) "
-            "center_error_cm={} yaw_error_deg={} sim_sec={:.3f}".format(
+            "center_error_cm={} yaw_error_deg={} sim_sec={:.3f}{}".format(
                 label,
                 None if pose is None else "({:.3f},{:.3f})".format(pose[0], pose[1]),
                 target_x,
@@ -1450,6 +1472,7 @@ class ShootControlNode(Node):
                     math.degrees(abs(self._wrap_angle(target_yaw - pose[2])))
                 ),
                 self._elapsed_sim(started),
+                straightness_suffix(),
             )
         )
         return False
@@ -1463,10 +1486,20 @@ class ShootControlNode(Node):
             return False
         center_error = math.hypot(expected_x - pose[0], expected_y - pose[1])
         yaw_error = abs(self._wrap_angle(math.radians(expected_yaw_deg) - pose[2]))
+        pos_tol = (
+            0.010
+            if (not self.use_sim_time and label in ("ring", "rotating", "moving"))
+            else self.real_trim_pos_tolerance
+        )
+        yaw_tol_deg = (
+            1.0
+            if (not self.use_sim_time and label in ("ring", "rotating", "moving"))
+            else self.real_trim_yaw_tolerance_deg
+        )
         if (
             not self.use_sim_time
-            and center_error <= self.real_trim_pos_tolerance
-            and yaw_error <= math.radians(self.real_trim_yaw_tolerance_deg)
+            and center_error <= pos_tol
+            and yaw_error <= math.radians(yaw_tol_deg)
             and self._robot_is_stopped()
         ):
             return True
@@ -1480,6 +1513,8 @@ class ShootControlNode(Node):
             x,
             target_y,
             yaw_deg,
+            position_tolerance=None if self.use_sim_time else pos_tol,
+            yaw_tolerance_deg=None if self.use_sim_time else yaw_tol_deg,
             timeout_sec=None if self.use_sim_time else 5.0,
         )
 
@@ -2716,13 +2751,13 @@ class ShootControlNode(Node):
             return False
         enter_distance = math.hypot(target_x - pose[0], target_y - pose[1])
         enter_timeout = max(
-            6.0,
+            10.0,
             enter_distance / max(0.2, self.direct_bay_speed) * 2.5 + 2.0,
         )
         if not self._trim_pose(
             route_name + "_enter", target_x, target_y, target_yaw_deg,
-            position_tolerance=self.real_trim_pos_tolerance,
-            yaw_tolerance_deg=self.real_trim_yaw_tolerance_deg,
+            position_tolerance=0.010,
+            yaw_tolerance_deg=1.0,
             timeout_sec=enter_timeout, settle=True,
             max_linear_speed=self.direct_bay_speed,
         ):
@@ -3342,9 +3377,9 @@ class ShootControlNode(Node):
             ):
                 direct_transfer_done = self._trim_pose(
                     "clue_to_ring_direct", x, station_y, yaw_deg,
-                    position_tolerance=self.real_trim_pos_tolerance,
-                    yaw_tolerance_deg=self.real_trim_yaw_tolerance_deg,
-                    timeout_sec=8.0, settle=True,
+                    position_tolerance=0.010,
+                    yaw_tolerance_deg=1.0,
+                    timeout_sec=10.0, settle=True,
                     max_linear_speed=self.direct_bay_speed,
                 )
                 if not direct_transfer_done:
@@ -3542,9 +3577,9 @@ class ShootControlNode(Node):
                 end_arrived = self._trim_pose(
                     "end_translation",
                     *finish_goal,
-                    position_tolerance=0.04,
-                    yaw_tolerance_deg=4.0,
-                    timeout_sec=8.0,
+                    position_tolerance=0.010,
+                    yaw_tolerance_deg=1.0,
+                    timeout_sec=12.0,
                     settle=True,
                     max_linear_speed=self.direct_bay_speed,
                 )
@@ -3559,10 +3594,10 @@ class ShootControlNode(Node):
             if not self._trim_pose(
                 "finish",
                 *finish_pose,
-                timeout_sec=None if self.use_sim_time else 6.0,
-                position_tolerance=0.008 if self.use_sim_time else 0.04,
-                yaw_tolerance_deg=0.5 if self.use_sim_time else 4.0,
-                settle=self.use_sim_time,
+                timeout_sec=None if self.use_sim_time else 10.0,
+                position_tolerance=0.008 if self.use_sim_time else 0.010,
+                yaw_tolerance_deg=0.5 if self.use_sim_time else 1.0,
+                settle=True,
                 max_linear_speed=None if self.use_sim_time else 0.45,
             ):
                 if self.use_sim_time:

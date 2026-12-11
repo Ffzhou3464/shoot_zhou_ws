@@ -34,6 +34,12 @@ def generate_launch_description():
             DeclareLaunchArgument("vision_timeout_sec", default_value="12.0"),
             DeclareLaunchArgument("moving_fire_lead", default_value="0.0"),
             DeclareLaunchArgument("rotating_fire_lead", default_value="0.0"),
+            DeclareLaunchArgument("rotating_fire_x_tol", default_value="0.015"),
+            DeclareLaunchArgument("rotating_cross_tol", default_value="0.010"),
+            DeclareLaunchArgument("moving_cross_tol", default_value="0.010"),
+            DeclareLaunchArgument("hub_smooth_alpha", default_value="0.25"),
+            DeclareLaunchArgument("direct_bay_transfer", default_value="true"),
+            DeclareLaunchArgument("direct_bay_speed", default_value="0.45"),
             DeclareLaunchArgument("omni_cruise_speed", default_value="0.68"),
             DeclareLaunchArgument("omni_corner_speed", default_value="0.34"),
             DeclareLaunchArgument("fast_omni_executor", default_value="true"),
@@ -101,6 +107,12 @@ def generate_launch_description():
                         "rotating_fire_lead": ParameterValue(
                             LaunchConfiguration("rotating_fire_lead"), value_type=float
                         ),
+                        "rotating_fire_x_tol": ParameterValue(LaunchConfiguration("rotating_fire_x_tol"), value_type=float),
+                        "rotating_cross_tol": ParameterValue(LaunchConfiguration("rotating_cross_tol"), value_type=float),
+                        "moving_cross_tol": ParameterValue(LaunchConfiguration("moving_cross_tol"), value_type=float),
+                        "hub_smooth_alpha": ParameterValue(LaunchConfiguration("hub_smooth_alpha"), value_type=float),
+                        "direct_bay_transfer": ParameterValue(LaunchConfiguration("direct_bay_transfer"), value_type=bool),
+                        "direct_bay_speed": ParameterValue(LaunchConfiguration("direct_bay_speed"), value_type=float),
                         "rotating_y_high": ParameterValue(
                             LaunchConfiguration("rotating_y_high"), value_type=float
                         ),

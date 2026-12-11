@@ -285,6 +285,10 @@ configure_camera() {
     if ! v4l2-ctl -d "$device" --set-fmt-video=width=640,height=480,pixelformat=${CAMERA_PIXEL_FORMAT:-MJPG}; then
         echo "WARNING: could not set 640x480 ${CAMERA_PIXEL_FORMAT:-MJPG} on $device; continuing camera startup."
     fi
+    if [[ "${CAMERA_SOFT_AE:-1}" == 1 ]]; then
+        echo "CAMERA_SOFT_AE=1: skipping V4L2 exposure/gain pre-write."
+        return 0
+    fi
     local control_listing auto_control="" absolute_control=""
     if ! control_listing="$(v4l2-ctl -d "$device" --list-ctrls 2>&1)"; then
         echo "WARNING: could not list V4L2 controls on $device: $control_listing; skipping exposure setup."
@@ -855,6 +859,10 @@ configure_camera() {
     if ! v4l2-ctl -d "$device" --set-fmt-video=width=640,height=480,pixelformat=${CAMERA_PIXEL_FORMAT:-MJPG}; then
         echo "WARNING: could not set 640x480 ${CAMERA_PIXEL_FORMAT:-MJPG} on $device; continuing camera startup."
     fi
+    if [[ "${CAMERA_SOFT_AE:-1}" == 1 ]]; then
+        echo "CAMERA_SOFT_AE=1: skipping V4L2 exposure/gain pre-write."
+        return 0
+    fi
     local control_listing auto_control="" absolute_control=""
     if ! control_listing="$(v4l2-ctl -d "$device" --list-ctrls 2>&1)"; then
         echo "WARNING: could not list V4L2 controls on $device: $control_listing; skipping exposure setup."
@@ -977,6 +985,7 @@ docker_args=(
     --network=host
     --ipc=host
     --privileged
+    -e "FASTRTPS_DEFAULT_PROFILES_FILE=/ws/ros2_ws/install/shoot_bringup/share/shoot_bringup/config/fastdds_local_shm.xml"
     -v /dev:/dev
     -v "$ROOT/real_maps:/ws/real_maps"
     -v "$ROOT/real_logs:/ws/real_logs"
@@ -1006,6 +1015,7 @@ docker_args=(
     -e "MOVING_AIM_PIXEL_X=${MOVING_AIM_PIXEL_X:-}"
     -e "MOVING_AIM_PIXEL_Y=${MOVING_AIM_PIXEL_Y:-}"
     -e "SHOOT_CONTROL_ARGS=${SHOOT_CONTROL_ARGS:-}"
+    -e "ARUCO_LK_MAX_MISS=${ARUCO_LK_MAX_MISS:-8}"
     -e "DOUBAO_API_KEY=${DOUBAO_API_KEY:-}"
     -e "ARK_API_KEY=${ARK_API_KEY:-}"
     -e "DOUBAO_MODEL=${DOUBAO_MODEL:-}"
@@ -1048,6 +1058,7 @@ if [[ "${SHOOT_MOUNT_SRC:-1}" != 0 ]]; then
         "$ROOT/ros2_ws/src/abot_driver_ros2/launch/rplidar_ros2_template.launch.py"
         "$ROOT/ros2_ws/src/shoot_control_ros2/shoot_control_ros2/competition_node.py"
         "$ROOT/ros2_ws/src/shoot_control_ros2/scripts/aim_shoot_tuner.py"
+        "$ROOT/ros2_ws/src/shoot_control_ros2/shoot_control_ros2/aim_shoot_core.py"
         "$ROOT/ros2_ws/src/shoot_control_ros2/launch/shoot_control.launch.py"
         "$ROOT/ros2_ws/src/shoot_vision_ros2/launch/vision.launch.py"
         "$ROOT/ros2_ws/src/shoot_vision_ros2/scripts/opencv_uvc_camera_node.py"
@@ -1073,6 +1084,7 @@ if [[ "${SHOOT_MOUNT_SRC:-1}" != 0 ]]; then
         "/ws/ros2_ws/install/abot_driver_ros2/share/abot_driver_ros2/launch/rplidar_ros2_template.launch.py"
         "/ws/ros2_ws/install/shoot_control_ros2/lib/python3.12/site-packages/shoot_control_ros2/competition_node.py"
         "/tmp/aim_shoot_tuner.py"
+        "/ws/ros2_ws/install/shoot_control_ros2/lib/python3.12/site-packages/shoot_control_ros2/aim_shoot_core.py"
         "/ws/ros2_ws/install/shoot_control_ros2/share/shoot_control_ros2/launch/shoot_control.launch.py"
         "/ws/ros2_ws/install/shoot_vision_ros2/share/shoot_vision_ros2/launch/vision.launch.py"
         "/ws/ros2_ws/install/shoot_vision_ros2/lib/shoot_vision_ros2/opencv_uvc_camera_node.py"

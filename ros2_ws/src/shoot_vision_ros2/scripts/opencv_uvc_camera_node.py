@@ -22,7 +22,7 @@ import yaml
 from ament_index_python.packages import get_package_share_directory
 from cv_bridge import CvBridge
 from rclpy.node import Node
-from rclpy.qos import qos_profile_sensor_data
+from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import CameraInfo, Image
 from std_msgs.msg import UInt8
 
@@ -256,10 +256,15 @@ class OpenCVUVCCameraNode(Node):
             self.camera_info_template.p[2] = actual_width - 1 - self.camera_info_template.p[2]
             self.camera_info_template.p[6] = actual_height - 1 - self.camera_info_template.p[6]
         self.bridge = CvBridge()
-        self.image_pub = self.create_publisher(Image, image_topic, qos_profile_sensor_data)
+        image_qos = QoSProfile(
+            reliability=ReliabilityPolicy.BEST_EFFORT,
+            history=HistoryPolicy.KEEP_LAST,
+            depth=1,
+        )
+        self.image_pub = self.create_publisher(Image, image_topic, image_qos)
         self.camera_info_pub = self.create_publisher(CameraInfo, camera_info_topic, 10)
         self.debug_image_pub = self.create_publisher(
-            Image, "/camera/debug_preview", qos_profile_sensor_data
+            Image, "/camera/debug_preview", image_qos
         )
         try:
             debug_fps = float(os.environ.get("CAMERA_DEBUG_PREVIEW_FPS", "10.0") or "10.0")
@@ -478,6 +483,7 @@ class OpenCVUVCCameraNode(Node):
                 time.sleep(0.005)
                 continue
 
+            stamp = self.get_clock().now().to_msg()
             if self._stop_event.is_set() or not rclpy.ok():
                 break
 
@@ -487,7 +493,6 @@ class OpenCVUVCCameraNode(Node):
             if self.soft_ae_enabled:
                 self._latest_frame = frame
 
-            stamp = self.get_clock().now().to_msg()
             img_msg = self.bridge.cv2_to_imgmsg(frame, encoding="bgr8")
             img_msg.header.stamp = stamp
             img_msg.header.frame_id = self.frame_id

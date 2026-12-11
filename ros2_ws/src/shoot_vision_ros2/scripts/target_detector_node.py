@@ -18,7 +18,7 @@ from ament_index_python.packages import get_package_share_directory
 from cv_bridge import CvBridge
 from rcl_interfaces.msg import SetParametersResult
 from rclpy.node import Node
-from rclpy.qos import qos_profile_sensor_data
+from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import CameraInfo, Image
 from std_msgs.msg import UInt8
 from visualization_msgs.msg import Marker, MarkerArray
@@ -71,7 +71,7 @@ def alvar_encode_5x5(marker_id):
     return bits
 
 
-def make_alvar_5x5_dictionary(num_ids=16):
+def make_alvar_5x5_dictionary(num_ids=9):
     if int(num_ids) <= 0 or int(num_ids) > 256:
         raise ValueError("num_ids must be in 1..256")
     byte_rows = [
@@ -100,12 +100,14 @@ def make_aruco_parameters(fast=False, border_bits=1):
         parameters.adaptiveThreshWinSizeMax = 23
         parameters.adaptiveThreshWinSizeStep = 6
         parameters.adaptiveThreshConstant = 7
-        parameters.maxErroneousBitsInBorderRate = 0.40
+        parameters.errorCorrectionRate = 1.0
+        parameters.maxErroneousBitsInBorderRate = 0.30
         parameters.minMarkerPerimeterRate = 0.035
         parameters.maxMarkerPerimeterRate = 1.5
         parameters.polygonalApproxAccuracyRate = 0.05
-        parameters.cornerRefinementWinSize = 3
-        parameters.cornerRefinementMaxIterations = 15
+        parameters.cornerRefinementWinSize = 5
+        parameters.cornerRefinementMaxIterations = 30
+        parameters.cornerRefinementMinAccuracy = 0.03
         parameters.perspectiveRemovePixelPerCell = 6
         parameters.perspectiveRemoveIgnoredMarginPerCell = 0.22
     return parameters
@@ -261,6 +263,9 @@ class TargetDetector(Node):
             "aruco_max_side_px",
             float(os.environ.get("ARUCO_MAX_SIDE_PX", "140.0")),
         )
+        self.declare_parameter(
+            "aruco_lk_max_miss", int(os.environ.get("ARUCO_LK_MAX_MISS", "8") or "8")
+        )
         raw_aim_x = os.environ.get("AIM_PIXEL_X", "").strip()
         raw_aim_y = os.environ.get("AIM_PIXEL_Y", "").strip()
         self.declare_parameter("aim_pixel_x", float(raw_aim_x) if raw_aim_x else 0.0)
@@ -290,6 +295,7 @@ class TargetDetector(Node):
         if self.fixed_target_distance <= 0.1:
             raise ValueError("fixed_target_distance must be greater than 0.1 m")
         self.aruco_min_side_px = float(self.get_parameter("aruco_min_side_px").value)
+        self._lk_max_miss = max(0, int(self.get_parameter("aruco_lk_max_miss").value))
         self.aruco_max_side_px = float(self.get_parameter("aruco_max_side_px").value)
         self.aim_pixel_x = float(self.get_parameter("aim_pixel_x").value)
         self.aim_pixel_y = float(self.get_parameter("aim_pixel_y").value)
@@ -351,7 +357,7 @@ class TargetDetector(Node):
         self.undistort_map2 = None
         self.active_target_id = 255 if self.simulation_mode else None
         if self.aruco_dict_mode == "alvar_5x5":
-            self.dictionary = make_alvar_5x5_dictionary(16)
+            self.dictionary = make_alvar_5x5_dictionary(9)
             self.detector_parameters = make_aruco_parameters(fast=False, border_bits=2)
         else:
             self.dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
@@ -402,7 +408,8 @@ class TargetDetector(Node):
         self._last_aruco_roi = None
         self._roi_streak = 0
         self._roi_refresh_interval = 0
-        self._roi_margin = 100
+        self._roi_margin = 120
+        self._last_aruco_clahe_wall = 0.0
         if not self.simulation_mode:
             self._last_real_ring = None
             self._last_real_ring_stamp = None
@@ -413,11 +420,12 @@ class TargetDetector(Node):
             self._y_band_streak = 0
             self._y_band_refresh = 8
             self._y_band_margin = 80
-            self._lk_max_miss = max(0, int(os.environ.get("ARUCO_LK_MAX_MISS", "8") or "8"))
             self._prev_gray_wall = 0.0
             self._tracked_markers = {}
         self._last_preview_wall = 0.0
-        preview_fps = float(os.environ.get("PREVIEW_FPS", "60.0") or 60.0)
+        preview_fps = float(os.environ.get("PREVIEW_FPS", "30.0") or 30.0)
+        if not math.isfinite(preview_fps) or preview_fps <= 0.0:
+            preview_fps = 30.0
         self._preview_period = 1.0 / preview_fps
         self.detections_pub = self.create_publisher(MarkerArray, "/target/detections", 10)
         self.image_pub = self.create_publisher(Image, "/target/detection_image", 10)
@@ -427,7 +435,11 @@ class TargetDetector(Node):
             Image,
             str(self.get_parameter("image_topic").value),
             self.image_callback,
-            qos_profile_sensor_data,
+            QoSProfile(
+                reliability=ReliabilityPolicy.BEST_EFFORT,
+                history=HistoryPolicy.KEEP_LAST,
+                depth=1,
+            ),
         )
         self.create_subscription(UInt8, "/shoot_sim/target_id", self.target_callback, 10)
         aim_u, aim_v = self._aim_center()
@@ -449,16 +461,20 @@ class TargetDetector(Node):
             "moving_aim_pixel_x", "moving_aim_pixel_y",
         }
         for parameter in parameters:
-            if parameter.name not in aim_parameters and parameter.name != "fixed_target_distance":
+            if parameter.name not in aim_parameters and parameter.name not in ("fixed_target_distance", "aruco_min_side_px", "aruco_lk_max_miss"):
                 continue
-            value = float(parameter.value)
-            if not np.isfinite(value):
+            value = int(parameter.value) if parameter.name == "aruco_lk_max_miss" else float(parameter.value)
+            if parameter.name != "aruco_lk_max_miss" and not np.isfinite(value):
                 return SetParametersResult(successful=False, reason="{} must be finite".format(parameter.name))
             if parameter.name == "fixed_target_distance" and value <= 0.1:
                 return SetParametersResult(
                     successful=False,
                     reason="fixed_target_distance must be greater than 0.1 m",
                 )
+            if parameter.name == "aruco_min_side_px" and not 4.0 <= value <= 60.0:
+                return SetParametersResult(successful=False, reason="aruco_min_side_px must be in 4..60")
+            if parameter.name == "aruco_lk_max_miss" and not 0 <= value <= 15:
+                return SetParametersResult(successful=False, reason="aruco_lk_max_miss must be in 0..15")
             updates[parameter.name] = value
 
         self.aim_pixel_x = updates.get("aim_pixel_x", self.aim_pixel_x)
@@ -469,10 +485,34 @@ class TargetDetector(Node):
         self.fixed_target_distance = updates.get(
             "fixed_target_distance", self.fixed_target_distance
         )
+        self.aruco_min_side_px = updates.get("aruco_min_side_px", self.aruco_min_side_px)
+        self._lk_max_miss = updates.get("aruco_lk_max_miss", self._lk_max_miss)
         return SetParametersResult(successful=True)
 
     def target_callback(self, message):
+        previous_target_id = self.active_target_id
         self.active_target_id = int(message.data)
+        def target_group(target_id):
+            if target_id is None:
+                return None
+            if target_id == 0:
+                return 0
+            if 1 <= target_id <= 5:
+                return 1
+            if 6 <= target_id <= 8:
+                return 6
+            if target_id == 255:
+                return 255
+            return None
+
+        if not self.simulation_mode and target_group(previous_target_id) != target_group(self.active_target_id):
+            self._tracked_markers.clear()
+            self._last_aruco_roi = None
+            self._roi_streak = 0
+            self._y_band = None
+            self._y_band_streak = 0
+        if self.active_target_id != previous_target_id:
+            self._roi_streak = 0
         if self.active_target_id == 255 and not self.simulation_mode:
             self._last_real_ring = None
             self._last_real_ring_stamp = None
@@ -574,14 +614,14 @@ class TargetDetector(Node):
         # 检出与接力结果共同更新固定槽位 HUD。
         now_wall = time.monotonic()
 
-        def _run_upscaled_detect(sub_gray, y_offset=0):
+        def _run_upscaled_detect(sub_gray, x_offset=0, y_offset=0):
             upscaled = cv2.resize(
-                sub_gray, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC
+                sub_gray, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_LINEAR
             )
             full_corners, full_ids, _ = self.aruco_detector.detectMarkers(upscaled)
             corners, ids = self._valid_marker_detections(full_corners, full_ids)
-            y_translation = np.array([[[0.0, float(y_offset)]]], dtype=np.float32)
-            corners = [np.asarray(corner, dtype=np.float32) * 0.5 + y_translation for corner in corners]
+            translation = np.array([[[float(x_offset), float(y_offset)]]], dtype=np.float32)
+            corners = [np.asarray(corner, dtype=np.float32) * 0.5 + translation for corner in corners]
             return corners, ids
 
         height, width = gray.shape[:2]
@@ -590,20 +630,51 @@ class TargetDetector(Node):
             and self._y_band_streak < self._y_band_refresh
             and (self._y_band[1] - self._y_band[0]) < height * 0.75
         )
-        if use_y_band:
+        required_codes = (
+            2 if self.active_target_id is not None and 1 <= self.active_target_id <= 5
+            else 1 if self.active_target_id is not None and 6 <= self.active_target_id <= 8
+            else 0
+        )
+        roi_fallback = False
+        use_2d_roi = False
+        if required_codes and self._roi_streak > 0 and self._roi_streak < self._y_band_refresh and self._last_aruco_roi:
+            rx0, ry0, rx1, ry1 = self._last_aruco_roi
+            roi_width, roi_height = rx1 - rx0, ry1 - ry0
+            use_2d_roi = (
+                0 < roi_width < width * 0.75
+                and 0 < roi_height < height * 0.75
+            )
+        if use_2d_roi:
+            rx0, ry0, rx1, ry1 = self._last_aruco_roi
+            corners, ids = _run_upscaled_detect(gray[ry0:ry1, rx0:rx1], rx0, ry0)
+            stage_ids = set(range(1, 6)) if required_codes == 2 else set(range(6, 9))
+            roi_count = 0 if ids is None else len({
+                int(marker_id) for marker_id in ids.flatten()
+                if int(marker_id) in stage_ids
+            })
+            if roi_count < required_codes:
+                corners, ids = _run_upscaled_detect(gray, 0, 0)
+                self._roi_streak = 0
+                roi_fallback = True
+            else:
+                self._roi_streak += 1
+        elif use_y_band:
             y0, y1 = self._y_band
-            corners, ids = _run_upscaled_detect(gray[y0:y1, :], y0)
+            corners, ids = _run_upscaled_detect(gray[y0:y1, :], 0, y0)
             if corners:
                 self._y_band_streak += 1
             else:
-                corners, ids = _run_upscaled_detect(gray, 0)
+                corners, ids = _run_upscaled_detect(gray, 0, 0)
                 self._y_band_streak = 0
         else:
-            corners, ids = _run_upscaled_detect(gray, 0)
+            corners, ids = _run_upscaled_detect(gray, 0, 0)
             self._y_band_streak = 0
-        if not corners and self.illumination_enabled:
-            corners, ids = _run_upscaled_detect(self.illumination_clahe.apply(gray), 0)
-
+        if (
+            not corners and self.illumination_enabled
+            and now_wall - self._last_aruco_clahe_wall >= 0.10
+        ):
+            self._last_aruco_clahe_wall = now_wall
+            corners, ids = _run_upscaled_detect(self.illumination_clahe.apply(gray), 0, 0)
         detected_map = {}
         next_tracked = {}
         for index, corner in enumerate(corners):
@@ -638,19 +709,31 @@ class TargetDetector(Node):
             search_pad = 10
             for target_id, old_points, patch, (px0, py0), missed_count in missing:
                 patch_height, patch_width = patch.shape[:2]
-                sx0 = max(0, px0 - search_pad)
-                sy0 = max(0, py0 - search_pad)
-                sx1 = min(width, px0 + patch_width + search_pad)
-                sy1 = min(height, py0 + patch_height + search_pad)
+                base_px0 = int(round(px0))
+                base_py0 = int(round(py0))
+                sx0 = max(0, base_px0 - search_pad)
+                sy0 = max(0, base_py0 - search_pad)
+                sx1 = min(width, base_px0 + patch_width + search_pad)
+                sy1 = min(height, base_py0 + patch_height + search_pad)
                 search_roi = gray[sy0:sy1, sx0:sx1]
                 if search_roi.shape[0] < patch_height or search_roi.shape[1] < patch_width:
                     continue
                 match = cv2.matchTemplate(search_roi, patch, cv2.TM_CCOEFF_NORMED)
                 _min_score, score, _min_loc, max_loc = cv2.minMaxLoc(match)
-                if score < 0.72:
+                if score < 0.75:
                     continue
-                new_px0 = sx0 + max_loc[0]
-                new_py0 = sy0 + max_loc[1]
+                peak_x, peak_y = float(max_loc[0]), float(max_loc[1])
+                if 0 < max_loc[0] < match.shape[1] - 1 and 0 < max_loc[1] < match.shape[0] - 1:
+                    neighborhood = match[max_loc[1]-1:max_loc[1]+2, max_loc[0]-1:max_loc[0]+2].astype(np.float64)
+                    center = neighborhood[1, 1]
+                    denom_x = neighborhood[1, 0] - 2.0 * center + neighborhood[1, 2]
+                    denom_y = neighborhood[0, 1] - 2.0 * center + neighborhood[2, 1]
+                    if abs(denom_x) > 1e-9:
+                        peak_x += max(-0.5, min(0.5, -0.5 * (neighborhood[1, 2] - neighborhood[1, 0]) / denom_x))
+                    if abs(denom_y) > 1e-9:
+                        peak_y += max(-0.5, min(0.5, -0.5 * (neighborhood[2, 1] - neighborhood[0, 1]) / denom_y))
+                new_px0 = sx0 + peak_x
+                new_py0 = sy0 + peak_y
                 du = new_px0 - px0
                 dv = new_py0 - py0
                 new_points = old_points + np.array([du, dv], dtype=np.float32)
@@ -693,11 +776,24 @@ class TargetDetector(Node):
                 min(height, y_max + self._y_band_margin),
             )
             self._update_aruco_roi(corners, gray.shape)
+            if not roi_fallback and required_codes:
+                current_ids = set(int(value) for value in ids.flatten()) if ids is not None else set()
+                current_count = (
+                    sum(1 <= value <= 5 for value in current_ids) if required_codes == 2
+                    else sum(6 <= value <= 8 for value in current_ids)
+                )
+                if current_count >= required_codes:
+                    if not use_2d_roi:
+                        self._roi_streak = 1
+                else:
+                    self._roi_streak = 0
+            elif not required_codes:
+                self._roi_streak = 0
         else:
             self._y_band = None
             self._last_aruco_roi = None
             self._y_band_streak = 0
-        self._roi_streak = 0
+            self._roi_streak = 0
         return corners, ids
 
     def _solve_real_marker_pose(self, image_points):
@@ -730,7 +826,7 @@ class TargetDetector(Node):
         if (avg_side < self.aruco_min_side_px
                 or avg_side > self.aruco_max_side_px
                 or float(np.min(sides)) <= 0.0
-                or float(np.max(sides) / np.min(sides)) > 2.5):
+                or float(np.max(sides) / np.min(sides)) > 1.8):
             return None
         u = float(np.mean(pts[:, 0]))
         v = float(np.mean(pts[:, 1]))
@@ -861,6 +957,22 @@ class TargetDetector(Node):
         )
         return center_x + offset_x, center_y + offset_y, outer_radius, layer_count
 
+    @staticmethod
+    def _subpixel_match_peak(scores, location):
+        peak_x, peak_y = float(location[0]), float(location[1])
+        height, width = scores.shape[:2]
+        x, y = location
+        if 0 < x < width - 1 and 0 < y < height - 1:
+            neighborhood = scores[y-1:y+2, x-1:x+2].astype(np.float64)
+            center = neighborhood[1, 1]
+            denom_x = neighborhood[1, 0] - 2.0 * center + neighborhood[1, 2]
+            denom_y = neighborhood[0, 1] - 2.0 * center + neighborhood[2, 1]
+            if abs(denom_x) > 1e-9:
+                peak_x += max(-0.5, min(0.5, -0.5 * (neighborhood[1, 2] - neighborhood[1, 0]) / denom_x))
+            if abs(denom_y) > 1e-9:
+                peak_y += max(-0.5, min(0.5, -0.5 * (neighborhood[2, 1] - neighborhood[0, 1]) / denom_y))
+        return peak_x, peak_y
+
     def _ring_detection(self, gray, image, roi_hint=None):
         aim_u, aim_v = self._aim_center_for_target(0)
         match_scale = 0.5
@@ -892,11 +1004,12 @@ class TargetDetector(Node):
                         continue
                     scores = cv2.matchTemplate(search_image, template, cv2.TM_CCOEFF_NORMED)
                     _, score, _, location = cv2.minMaxLoc(scores)
+                    peak_x, peak_y = self._subpixel_match_peak(scores, location)
                     distance = self.fx * self.ring_diameter / max(full_width, full_height)
                     candidate = (
                         float(score), source_name,
-                        roi_x0 + (location[0] + width / 2.0) / match_scale,
-                        roi_y0 + (location[1] + height / 2.0) / match_scale,
+                        roi_x0 + (peak_x + width / 2.0) / match_scale,
+                        roi_y0 + (peak_y + height / 2.0) / match_scale,
                         full_width, full_height, distance,
                     )
                     if best_any is None or candidate[0] > best_any[0]:
@@ -926,11 +1039,12 @@ class TargetDetector(Node):
                     continue
                 scores = cv2.matchTemplate(search_image, template, cv2.TM_CCOEFF_NORMED)
                 _, score, _, location = cv2.minMaxLoc(scores)
+                peak_x, peak_y = self._subpixel_match_peak(scores, location)
                 distance = self.fx * self.ring_diameter / max(full_width, full_height)
                 candidate = (
                     float(score), source_name,
-                    (location[0] + width / 2.0) / match_scale,
-                    (location[1] + height / 2.0) / match_scale,
+                    (peak_x + width / 2.0) / match_scale,
+                    (peak_y + height / 2.0) / match_scale,
                     full_width, full_height, distance,
                 )
                 if best_any is None or candidate[0] > best_any[0]:
@@ -1156,6 +1270,13 @@ class TargetDetector(Node):
         if ids is not None and len(ids) > 0:
             for index, raw_id in enumerate(ids.flatten()):
                 target_id = int(raw_id)
+                if target_id == 0:
+                    continue
+                if self.active_target_id is not None:
+                    if 1 <= self.active_target_id <= 5 and target_id not in range(1, 6):
+                        continue
+                    if 6 <= self.active_target_id <= 8 and target_id not in range(6, 9):
+                        continue
                 if self.aruco_pose_mode == "fixed_distance":
                     pose = self._solve_real_marker_pose_fixed_distance(
                         corners[index], target_id

@@ -33,13 +33,14 @@ from rclpy.action import ActionClient
 from rclpy.duration import Duration
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
-from rclpy.qos import qos_profile_sensor_data
+from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.time import Time
 from sensor_msgs.msg import Image, PointCloud2, PointField
 from std_msgs.msg import Bool, String, UInt8
 from std_srvs.srv import Empty, Trigger
 from tf2_ros import Buffer, TransformException, TransformListener
 from visualization_msgs.msg import MarkerArray
+from .aim_shoot_core import AimShootConfig, AimShootCore
 
 
 GOALS = (
@@ -207,6 +208,12 @@ class ShootControlNode(Node):
         self.declare_parameter("fast_omni_executor", True)
         self.declare_parameter("omni_cruise_speed", 0.68)
         self.declare_parameter("omni_corner_speed", 0.34)
+        self.declare_parameter("rotating_fire_x_tol", 0.015)
+        self.declare_parameter("rotating_cross_tol", 0.010)
+        self.declare_parameter("moving_cross_tol", 0.010)
+        self.declare_parameter("hub_smooth_alpha", 0.25)
+        self.declare_parameter("direct_bay_transfer", True)
+        self.declare_parameter("direct_bay_speed", 0.45)
 
         self.auto_start = bool(self.get_parameter("auto_start").value)
         self.start_trigger_file = str(
@@ -394,6 +401,32 @@ class ShootControlNode(Node):
         self.fast_omni_executor = bool(self.get_parameter("fast_omni_executor").value)
         self.omni_cruise_speed = float(self.get_parameter("omni_cruise_speed").value)
         self.omni_corner_speed = float(self.get_parameter("omni_corner_speed").value)
+        self.rotating_fire_x_tol = float(self.get_parameter("rotating_fire_x_tol").value)
+        self.rotating_cross_tol = float(self.get_parameter("rotating_cross_tol").value)
+        self.moving_cross_tol = float(self.get_parameter("moving_cross_tol").value)
+        self.hub_smooth_alpha = float(self.get_parameter("hub_smooth_alpha").value)
+        self.direct_bay_transfer = bool(self.get_parameter("direct_bay_transfer").value)
+        self.direct_bay_speed = float(self.get_parameter("direct_bay_speed").value)
+        self.aim_core = AimShootCore(AimShootConfig(
+            projectile_speed=self.projectile_speed,
+            camera_to_muzzle_offset=self.camera_to_muzzle_offset,
+            rotating_fire_lead=self.rotating_fire_lead,
+            moving_fire_lead=self.moving_fire_lead,
+            rotating_y_low=self.rotating_y_low,
+            rotating_y_high=self.rotating_y_high,
+            rotating_use_y=self.rotating_use_y,
+            lateral_tolerance=self.vision_lateral_tolerance,
+            rotating_fire_x_tol=self.rotating_fire_x_tol,
+            rotating_cross_tol=self.rotating_cross_tol,
+            moving_cross_tol=self.moving_cross_tol,
+            hub_smooth_alpha=self.hub_smooth_alpha,
+            use_sim_time=self.use_sim_time,
+            max_shift=0.25,
+            max_odom_travel=0.30,
+            target_lost_timeout_sec=VISION_LOST_TIMEOUT_SEC,
+            rotating_timeout_sec=max(self.vision_timeout_sec, 35.0),
+            moving_timeout_sec=max(self.vision_timeout_sec, 18.0),
+        ))
         if (
             self.projectile_speed <= 0.0
             or self.pose_trim_timeout_sec <= 0.0
@@ -473,7 +506,7 @@ class ShootControlNode(Node):
                 PointCloud2, "/no_go_wall", 10
             )
             self._publish_no_go_wall()
-            self.no_go_wall_timer = self.create_timer(0.5, self._publish_no_go_wall)
+            self.no_go_wall_timer = self.create_timer(0.1, self._publish_no_go_wall)
         self.latest_detections = {}
         self.target_seen_wall = {}
         self.latest_rotating_codes_wall = None
@@ -494,7 +527,15 @@ class ShootControlNode(Node):
         self.create_subscription(Odometry, "/odom", self._odom_callback, 10)
         self.bridge = CvBridge()
         self.latest_camera = None
-        self.create_subscription(Image, "/camera/image_raw", self._camera_callback, qos_profile_sensor_data)
+        if self.align_clue_board:
+            self.create_subscription(
+                Image, "/camera/image_raw", self._camera_callback,
+                QoSProfile(
+                    reliability=ReliabilityPolicy.BEST_EFFORT,
+                    history=HistoryPolicy.KEEP_LAST,
+                    depth=1,
+                ),
+            )
         self.nav_client = ActionClient(self, NavigateToPose, "/navigate_to_pose")
         self.nav_through_client = ActionClient(
             self, NavigateThroughPoses, "/navigate_through_poses"
@@ -582,6 +623,20 @@ class ShootControlNode(Node):
     def _target_callback(self, message):
         self.latest_detections = {marker.id: marker for marker in message.markers}
         received_wall = time.monotonic()
+        marker_poses = {
+            marker.id: (
+                marker.pose.position.x,
+                marker.pose.position.y,
+                marker.pose.position.z,
+            )
+            for marker in message.markers
+        }
+        stamp_ns = max(
+            (marker.header.stamp.sec * 1_000_000_000 + marker.header.stamp.nanosec
+             for marker in message.markers),
+            default=0,
+        )
+        self.aim_core.update_detections(marker_poses, stamp_ns, received_wall)
         for marker in message.markers:
             if marker.id in range(1, 6):
                 self.latest_rotating_codes_wall = received_wall
@@ -624,6 +679,12 @@ class ShootControlNode(Node):
             self.latest_moving_center_wall = received_wall
     def _odom_callback(self, message):
         self.latest_odom = message.twist.twist
+        self.aim_core.update_odom(
+            (message.pose.pose.position.x, message.pose.pose.position.y),
+            math.hypot(message.twist.twist.linear.x, message.twist.twist.linear.y),
+            abs(message.twist.twist.angular.z),
+            time.monotonic(),
+        )
 
     def _camera_callback(self, message):
         self.latest_camera = message
@@ -2503,6 +2564,123 @@ class ShootControlNode(Node):
             name, waypoints if nav2_poses is None else nav2_poses
         )
 
+    def _adaptive_corridor_x(self, y_val):
+        ring = self.real_waypoints["ring"]
+        rotating = self.real_waypoints["rotating"]
+        moving = self.real_waypoints["moving"]
+        base_x = float(self.real_waypoints["corridor_x"])
+        y_span = float(moving[1]) - float(ring[1])
+        if abs(y_span) > 0.20:
+            slope = self._clamp(
+                (float(moving[0]) - float(ring[0])) / y_span, -0.25, 0.25
+            )
+            return base_x + slope * (float(y_val) - float(rotating[1]))
+        return base_x
+
+    def _direct_bay_transfer(self, route_name, prev_y, target_x, target_y, target_yaw_deg):
+        exit_x = self._adaptive_corridor_x(prev_y)
+        enter_x = self._adaptive_corridor_x(target_y)
+        pose = self._lookup_pose(timeout_sec=0.1)
+        if pose is None:
+            return False
+        if target_x >= exit_x:
+            if pose[0] > exit_x + 0.18:
+                return False
+        elif pose[0] < exit_x - 0.18:
+            return False
+        corridor_distance = math.hypot(enter_x - pose[0], target_y - pose[1])
+        corridor_timeout = max(
+            6.0,
+            corridor_distance / max(0.2, self.direct_bay_speed) * 2.5 + 2.0,
+        )
+        if not self._trim_pose(
+            route_name + "_corridor", enter_x, target_y, target_yaw_deg,
+            position_tolerance=0.05, yaw_tolerance_deg=4.0,
+            timeout_sec=corridor_timeout, settle=False,
+            max_linear_speed=self.direct_bay_speed,
+        ):
+            self._publish_stop()
+            return False
+        self._publish_stop()
+        if not self._sleep_sim_time(0.05, route_name + "_corridor_brake"):
+            return False
+        pose = self._lookup_pose(timeout_sec=0.1)
+        if pose is None:
+            return False
+        enter_distance = math.hypot(target_x - pose[0], target_y - pose[1])
+        enter_timeout = max(
+            6.0,
+            enter_distance / max(0.2, self.direct_bay_speed) * 2.5 + 2.0,
+        )
+        if not self._trim_pose(
+            route_name + "_enter", target_x, target_y, target_yaw_deg,
+            position_tolerance=0.05, yaw_tolerance_deg=4.0,
+            timeout_sec=enter_timeout, settle=False,
+            max_linear_speed=self.direct_bay_speed,
+        ):
+            self._publish_stop()
+            return False
+        self._publish_stop()
+        return True
+
+    def _engage_target_real(self, kind, target_id, aim_only=False):
+        now = time.monotonic()
+        self.aim_core.reset_tracking_history()
+        self.aim_core.start_session(
+            kind, target_id, now,
+            skip_moving_align=self.skip_moving_center_align,
+        )
+        self.aim_core.config.rotating_y_low = self.rotating_y_low
+        self.aim_core.config.rotating_y_high = self.rotating_y_high
+        self.aim_core.config.rotating_use_y = self.rotating_use_y
+        self.aim_core.config.lateral_tolerance = self.vision_lateral_tolerance
+        last_logged_stamp = None
+        while rclpy.ok():
+            decision = self.aim_core.step(
+                time.monotonic(), self.get_clock().now().nanoseconds
+            )
+            command = Twist()
+            command.linear.y = decision.cmd_vy
+            self.cmd_vel_pub.publish(command)
+            if decision.should_fire:
+                self.get_logger().info(
+                    "RESULT stage=target_aim target={} target_id={} status=SUCCEEDED".format(
+                        kind, target_id
+                    )
+                )
+                self.aim_core.stop_session()
+                self._publish_stop()
+                return True
+            if aim_only and self.aim_core.phase == "waiting_window":
+                self.aim_core.stop_session()
+                self._publish_stop()
+                return True
+            if decision.done:
+                self.get_logger().info(
+                    "RESULT stage=target_aim target={} target_id={} status={}".format(
+                        kind, target_id, decision.status
+                    )
+                )
+                self.aim_core.stop_session()
+                self._publish_stop()
+                if decision.status == "CENTERED":
+                    return True
+                if decision.status in ("TARGET_LOST", "TIMEOUT", "ODOM_TRAVEL_LIMIT"):
+                    return None
+                return False
+            if self.aim_core.last_stamp != last_logged_stamp and decision.status in ("ALIGNING", "WAITING_WINDOW", "FIRE_WINDOW"):
+                self.get_logger().info(
+                    "AIM kind={} target={} status={} pred_x={:.4f} pred_y={:.4f} lead_ms={:.1f}".format(
+                        kind, target_id, decision.status, decision.pred_x,
+                        decision.pred_y, decision.lead_ms,
+                    )
+                )
+                last_logged_stamp = self.aim_core.last_stamp
+            self._spin_once(0.015)
+        self.aim_core.stop_session()
+        self._publish_stop()
+        return False
+
     def _navigate_through_poses(self, name, poses):
         goal = NavigateThroughPoses.Goal()
         stamp = self.get_clock().now().to_msg()
@@ -2845,7 +3023,16 @@ class ShootControlNode(Node):
         def pullout_from_bay(station_name, station_y_val, station_yaw_deg):
             if self.use_sim_time or station_name not in ("ring", "rotating"):
                 return
-            exit_x = float(self.real_waypoints["corridor_x"])
+            exit_x = self._adaptive_corridor_x(station_y_val)
+            pose = self._lookup_pose(timeout_sec=0.1)
+            distance = (
+                math.hypot(exit_x - pose[0], station_y_val - pose[1])
+                if pose is not None else 0.0
+            )
+            timeout_sec = max(
+                6.0,
+                distance / max(0.2, self.direct_bay_speed) * 2.5 + 2.0,
+            )
             if not self._trim_pose(
                 "{}_exit".format(station_name),
                 exit_x,
@@ -2853,9 +3040,9 @@ class ShootControlNode(Node):
                 station_yaw_deg,
                 position_tolerance=0.05,
                 yaw_tolerance_deg=4.0,
-                timeout_sec=6.0,
+                timeout_sec=timeout_sec,
                 settle=False,
-                max_linear_speed=0.40,
+                max_linear_speed=self.direct_bay_speed,
             ):
                 self.get_logger().warning(
                     "Post-shot pullout failed for {}; stopping before Nav2 continues".format(
@@ -2863,7 +3050,7 @@ class ShootControlNode(Node):
                     )
                 )
             self._publish_stop()
-            self._sleep_sim_time(0.15, "pullout_brake")
+            self._sleep_sim_time(0.05, "pullout_brake")
 
         def skip_target_shot(target_name, reason):
             if self.use_sim_time or not rclpy.ok():
@@ -2932,7 +3119,16 @@ class ShootControlNode(Node):
             ):
                 nav2_poses = [*self.route_via[route_name], (x, station_y, yaw_deg)]
                 fast_waypoints = nav2_poses
-            if not self._navigate_route(route_name, fast_waypoints, nav2_poses):
+            direct_transfer_done = False
+            if (
+                not self.use_sim_time and self.direct_bay_transfer
+                and not self.fast_omni_executor
+                and route_name in ("ring_to_rotating", "rotating_to_moving")
+            ):
+                direct_transfer_done = self._direct_bay_transfer(
+                    route_name, prev_y, x, station_y, yaw_deg,
+                )
+            if not direct_transfer_done and not self._navigate_route(route_name, fast_waypoints, nav2_poses):
                 if skip_target_shot(name, "nav_failed"):
                     prev_y = station_y
                     continue
@@ -2954,7 +3150,10 @@ class ShootControlNode(Node):
                         continue
                     self.get_logger().error("Ring stage requires camera alignment; refusing blind fire")
                     return False
-                alignment = self._align_to_target(0, allow_motion=True)
+                alignment = (
+                    self._engage_target_real("ring", 0, aim_only=True)
+                    if not self.use_sim_time else self._align_to_target(0, allow_motion=True)
+                )
                 if alignment is not True:
                     if not self.allow_ring_blind_fire:
                         if skip_target_shot(name, "ring_visual_alignment_failed"):
@@ -2985,7 +3184,10 @@ class ShootControlNode(Node):
                         if skip_target_shot(name, "ring_retrim_failed"):
                             continue
                         return False
-                    alignment = self._align_to_target(0, allow_motion=True)
+                    alignment = (
+                        self._engage_target_real("ring", 0, aim_only=True)
+                        if not self.use_sim_time else self._align_to_target(0, allow_motion=True)
+                    )
                     if alignment is not True:
                         if not self.allow_ring_blind_fire:
                             if skip_target_shot(name, "ring_visual_alignment_lost_after_retrim"):
@@ -3007,14 +3209,17 @@ class ShootControlNode(Node):
                         self.get_logger().error("Ring shot position exceeded the task-center tolerance after re-trim")
                         return False
             elif name == "rotating":
-                if not self._center_rotating_hub(target_id):
+                if self.use_sim_time and not self._center_rotating_hub(target_id):
                     if skip_target_shot(name, "rotating_hub_alignment_failed"):
                         continue
                     self.get_logger().error("Competition aborted while centering rotating target hub")
                     return False
-                if getattr(self, "_rotating_hub_moved", False):
+                if self.use_sim_time and getattr(self, "_rotating_hub_moved", False):
                     self._reset_aim_history(target_id)
-                aim_result = self._wait_rotating_window(target_id)
+                aim_result = (
+                    self._wait_rotating_window(target_id) if self.use_sim_time
+                    else self._engage_target_real("rotating", target_id)
+                )
                 if aim_result is False:
                     if skip_target_shot(name, "rotating_window_timeout"):
                         continue
@@ -3030,7 +3235,7 @@ class ShootControlNode(Node):
                         return False
                     self._blind_fire_fallback(name)
             elif name == "moving":
-                alignment = self._align_moving_station()
+                alignment = True if not self.use_sim_time else self._align_moving_station()
                 if alignment is False:
                     if skip_target_shot(name, "moving_station_alignment_failed"):
                         continue
@@ -3040,7 +3245,10 @@ class ShootControlNode(Node):
                 if not blind_fire:
                     if getattr(self, "_moving_station_moved", False):
                         self._reset_aim_history()
-                    aim_result = self._wait_moving_window(target_id)
+                    aim_result = (
+                        self._wait_moving_window(target_id) if self.use_sim_time
+                        else self._engage_target_real("moving", target_id)
+                    )
                     if aim_result is False:
                         if skip_target_shot(name, "moving_window_timeout"):
                             continue

@@ -14,7 +14,6 @@ import threading
 import time
 from collections import deque
 from pathlib import Path
-from statistics import median
 
 
 UI_PORT = 18765
@@ -95,6 +94,7 @@ def choose_rotating_intersection_side(
 
 
 def run_ros_node(port):
+    from shoot_control_ros2.aim_shoot_core import AimShootConfig, AimShootCore
     import cv2
     import rclpy
     from cv_bridge import CvBridge
@@ -103,7 +103,7 @@ def run_ros_node(port):
     from rcl_interfaces.srv import SetParameters
     from rclpy.node import Node
     from rclpy.parameter import Parameter
-    from rclpy.qos import qos_profile_sensor_data
+    from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
     from sensor_msgs.msg import CameraInfo, Image
     from std_msgs.msg import String, UInt8
     from visualization_msgs.msg import MarkerArray
@@ -117,9 +117,14 @@ def run_ros_node(port):
             self.shoot_pub = self.create_publisher(String, "/shoot", 10)
             self.target_id_pub = self.create_publisher(UInt8, "/shoot_sim/target_id", 10)
             self.create_subscription(Odometry, "/odom", self._odom_cb, 10)
-            self.create_subscription(MarkerArray, "/target/detections", self._detections_cb, 10)
+            self.create_subscription(MarkerArray, "/target/detections", self._detections_cb, 1)
             self.create_subscription(
-                Image, "/camera/image_raw", self._camera_cb, qos_profile_sensor_data
+                Image, "/camera/image_raw", self._camera_cb,
+                QoSProfile(
+                    reliability=ReliabilityPolicy.BEST_EFFORT,
+                    history=HistoryPolicy.KEEP_LAST,
+                    depth=1,
+                ),
             )
             self.create_subscription(Image, "/target/detection_image", self._preview_cb, 1)
             self.create_subscription(CameraInfo, "/camera/camera_info", self._camera_info_cb, 10)
@@ -145,15 +150,7 @@ def run_ros_node(port):
             self.prev_pred_y = None
             self.last_pred_y = 0.0
             self.last_rotating_fit = None
-            self.marker_velocities = {}
-            self.marker_history = {}
-            self.rotating_angle_history = deque(maxlen=40)
-            self.rotating_angle_raw = None
-            self.rotating_angle_unwrapped = None
-            self.rotating_angle_stamp = 0.0
             self.rotating_status = None
-            self.rotating_omega = 0.0
-            self.rotating_fit_smooth = None
             self.locked_rotating_side = None
             self.odom_pose = None
             self.odom_wall = 0.0
@@ -189,6 +186,12 @@ def run_ros_node(port):
             self.pulse_ms = int(os.environ.get("SHOOT_PULSE_MS", "180") or 180)
             self.projectile_speed = 15.0
             self.camera_to_muzzle_offset = 0.21
+            self.rotating_fire_x_tol = 0.015
+            self.rotating_cross_tol = 0.010
+            self.moving_cross_tol = 0.010
+            self.hub_smooth_alpha = 0.25
+            self.aruco_min_side_px = float(os.environ.get("ARUCO_MIN_SIDE_PX", "9.0"))
+            self.aruco_lk_max_miss = int(os.environ.get("ARUCO_LK_MAX_MISS", "8"))
             self.auto_mode = ""
             self.auto_phase = ""
             self.auto_settled_since = None
@@ -202,6 +205,21 @@ def run_ros_node(port):
             self.last_shot_text = "--"
             self.status_text = "Waiting for ROS topics"
             self._load_control_args()
+            self.aim_core = AimShootCore(AimShootConfig(
+                projectile_speed=self.projectile_speed,
+                camera_to_muzzle_offset=self.camera_to_muzzle_offset,
+                rotating_fire_lead=self.rotating_lead / 1000.0,
+                moving_fire_lead=self.moving_lead / 1000.0,
+                rotating_y_low=self.rotating_y_low,
+                rotating_y_high=self.rotating_y_high,
+                lateral_tolerance=self.lateral_tolerance,
+                rotating_fire_x_tol=self.rotating_fire_x_tol,
+                rotating_cross_tol=self.rotating_cross_tol,
+                moving_cross_tol=self.moving_cross_tol,
+                hub_smooth_alpha=self.hub_smooth_alpha,
+                use_sim_time=False,
+            ))
+            self.aim_core.select_target(self.kind, self.target_id)
             self.shooter = None
             self._start_shooter()
             self.ui_timer = self.create_timer(1.0 / 60.0, self._tick)
@@ -224,6 +242,14 @@ def run_ros_node(port):
                         self.rotating_y_high = float(value)
                     elif name == "vision_lateral_tolerance":
                         self.lateral_tolerance = float(value)
+                    elif name == "rotating_fire_x_tol":
+                        self.rotating_fire_x_tol = float(value)
+                    elif name == "rotating_cross_tol":
+                        self.rotating_cross_tol = float(value)
+                    elif name == "moving_cross_tol":
+                        self.moving_cross_tol = float(value)
+                    elif name == "hub_smooth_alpha":
+                        self.hub_smooth_alpha = float(value)
                 except ValueError:
                     self.get_logger().warning("Ignoring invalid SHOOT_CONTROL_ARGS value for {}".format(name))
 
@@ -266,6 +292,9 @@ def run_ros_node(port):
             self.odom_speed = math.hypot(twist.linear.x, twist.linear.y)
             self.odom_wz = abs(twist.angular.z)
             self.odom_wall = time.monotonic()
+            self.aim_core.update_odom(
+                self.odom_pose, self.odom_speed, self.odom_wz, self.odom_wall
+            )
 
         def _camera_info_cb(self, message):
             if len(message.k) >= 9:
@@ -352,46 +381,17 @@ def run_ros_node(port):
                 default=0,
             )
             current = {}
-            velocities = {}
             for marker in message.markers:
                 target_id = int(marker.id)
                 if target_id not in range(0, 9):
                     continue
                 position = marker.pose.position
-                pose = (float(position.x), float(position.y), float(position.z))
-                current[target_id] = pose
-                history = self.marker_history.get(target_id)
-                if history is None:
-                    history = deque(maxlen=20)
-                    self.marker_history[target_id] = history
-                history.append((now, pose[0], pose[1], pose[2]))
-                pref_x, pref_y = [], []
-                fall_x, fall_y = [], []
-                samples = list(history)[-12:]
-                for index, first in enumerate(samples):
-                    for second in samples[index + 1:]:
-                        dt = second[0] - first[0]
-                        if dt > 1e-6:
-                            sx = (second[1] - first[1]) / dt
-                            sy = (second[2] - first[2]) / dt
-                            fall_x.append(sx)
-                            fall_y.append(sy)
-                            if 0.08 <= dt <= 0.80:
-                                pref_x.append(sx)
-                                pref_y.append(sy)
-                slopes_x = pref_x if pref_x else fall_x
-                slopes_y = pref_y if pref_y else fall_y
-                velocities[target_id] = (
-                    median(slopes_x) if slopes_x else 0.0,
-                    median(slopes_y) if slopes_y else 0.0,
+                current[target_id] = (
+                    float(position.x), float(position.y), float(position.z)
                 )
             self.markers = current
-            self.marker_velocities = velocities
+            self.aim_core.update_detections(current, self.detections_stamp_ns, now)
             self.detections_wall = now
-            if self.kind == "rotating" and sum(
-                target_id in current for target_id in ROTATING_TAG_LAYOUT
-            ) < 2:
-                self._reset_rotating_fit()
 
         def _serve_ui(self):
             buffers = {}
@@ -476,7 +476,7 @@ def run_ros_node(port):
                 return False
             request = SetParameters.Request()
             request.parameters = [
-                Parameter(name=name, value=float(value)).to_parameter_msg()
+                Parameter(name=name, value=int(value) if name == "aruco_lk_max_miss" else float(value)).to_parameter_msg()
                 for name, value in values.items()
             ]
             future = self.detector_params.call_async(request)
@@ -513,265 +513,59 @@ def run_ros_node(port):
                 }
             )
 
-        def _selected_pose(self):
-            if self.kind == "rotating":
-                observation = self._infer_rotating_target(self.target_id)
-                if observation is None:
-                    return None
-                if observation["source"] == "fit":
-                    align_dx, _target_y = rotating_intersection_dx(
-                        observation, self.locked_rotating_side
-                    )
-                    return (
-                        align_dx, observation["hub_y"], observation["z"], "hub"
-                    )
-                return (*observation["pose"], observation["source"])
-            if self.kind == "moving":
-                visible = [target_id for target_id in range(6, 9) if target_id in self.markers]
-                if visible:
-                    return (
-                        median(self.markers[target_id][0] for target_id in visible),
-                        median(self.markers[target_id][1] for target_id in visible),
-                        median(self.markers[target_id][2] for target_id in visible),
-                        "center",
-                    )
-            pose = self.markers.get(self.target_id)
-            if pose is None:
-                return None
-            return (*pose, "direct")
-
-        def _infer_rotating_target(self, target_id):
-            if self.kind != "rotating" or target_id not in ROTATING_TAG_LAYOUT:
-                return None
-
-            target_pose = self.markers.get(target_id)
-            visible = [
-                (marker_id, *ROTATING_TAG_LAYOUT[marker_id], self.markers[marker_id])
-                for marker_id in ROTATING_TAG_LAYOUT
-                if marker_id in self.markers
-            ]
-            if len(visible) < 2:
-                self._reset_rotating_fit()
-                if target_pose is None:
-                    return None
-                return {
-                    "pose": target_pose,
-                    "velocity": self.marker_velocities.get(target_id, (0.0, 0.0)),
-                    "hub": None,
-                    "source": "direct",
-                    "omega": 0.0,
-                    "scale": 1.0,
-                    "angle": None,
-                    "z": target_pose[2],
-                }
-
-            count = len(visible)
-            mean_local_x = sum(item[1] for item in visible) / count
-            mean_local_y = sum(item[2] for item in visible) / count
-            mean_observed_x = sum(item[3][0] for item in visible) / count
-            mean_observed_y = sum(item[3][1] for item in visible) / count
-            cosine_sum = 0.0
-            sine_sum = 0.0
-            local_norm2 = 0.0
-            for _marker_id, local_x, local_y, observed in visible:
-                centered_local_x = local_x - mean_local_x
-                centered_local_y = local_y - mean_local_y
-                observed_x = observed[0] - mean_observed_x
-                observed_y = observed[1] - mean_observed_y
-                cosine_sum += centered_local_x * observed_x + centered_local_y * observed_y
-                sine_sum += centered_local_x * observed_y - centered_local_y * observed_x
-                local_norm2 += centered_local_x ** 2 + centered_local_y ** 2
-            if abs(cosine_sum) + abs(sine_sum) <= 1e-8 or local_norm2 <= 1e-8:
-                self._reset_rotating_fit()
-                if target_pose is None:
-                    return None
-                return {
-                    "pose": target_pose,
-                    "velocity": self.marker_velocities.get(target_id, (0.0, 0.0)),
-                    "hub": None,
-                    "source": "direct",
-                    "omega": 0.0,
-                    "scale": 1.0,
-                    "angle": None,
-                    "z": target_pose[2],
-                }
-
-            angle = math.atan2(sine_sum, cosine_sum)
-            cosine = math.cos(angle)
-            sine = math.sin(angle)
-            scale = max(0.4, min(1.5, math.hypot(cosine_sum, sine_sum) / local_norm2))
-            hub_x = mean_observed_x - cosine * (scale * mean_local_x) + sine * (scale * mean_local_y)
-            hub_y = mean_observed_y - sine * (scale * mean_local_x) - cosine * (scale * mean_local_y)
-            if self.rotating_fit_smooth is None:
-                self.rotating_fit_smooth = (hub_x, hub_y, scale)
-            else:
-                alpha = 0.25
-                old_x, old_y, old_scale = self.rotating_fit_smooth
-                self.rotating_fit_smooth = (
-                    old_x + alpha * (hub_x - old_x),
-                    old_y + alpha * (hub_y - old_y),
-                    old_scale + alpha * (scale - old_scale),
-                )
-            hub_x, hub_y, scale = self.rotating_fit_smooth
-            median_z = median(item[3][2] for item in visible)
-            hub = (hub_x, hub_y, median_z)
-            frame_stamp = self.detections_wall
-            if frame_stamp > self.rotating_angle_stamp:
-                if self.rotating_angle_raw is None:
-                    self.rotating_angle_unwrapped = angle
-                else:
-                    self.rotating_angle_unwrapped += self._wrap_angle(
-                        angle - self.rotating_angle_raw
-                    )
-                self.rotating_angle_raw = angle
-                self.rotating_angle_stamp = frame_stamp
-                self.rotating_angle_history.append(
-                    (frame_stamp, self.rotating_angle_unwrapped)
-                )
-            omega = self._robust_scalar_velocity(self.rotating_angle_history)
-            self.rotating_omega = omega
-            local_x, local_y = ROTATING_TAG_LAYOUT[target_id]
-            pose = (
-                hub_x + scale * (cosine * local_x - sine * local_y),
-                hub_y + scale * (sine * local_x + cosine * local_y),
-                median_z,
-            )
-            velocity = (
-                -omega * (pose[1] - hub_y),
-                omega * (pose[0] - hub_x),
-            )
-            self.rotating_status = {
-                "hub": hub,
-                "hub_x": hub_x,
-                "hub_y": hub_y,
-                "z": median_z,
-                "scale": scale,
-                "omega": omega,
-                "angle": self.rotating_angle_unwrapped,
-                "history_count": len(self.rotating_angle_history),
-            }
-            return {
-                "pose": pose,
-                "velocity": velocity,
-                "hub": hub,
-                "hub_x": hub_x,
-                "hub_y": hub_y,
-                "source": "fit",
-                "omega": omega,
-                "scale": scale,
-                "angle": self.rotating_angle_unwrapped,
-                "z": median_z,
-            }
-
-        def _reset_rotating_fit(self):
-            self.rotating_angle_history.clear()
-            self.rotating_angle_raw = None
-            self.rotating_angle_unwrapped = None
-            self.rotating_angle_stamp = 0.0
-            self.rotating_status = None
-            self.rotating_omega = 0.0
-            self.rotating_fit_smooth = None
-
-        @staticmethod
-        def _wrap_angle(angle):
-            return math.atan2(math.sin(angle), math.cos(angle))
-
-        @staticmethod
-        def _robust_scalar_velocity(history):
-            values = list(history)
-            preferred = []
-            fallback = []
-            for index, first in enumerate(values):
-                for second in values[index + 1:]:
-                    elapsed = second[0] - first[0]
-                    if elapsed > 1e-6:
-                        slope = (second[1] - first[1]) / elapsed
-                        fallback.append(slope)
-                        if 0.08 <= elapsed <= 0.80:
-                            preferred.append(slope)
-            slopes = preferred if preferred else fallback
-            return median(slopes) if slopes else 0.0
-
         def _current_metrics(self):
-            if self.detections_wall <= 0.0 or time.monotonic() - self.detections_wall > 0.5:
-                if self.kind == "rotating":
-                    self._reset_rotating_fit()
+            now = time.monotonic()
+            if self.detections_wall <= 0.0 or now - self.detections_wall > 0.5:
+                self.rotating_status = None
                 return None
-            pose = self._selected_pose()
-            if pose is None:
+            now_ros_ns = self.get_clock().now().nanoseconds
+            metrics = self.aim_core.evaluate(now, now_ros_ns)
+            if metrics is None:
+                self.rotating_status = None
                 return None
-            dx, dy, distance, source = pose
-            if self.detections_stamp_ns > 0:
-                age = max(0.0, min(0.50, (self.get_clock().now().nanoseconds - self.detections_stamp_ns) / 1e9))
-            else:
-                age = max(0.0, min(0.15, time.monotonic() - self.detections_wall))
-            rotating = (
-                self._infer_rotating_target(self.target_id)
-                if self.kind == "rotating" else None
+            dx, dy, z, vx, source = metrics
+            target_dx = dx
+            age = self.aim_core._age_sec(now, now_ros_ns)
+            lead_sec = (
+                age + max(0.0, z + self.camera_to_muzzle_offset)
+                / self.projectile_speed
             )
-            if rotating is not None and rotating["source"] == "fit":
-                marker = rotating["pose"]
-                vx, _vy = rotating["velocity"]
-                source = "hub"
-                predict_sec = max(
-                    0.0,
-                    age + max(0.0, marker[2] + self.camera_to_muzzle_offset)
-                    / self.projectile_speed + self.rotating_lead / 1000.0,
-                )
-                predicted_angle = rotating["angle"] + rotating["omega"] * predict_sec
-                local_x, local_y = ROTATING_TAG_LAYOUT[self.target_id]
-                hub_x, hub_y, _hub_z = rotating["hub"]
-                predicted_pose = (
-                    hub_x + rotating["scale"] * (
-                        math.cos(predicted_angle) * local_x
-                        - math.sin(predicted_angle) * local_y
-                    ),
-                    hub_y + rotating["scale"] * (
-                        math.sin(predicted_angle) * local_x
-                        + math.cos(predicted_angle) * local_y
-                    ),
-                    marker[2],
-                )
-                pred_x, pred_y = predicted_pose[0], predicted_pose[1]
-                fit_ready = len(self.rotating_angle_history) >= 3
-            else:
-                marker = self.markers.get(self.target_id)
-                vx, vy = self.marker_velocities.get(self.target_id, (0.0, 0.0))
-                lead_ms = self.rotating_lead if self.kind == "rotating" else self.moving_lead
-                if marker is not None:
-                    predict_sec = max(
-                        0.0,
-                        age + max(0.0, marker[2] + self.camera_to_muzzle_offset)
-                        / self.projectile_speed + lead_ms / 1000.0,
-                    )
-                    pred_x = marker[0] + vx * predict_sec
-                    pred_y = marker[1] + vy * predict_sec
-                else:
-                    pred_x = pred_y = 0.0
-                fit_ready = True
-                if self.kind != "rotating":
-                    self.rotating_status = None
+            if self.kind == "rotating":
+                lead_sec += self.rotating_lead / 1000.0
+            elif self.kind == "moving":
+                lead_sec += self.moving_lead / 1000.0
+            pred_x = dx + vx * lead_sec
+            pred_y = dy
+            fit_ready = (
+                self.aim_core.hub_fit is not None
+                and len(self.aim_core.rotating_angle_history) >= 3
+            ) if self.kind == "rotating" else True
+            marker_ready = self.kind == "ring" or source != "direct" or self.target_id in self.markers
             height_ok = (
-                marker is not None
-                and (self.kind != "rotating"
+                self.kind != "rotating"
                 or self.rotating_y_low <= pred_y <= self.rotating_y_high
-                )
-            )
-            x_tolerance = (
-                0.018 if self.kind == "rotating" and rotating is not None
-                and rotating["source"] == "fit" else 0.015
             )
             ready = (
-                marker is not None and fit_ready
-                and abs(pred_x) <= x_tolerance and height_ok
+                marker_ready and fit_ready and abs(pred_x) <= self.rotating_fire_x_tol
+                and height_ok
             )
-            if rotating is not None and rotating["source"] == "fit":
-                self.rotating_status.update(
-                    predicted_pose=predicted_pose,
-                    ready=ready,
-                )
+            if self.kind == "rotating" and self.aim_core.hub_fit is not None:
+                fit = self.aim_core.hub_fit
+                dx = fit["hub_x"]
+                self.rotating_status = {
+                    "hub": (fit["hub_x"], fit["hub_y"], fit["z"]),
+                    "hub_x": fit["hub_x"], "hub_y": fit["hub_y"],
+                    "z": fit["z"], "scale": fit["scale"],
+                    "omega": self.aim_core.hub_omega,
+                    "angle": fit["angle"],
+                    "history_count": len(self.aim_core.rotating_angle_history),
+                    "predicted_pose": (pred_x, pred_y, z), "ready": ready,
+                }
+                source = "hub"
+            else:
+                self.rotating_status = None
             self.last_pred_y = pred_y
-            self.last_rotating_fit = rotating
+            distance = math.sqrt(target_dx * target_dx + dy * dy + z * z)
             return dx, dy, distance, vx, pred_x, height_ok, ready, source
 
         def _fire_once(self):
@@ -798,6 +592,8 @@ def run_ros_node(port):
         def _clear_auto(self):
             self.auto_mode = ""
             self.auto_phase = ""
+            self.aim_core.stop_session()
+            self.aim_core.select_target(self.kind, self.target_id)
             self.auto_settled_since = None
             self.auto_ready_count = 0
             self.prev_pred_x = None
@@ -817,6 +613,10 @@ def run_ros_node(port):
             )
             self.auto_start_pose = self.odom_pose
             self.auto_started = time.monotonic()
+            self.aim_core.start_session(
+                self.kind, self.target_id, self.auto_started,
+                skip_moving_align=(self.kind == "moving" and mode == "shoot"),
+            )
             self.jog_direction = ""
             self.auto_settled_since = None
             self._publish_stop()
@@ -834,7 +634,7 @@ def run_ros_node(port):
                             self._clear_auto()
                             self.locked_rotating_side = None
                         if kind != self.kind:
-                            self._reset_rotating_fit()
+                            self.aim_core.reset_rotating_fit()
                         self.kind, self.target_id = kind, target_id
                         self.aim_x, self.aim_y = self.aim_centers[self.kind]
                         self.target_id_pub.publish(UInt8(data=self.target_id))
@@ -879,20 +679,25 @@ def run_ros_node(port):
                     delta = float(fields[2])
                     if fields[1] == "rotating":
                         self.rotating_lead = max(-150.0, min(500.0, self.rotating_lead + delta))
+                        self.aim_core.config.rotating_fire_lead = self.rotating_lead / 1000.0
                         self.dirty = True
                     elif fields[1] == "moving":
                         self.moving_lead = max(-150.0, min(500.0, self.moving_lead + delta))
+                        self.aim_core.config.moving_fire_lead = self.moving_lead / 1000.0
                         self.dirty = True
                 elif op == "window" and len(fields) == 3:
                     name, value = fields[1], float(fields[2])
                     if name == "low" and value < self.rotating_y_high:
                         self.rotating_y_low = value
+                        self.aim_core.config.rotating_y_low = value
                         self.dirty = True
                     elif name == "high" and value > self.rotating_y_low:
                         self.rotating_y_high = value
+                        self.aim_core.config.rotating_y_high = value
                         self.dirty = True
                 elif op == "tolerance" and len(fields) == 2:
                     self.lateral_tolerance = max(0.002, min(0.05, self.lateral_tolerance + float(fields[1])))
+                    self.aim_core.config.lateral_tolerance = self.lateral_tolerance
                     self.dirty = True
                 elif op == "distance" and len(fields) == 2:
                     value = float(fields[1])
@@ -900,6 +705,26 @@ def run_ros_node(port):
                         raise ValueError("fixed target distance must be greater than 0.1 m")
                     self.distance = value
                     self._set_detector_parameters(fixed_target_distance=value)
+                    self.dirty = True
+                elif op == "tune" and len(fields) == 3:
+                    name, value = fields[1], float(fields[2])
+                    limits = {
+                        "rotating_fire_x_tol": (0.004, 0.040),
+                        "rotating_cross_tol": (0.003, 0.030),
+                        "moving_cross_tol": (0.003, 0.030),
+                        "hub_smooth_alpha": (0.10, 0.80),
+                        "aruco_min_side_px": (4.0, 60.0),
+                        "aruco_lk_max_miss": (0.0, 15.0),
+                    }
+                    if name not in limits or not math.isfinite(value):
+                        raise ValueError("invalid tuning parameter")
+                    value = max(limits[name][0], min(limits[name][1], value))
+                    setattr(self, name, int(value) if name == "aruco_lk_max_miss" else value)
+                    if name.startswith("aruco_"):
+                        parameter_name = "aruco_lk_max_miss" if name == "aruco_lk_max_miss" else name
+                        self._set_detector_parameters(**{parameter_name: getattr(self, name)})
+                    else:
+                        setattr(self.aim_core.config, name, value)
                     self.dirty = True
                 elif op == "pulse" and len(fields) == 2:
                     updated = max(40, min(500, self.pulse_ms + int(fields[1])))
@@ -921,6 +746,8 @@ def run_ros_node(port):
                 "AIM_PIXEL_Y": "{:.2f}".format(active_aim_y),
                 "FIXED_TARGET_DISTANCE": "{:.3f}".format(self.distance),
                 "SHOOT_PULSE_MS": str(self.pulse_ms),
+                "ARUCO_MIN_SIDE_PX": "{:.1f}".format(self.aruco_min_side_px),
+                "ARUCO_LK_MAX_MISS": str(self.aruco_lk_max_miss),
             }
             for kind in ("ring", "rotating", "moving"):
                 kind_name = kind.upper()
@@ -938,6 +765,10 @@ def run_ros_node(port):
                 "rotating_y_low": "{:.3f}".format(self.rotating_y_low),
                 "rotating_y_high": "{:.3f}".format(self.rotating_y_high),
                 "vision_lateral_tolerance": "{:.3f}".format(self.lateral_tolerance),
+                "rotating_fire_x_tol": "{:.3f}".format(self.rotating_fire_x_tol),
+                "rotating_cross_tol": "{:.3f}".format(self.rotating_cross_tol),
+                "moving_cross_tol": "{:.3f}".format(self.moving_cross_tol),
+                "hub_smooth_alpha": "{:.3f}".format(self.hub_smooth_alpha),
             }
             output = []
             index = 0
@@ -1006,163 +837,33 @@ def run_ros_node(port):
                     break
             if self.auto_mode:
                 self.jog_direction = ""
-            if (
-                self.auto_mode
-                and self.auto_phase == "aligning"
-                and self.kind == "rotating"
-                and self.locked_rotating_side is None
-            ):
-                fit = self._infer_rotating_target(self.target_id)
-                if fit is not None and fit["source"] == "fit":
-                    lead_sec = max(0.0, fit["z"] + self.camera_to_muzzle_offset) / self.projectile_speed + self.rotating_lead / 1000.0
-                    self.locked_rotating_side = choose_rotating_intersection_side(
-                        fit, self.target_id, self.rotating_omega,
-                        lead_sec=lead_sec, max_shift=0.30,
-                    )
             if self.jog_direction:
                 command = Twist()
                 command.linear.y = 0.04 if self.jog_direction == "left" else -0.04
                 self.cmd_pub.publish(command)
             metrics = self._current_metrics()
             if self.auto_mode:
-                now = time.monotonic()
-                if now - self.auto_started > 15.0:
+                decision = self.aim_core.step(
+                    time.monotonic(), self.get_clock().now().nanoseconds
+                )
+                core_command = Twist()
+                core_command.linear.y = decision.cmd_vy
+                self.locked_rotating_side = (
+                    self.aim_core.locked_rotating_side or None
+                )
+                self.cmd_pub.publish(core_command)
+                if self.auto_mode == "aim" and self.aim_core.phase == "waiting_window":
                     self._clear_auto()
-                    self._publish_stop()
-                    self.status_text = "Auto aim timed out"
-                elif self.odom_pose is None or time.monotonic() - self.odom_wall > 1.0:
+                    self.status_text = "Target centered; no shot sent"
+                elif decision.should_fire:
+                    if self.auto_mode == "shoot" and self._fire_once():
+                        self._clear_auto()
+                    elif self.auto_mode == "aim":
+                        self._clear_auto()
+                        self.status_text = "Target centered; no shot sent"
+                elif decision.done:
                     self._clear_auto()
-                    self._publish_stop()
-                    self.status_text = "Lost /odom; auto aim stopped"
-                elif self.auto_start_pose is not None and math.hypot(
-                    self.odom_pose[0] - self.auto_start_pose[0],
-                    self.odom_pose[1] - self.auto_start_pose[1],
-                ) >= 0.35:
-                    self._clear_auto()
-                    self._publish_stop()
-                    self.status_text = "Auto aim stopped at 0.35 m odom limit"
-                elif self.auto_phase == "waiting_window":
-                    self._publish_stop()
-                    stopped = self.odom_speed <= 0.015 and self.odom_wz <= 0.025
-                    if self.kind == "rotating":
-                        history = self.rotating_angle_history
-                        history_ready = (
-                            len(history) >= 5
-                            and history[-1][0] - history[0][0] >= 0.12
-                        )
-                        if stopped and metrics is not None and metrics[7] == "hub" and history_ready:
-                            pred_x = metrics[4]
-                            pred_y = self.last_pred_y
-                            rot = self.last_rotating_fit
-                            side_crossing = (
-                                rot is not None
-                                and rot.get("hub") is not None
-                                and abs(rot["hub"][1]) < 0.15 * rot.get("scale", 1.0)
-                            )
-                            if side_crossing:
-                                fire_hit = abs(pred_x) <= 0.015 and (
-                                    abs(pred_y) <= 0.003
-                                    or (
-                                        self.prev_pred_y is not None
-                                        and self.prev_pred_y * pred_y <= 0.0
-                                        and abs(pred_y) <= 0.010
-                                    )
-                                )
-                            else:
-                                fire_hit = abs(pred_y) <= 0.015 and (
-                                    abs(pred_x) <= 0.002
-                                    or (
-                                        self.prev_pred_x is not None
-                                        and self.prev_pred_x * pred_x <= 0.0
-                                        and abs(pred_x) <= 0.008
-                                    )
-                                )
-                            if fire_hit and self._fire_once():
-                                self._clear_auto()
-                            else:
-                                self.prev_pred_x = pred_x
-                                self.prev_pred_y = pred_y
-                        else:
-                            self.prev_pred_x = None
-                            self.prev_pred_y = None
-                    elif self.kind == "moving":
-                        history = self.marker_history.get(self.target_id, ())
-                        history_ready = (
-                            len(history) >= 6
-                            and history[-1][0] - history[0][0] >= 0.20
-                        )
-                        if stopped and metrics is not None and history_ready:
-                            pred_x = metrics[4]
-                            fire_hit = abs(pred_x) <= 0.004 or (
-                                self.prev_pred_x is not None
-                                and self.prev_pred_x * pred_x <= 0.0
-                                and abs(pred_x) <= 0.010
-                            )
-                            if fire_hit and self._fire_once():
-                                self._clear_auto()
-                            else:
-                                self.prev_pred_x = pred_x
-                        else:
-                            self.prev_pred_x = None
-                    else:
-                        target_ready = metrics is not None and metrics[6]
-                        if stopped and target_ready:
-                            if self.auto_settled_since is None:
-                                self.auto_settled_since = now
-                            self.auto_ready_count += 1
-                            if now - self.auto_settled_since >= 0.20 and self.auto_ready_count >= 2:
-                                if self._fire_once():
-                                    self._clear_auto()
-                        else:
-                            self.auto_settled_since = None
-                            self.auto_ready_count = 0
-                    if metrics is None or (
-                        self.kind == "rotating" and metrics[7] != "hub"
-                    ):
-                        self.status_text = "Waiting for target firing window"
-                elif metrics is None:
-                    self._clear_auto()
-                    self._publish_stop()
-                    self.status_text = "Target lost; auto aim stopped"
-                else:
-                    dx, _dy, _distance, _vx, _pred_x, _height_ok, ready, source = metrics
-                    if self.kind == "rotating" and source != "hub":
-                        self._publish_stop()
-                        self.auto_settled_since = None
-                        self.status_text = "Waiting for rotating hub fit; base stopped"
-                    else:
-                        tolerance = self.lateral_tolerance
-                        if abs(dx) > tolerance:
-                            self.auto_settled_since = None
-                            command = Twist()
-                            speed_limit = 0.09 if abs(dx) > 0.05 else 0.05
-                            speed = max(
-                                -speed_limit, min(speed_limit, -1.2 * dx)
-                            )
-                            if 0.0 < abs(speed) < 0.035:
-                                speed = math.copysign(0.035, speed)
-                            command.linear.y = speed
-                            self.cmd_pub.publish(command)
-                        else:
-                            self._publish_stop()
-                            stopped = self.odom_speed <= 0.015 and self.odom_wz <= 0.025
-                            if stopped:
-                                if self.auto_settled_since is None:
-                                    self.auto_settled_since = now
-                                if now - self.auto_settled_since >= 0.20:
-                                    if self.auto_mode == "aim":
-                                        self._clear_auto()
-                                        self.status_text = "Target centered; no shot sent"
-                                    elif self.kind == "ring" and ready:
-                                        if self._fire_once():
-                                            self._clear_auto()
-                                    elif self.kind == "rotating":
-                                        self.auto_phase = "waiting_window"
-                                        self.status_text = "Base settled; waiting for rotating firing window"
-                            else:
-                                self.auto_settled_since = None
-                                self.status_text = "Braking to a stop before firing"
-
+                    self.status_text = "Auto aim stopped: {}".format(decision.status)
             fps = 0.0
             if len(self.camera_wall_times) >= 2:
                 elapsed = self.camera_wall_times[-1] - self.camera_wall_times[0]
@@ -1200,6 +901,12 @@ def run_ros_node(port):
                 "{:+.4f}".format(fit_status["omega"]) if fit_status else "0.0000",
                 "{:.4f}".format(fit_status["scale"]) if fit_status else "1.0000",
                 "1" if self.dirty else "0",
+                "{:.3f}".format(self.rotating_fire_x_tol),
+                "{:.3f}".format(self.rotating_cross_tol),
+                "{:.3f}".format(self.moving_cross_tol),
+                "{:.3f}".format(self.hub_smooth_alpha),
+                "{:.1f}".format(self.aruco_min_side_px),
+                str(self.aruco_lk_max_miss),
             )
             now = time.monotonic()
             if now - self.last_state_sent_wall >= 0.05:
@@ -1593,6 +1300,10 @@ def run_host_ui(port):
             if not self._syncing_controls:
                 self._send("distance|{:.3f}".format(widget.get_value()))
 
+        def _tuning_spin_changed(self, widget, name):
+            if not self._syncing_controls:
+                self._send("tune|{}|{}".format(name, widget.get_value()))
+
         def _build_parameter_card(self, parent):
             frame = self._frame("动态参数")
             grid = Gtk.Grid(column_spacing=5, row_spacing=4, margin=6)
@@ -1634,6 +1345,22 @@ def run_host_ui(port):
             grid.attach(self.pulse, 1, 5, 1, 1)
             grid.attach(self._button("-20 ms", lambda _b: self._send("pulse|-20")), 2, 5, 1, 1)
             grid.attach(self._button("+20 ms", lambda _b: self._send("pulse|20")), 3, 5, 1, 1)
+            self.tuning_spins = {}
+            tuning_rows = (
+                ("rotating_fire_x_tol", "旋转 X 容差(m)", 0.004, 0.040, 0.002, 0.015),
+                ("rotating_cross_tol", "旋转过零(m)", 0.003, 0.030, 0.002, 0.010),
+                ("moving_cross_tol", "移动过零(m)", 0.003, 0.030, 0.002, 0.010),
+                ("hub_smooth_alpha", "轮毂平滑 α", 0.10, 0.80, 0.05, 0.25),
+                ("aruco_min_side_px", "AR 最小像素", 4, 60, 1, 9),
+                ("aruco_lk_max_miss", "AR 丢帧接力", 0, 15, 1, 8),
+            )
+            for row, (name, label, low, high, step, default) in enumerate(tuning_rows, start=7):
+                grid.attach(Gtk.Label(label=label), 0, row, 2, 1)
+                spin = Gtk.SpinButton.new_with_range(low, high, step)
+                spin.set_value(default)
+                spin.connect("value-changed", self._tuning_spin_changed, name)
+                grid.attach(spin, 2, row, 2, 1)
+                self.tuning_spins[name] = spin
 
         def _kind_changed(self, radio, kind):
             if not radio.get_active():
@@ -1757,6 +1484,15 @@ def run_host_ui(port):
                     self.high_spin.set_value(float(fields[21]))
                 if abs(self.distance_spin.get_value() - float(fields[24])) > 0.01:
                     self.distance_spin.set_value(float(fields[24]))
+                for name, index in (
+                    ("rotating_fire_x_tol", 29), ("rotating_cross_tol", 30),
+                    ("moving_cross_tol", 31), ("hub_smooth_alpha", 32),
+                    ("aruco_min_side_px", 33), ("aruco_lk_max_miss", 34),
+                ):
+                    if len(fields) > index and name in self.tuning_spins:
+                        value = float(fields[index])
+                        if abs(self.tuning_spins[name].get_value() - value) > 0.0005:
+                            self.tuning_spins[name].set_value(value)
             finally:
                 self._syncing_controls = False
             self.tolerance.set_text("{} m".format(fields[22]))

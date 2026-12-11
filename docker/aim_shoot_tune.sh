@@ -32,7 +32,9 @@ for required in \
     "$ROOT/ros2_ws/src/shoot_bringup/launch/real_car.launch.py" \
     "$ROOT/ros2_ws/src/shoot_vision_ros2/scripts/target_detector_node.py" \
     "$ROOT/ros2_ws/src/shoot_vision_ros2/scripts/opencv_uvc_camera_node.py" \
-    "$ROOT/ros2_ws/src/shoot_control_ros2/scripts/aim_shoot_tuner.py"; do
+    "$ROOT/ros2_ws/src/shoot_control_ros2/scripts/aim_shoot_tuner.py" \
+    "$ROOT/ros2_ws/src/shoot_control_ros2/shoot_control_ros2/aim_shoot_core.py" \
+    "$ROOT/ros2_ws/src/shoot_bringup/config/fastdds_local_shm.xml"; do
     if [[ ! -f "$required" ]]; then
         echo "Required hot-mounted file is missing: $required" >&2
         exit 1
@@ -148,10 +150,12 @@ docker_args=(
     --network=host
     --ipc=host
     --privileged
+    -e "FASTRTPS_DEFAULT_PROFILES_FILE=/ws/ros2_ws/install/shoot_bringup/share/shoot_bringup/config/fastdds_local_shm.xml"
     -v /dev:/dev
     -v "$ROOT/real_maps:/ws/real_maps:ro"
     -v "$ROOT/real_maps/car_env.sh:/ws/real_maps/car_env.sh:rw"
     -v "$ROOT/real_logs:/ws/real_logs"
+    -v "$ROOT/ros2_ws/src/shoot_bringup/config/fastdds_local_shm.xml:/ws/ros2_ws/install/shoot_bringup/share/shoot_bringup/config/fastdds_local_shm.xml:ro"
     -v "$ROOT/ros2_ws/src/abot_driver_ros2/launch/hardware.launch.py:/ws/ros2_ws/install/abot_driver_ros2/share/abot_driver_ros2/launch/hardware.launch.py:ro"
     -v "$ROOT/ros2_ws/src/shoot_bringup/launch/real_car.launch.py:/ws/ros2_ws/install/shoot_bringup/share/shoot_bringup/launch/real_car.launch.py:ro"
     -v "$ROOT/ros2_ws/src/shoot_vision_ros2/scripts/opencv_uvc_camera_node.py:/ws/ros2_ws/install/shoot_vision_ros2/lib/shoot_vision_ros2/opencv_uvc_camera_node.py:ro"
@@ -159,6 +163,7 @@ docker_args=(
     -v "$ROOT/ros2_ws/src/shoot_vision_ros2/scripts/illumination.py:/ws/ros2_ws/install/shoot_vision_ros2/lib/shoot_vision_ros2/illumination.py:ro"
     -v "$ROOT/ros2_ws/src/shoot_vision_ros2/config/camera_calibration.yaml:/ws/ros2_ws/install/shoot_vision_ros2/share/shoot_vision_ros2/config/camera_calibration.yaml:ro"
     -v "$ROOT/ros2_ws/src/shoot_control_ros2/scripts/aim_shoot_tuner.py:/tmp/aim_shoot_tuner.py:ro"
+    -v "$ROOT/ros2_ws/src/shoot_control_ros2/shoot_control_ros2/aim_shoot_core.py:/ws/ros2_ws/install/shoot_control_ros2/lib/python3.12/site-packages/shoot_control_ros2/aim_shoot_core.py:ro"
     -e "BASE_PORT=$BASE_PORT"
     -e "SHOOT_PORT=$SHOOT_PORT"
     -e "SHOOT_BAUD=$SHOOT_BAUD"
@@ -180,6 +185,7 @@ docker_args=(
     -e "MOVING_AIM_PIXEL_Y=${MOVING_AIM_PIXEL_Y:-}"
     -e "SHOOT_PULSE_MS=${SHOOT_PULSE_MS:-180}"
     -e "SHOOT_CONTROL_ARGS=${SHOOT_CONTROL_ARGS:-}"
+    -e "ARUCO_LK_MAX_MISS=${ARUCO_LK_MAX_MISS:-8}"
     -e "CAMERA_BACKEND=${CAMERA_BACKEND:-opencv_uvc}"
     -e "ORBBEC_LAUNCH_FILE=${ORBBEC_LAUNCH_FILE:-gemini2.launch.py}"
     -e "CAMERA_PIXEL_FORMAT=${CAMERA_PIXEL_FORMAT:-MJPG}"
@@ -207,6 +213,20 @@ if [[ -r "$HOME/.config/pulse/cookie" ]]; then
 fi
 if [[ -d /dev/snd ]]; then
     docker_args+=(--device /dev/snd:/dev/snd)
+fi
+
+active_containers="$(docker ps -q)"
+if [[ -z "$active_containers" ]]; then
+    shopt -s nullglob
+    stale_shm=(/dev/shm/fastrtps_*)
+    if ((${#stale_shm[@]})); then
+        if ! rm -f -- "${stale_shm[@]}" 2>/dev/null; then
+            docker run --rm --ipc=host --network=none --entrypoint /bin/rm "$IMAGE" \
+                -f -- "${stale_shm[@]}" >/dev/null 2>&1 || true
+        fi
+        echo "Removed ${#stale_shm[@]} stale Fast DDS shared-memory lock file(s)."
+    fi
+    shopt -u nullglob
 fi
 
 docker run "${docker_args[@]}" "$IMAGE" /bin/bash -lc "$container_script"

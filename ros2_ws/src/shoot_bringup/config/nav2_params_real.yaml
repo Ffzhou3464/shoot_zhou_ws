@@ -174,7 +174,7 @@ controller_server:
         critical_cost: 300.0
         consider_footprint: true
         collision_cost: 1000000.0
-        near_goal_distance: 1.0
+        near_goal_distance: 0.30
         trajectory_point_step: 1
       PathAlignCritic:                    # 贴合全局路径权重（调大严格沿路径中心走，调小允许灵活绕行；推荐 1.5~5.0）
         enabled: true

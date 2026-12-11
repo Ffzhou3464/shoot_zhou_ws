@@ -3328,10 +3328,10 @@ class ShootControlNode(Node):
             dx = float(approach_origin[0]) - float(finish_goal[0])
             dy = float(approach_origin[1]) - float(finish_goal[1])
             dist = math.hypot(dx, dy)
-            if dist > 0.34:
+            if dist > 0.47:
                 finish_stage_goal = (
-                    float(finish_goal[0]) + 0.32 * dx / dist,
-                    float(finish_goal[1]) + 0.32 * dy / dist,
+                    float(finish_goal[0]) + 0.45 * dx / dist,
+                    float(finish_goal[1]) + 0.45 * dy / dist,
                     float(finish_goal[2]),
                 )
             else:

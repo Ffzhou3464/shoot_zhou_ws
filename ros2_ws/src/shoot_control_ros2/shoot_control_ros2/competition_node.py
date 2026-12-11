@@ -2664,17 +2664,7 @@ class ShootControlNode(Node):
         )
 
     def _adaptive_corridor_x(self, y_val):
-        base_x = float(self.real_waypoints["corridor_x"])
-        ring = self.real_waypoints.get("ring")
-        finish = self.real_waypoints.get("finish")
-        if ring is not None and finish is not None:
-            ring_y = float(ring[1])
-            finish_x, finish_y = float(finish[0]), float(finish[1])
-            delta_y = finish_y - ring_y
-            if abs(delta_y) >= 0.05:
-                slope = self._clamp((finish_x - base_x) / delta_y, -0.25, 0.25)
-                return base_x + slope * (float(y_val) - ring_y)
-        return base_x
+        return float(self.real_waypoints["corridor_x"])
 
     def _direct_bay_transfer(self, route_name, prev_y, target_x, target_y, target_yaw_deg):
         exit_x = self._adaptive_corridor_x(prev_y)
@@ -2687,7 +2677,7 @@ class ShootControlNode(Node):
                 return False
         elif pose[0] < exit_x - 0.08:
             return False
-        corridor_max_x = enter_x + 0.01
+        corridor_max_x = enter_x + 0.010
         if target_x >= exit_x and self.virtual_baffles:
             route_y_low = min(prev_y, target_y) - 0.15
             route_y_high = max(prev_y, target_y) + 0.15
@@ -2706,23 +2696,21 @@ class ShootControlNode(Node):
                 corridor_max_x = min(corridor_max_x, safe_x)
         corridor_distance = math.hypot(enter_x - pose[0], target_y - pose[1])
         corridor_timeout = max(
-            6.0,
+            10.0,
             corridor_distance / max(0.2, self.direct_bay_speed) * 2.5 + 2.0,
         )
         if not self._trim_pose(
             route_name + "_corridor", enter_x, target_y, target_yaw_deg,
-            position_tolerance=0.025, yaw_tolerance_deg=4.0,
-            timeout_sec=corridor_timeout, settle=False,
+            position_tolerance=0.010, yaw_tolerance_deg=1.0,
+            timeout_sec=corridor_timeout, settle=True,
             max_linear_speed=self.direct_bay_speed,
             hold_x=True,
-            x_range=(enter_x - 0.04, corridor_max_x),
-            line_start=(min(pose[0], exit_x), prev_y),
+            x_range=(enter_x - 0.010, corridor_max_x),
+            line_start=(exit_x, prev_y),
         ):
             self._publish_stop()
             return False
         self._publish_stop()
-        if not self._sleep_sim_time(0.10, route_name + "_corridor_brake"):
-            return False
         pose = self._lookup_pose(timeout_sec=0.1)
         if pose is None:
             return False
@@ -3264,12 +3252,12 @@ class ShootControlNode(Node):
                 exit_x,
                 station_y_val,
                 station_yaw_deg,
-                position_tolerance=0.03,
-                yaw_tolerance_deg=4.0,
+                position_tolerance=self.real_trim_pos_tolerance,
+                yaw_tolerance_deg=self.real_trim_yaw_tolerance_deg,
                 timeout_sec=timeout_sec,
-                settle=False,
+                settle=True,
                 max_linear_speed=self.direct_bay_speed,
-                x_range=(exit_x - 0.04, exit_x + 0.015),
+                x_range=None,
             ):
                 self.get_logger().warning(
                     "Post-shot pullout failed for {}; stopping before Nav2 continues".format(
@@ -3277,7 +3265,6 @@ class ShootControlNode(Node):
                     )
                 )
             self._publish_stop()
-            self._sleep_sim_time(0.04, "pullout_brake")
 
         def skip_target_shot(target_name, reason):
             if self.use_sim_time or not rclpy.ok():

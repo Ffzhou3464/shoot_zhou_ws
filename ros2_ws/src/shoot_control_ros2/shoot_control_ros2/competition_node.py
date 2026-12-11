@@ -1343,7 +1343,8 @@ class ShootControlNode(Node):
                     if near:
                         int_x = 0.0
                         v_map_x = self._clamp(
-                            linear_gain * eff_track_x, -linear_limit, linear_limit
+                            line_slope * v_map_y + linear_gain * eff_track_x,
+                            -linear_limit, linear_limit
                         )
                     else:
                         int_x = self._clamp(
@@ -2684,7 +2685,7 @@ class ShootControlNode(Node):
                 return False
         elif pose[0] < exit_x - 0.08:
             return False
-        corridor_max_x = enter_x + 0.05
+        corridor_max_x = enter_x + 0.025
         if target_x >= exit_x and self.virtual_baffles:
             route_y_low = min(prev_y, target_y) - 0.15
             route_y_high = max(prev_y, target_y) + 0.15
@@ -2712,7 +2713,7 @@ class ShootControlNode(Node):
             timeout_sec=corridor_timeout, settle=False,
             max_linear_speed=self.direct_bay_speed,
             hold_x=True,
-            x_range=(enter_x - 0.03, corridor_max_x),
+            x_range=(enter_x - 0.015, corridor_max_x),
             line_start=(exit_x, prev_y),
         ):
             self._publish_stop()
@@ -3260,7 +3261,7 @@ class ShootControlNode(Node):
                 exit_x,
                 station_y_val,
                 station_yaw_deg,
-                position_tolerance=0.025,
+                position_tolerance=0.015,
                 yaw_tolerance_deg=4.0,
                 timeout_sec=timeout_sec,
                 settle=False,

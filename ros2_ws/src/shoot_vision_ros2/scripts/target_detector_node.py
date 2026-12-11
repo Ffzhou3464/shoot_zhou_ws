@@ -648,16 +648,17 @@ class TargetDetector(Node):
             rx0, ry0, rx1, ry1 = self._last_aruco_roi
             corners, ids = _run_upscaled_detect(gray[ry0:ry1, rx0:rx1], rx0, ry0)
             stage_ids = set(range(1, 6)) if required_codes == 2 else set(range(6, 9))
-            roi_count = 0 if ids is None else len({
+            detected_stage_ids = set() if ids is None else {
                 int(marker_id) for marker_id in ids.flatten()
                 if int(marker_id) in stage_ids
-            })
+            }
+            roi_count = len(detected_stage_ids)
             if roi_count < required_codes:
                 corners, ids = _run_upscaled_detect(gray, 0, 0)
                 self._roi_streak = 0
                 roi_fallback = True
             else:
-                self._roi_streak += 1
+                self._roi_streak += 3 if required_codes == 1 and 7 not in detected_stage_ids else 1
         elif use_y_band:
             y0, y1 = self._y_band
             corners, ids = _run_upscaled_detect(gray[y0:y1, :], 0, y0)

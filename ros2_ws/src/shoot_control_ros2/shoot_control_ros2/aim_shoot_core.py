@@ -129,6 +129,7 @@ class AimShootCore:
         self.velocities = {}
         self.rotating_angle_history = deque(maxlen=40)
         self.moving_offsets = dict(SIM_MOVING_CAMERA_OFFSETS) if self.config.use_sim_time else {6: 0.0, 7: 0.0, 8: 0.0}
+        self._moving_offset_learned = set()
         self.locked_rotating_side = 0
         self.target_kind = None
         self.target_id = None
@@ -148,6 +149,7 @@ class AimShootCore:
         self.settled_since = None
         self.hub_fit = None
         self.hub_omega = 0.0
+        self.last_hub_fit_wall = 0.0
         self.frame_revision = 0
         self.session_pose = None
         self.moving_visible_ids = ()
@@ -158,6 +160,7 @@ class AimShootCore:
             self.markers = {}
             if self.last_seen > 0.0 and now_wall - self.last_seen > 0.30:
                 self.hub_fit = None
+                self.last_hub_fit_wall = 0.0
                 self.rotating_angle_history.clear()
                 self.hub_omega = 0.0
                 self.moving_center_history.clear()
@@ -194,9 +197,10 @@ class AimShootCore:
             self.last_seen = now_wall
         ring_ids = [i for i in range(1, 6) if i in current]
         if len(ring_ids) >= 2:
-            self._fit_hub(ring_ids, current, stamp)
-        else:
+            self._fit_hub(ring_ids, current, stamp, now_wall, stamp_ns)
+        elif self.last_hub_fit_wall <= 0.0 or now_wall - self.last_hub_fit_wall > 0.30:
             self.hub_fit = None
+            self.last_hub_fit_wall = 0.0
             self.rotating_angle_history.clear()
             self.hub_omega = 0.0
         if not self.config.use_sim_time and 7 in current:
@@ -204,7 +208,11 @@ class AimShootCore:
             for moving_id in (6, 8):
                 if moving_id in current:
                     learned = clamp(current[moving_id][0] - current[7][0], -0.25, 0.25)
-                    self.moving_offsets[moving_id] = (1-alpha)*self.moving_offsets[moving_id] + alpha*learned
+                    if moving_id not in self._moving_offset_learned:
+                        self.moving_offsets[moving_id] = learned
+                        self._moving_offset_learned.add(moving_id)
+                    else:
+                        self.moving_offsets[moving_id] = (1-alpha)*self.moving_offsets[moving_id] + alpha*learned
         visible_moving = tuple(i for i in (6, 7, 8) if i in current)
         odom_fresh = self.odom_wall > 0.0 and 0.0 <= now_wall - self.odom_wall <= 1.0
         chassis_moving = (
@@ -228,7 +236,7 @@ class AimShootCore:
                 self.moving_center_history.append((stamp,cx,cy,cz))
         return True
 
-    def _fit_hub(self, ids, current, stamp):
+    def _fit_hub(self, ids, current, stamp, now_wall, stamp_ns=0):
         layout = [ROTATING_TAG_LAYOUT[i] for i in ids]
         observed = [current[i] for i in ids]
         lx, ly = sum(p[0] for p in layout)/len(ids), sum(p[1] for p in layout)/len(ids)
@@ -260,7 +268,9 @@ class AimShootCore:
         else:
             fit_x, fit_y = current[target_id][0], current[target_id][1]
         self.hub_fit={"hub_x":hub_x,"hub_y":hub_y,"scale":scale,"angle":angle,
-                      "x":fit_x,"y":fit_y,"z":median(p[2] for p in observed)}
+                      "x":fit_x,"y":fit_y,"z":median(p[2] for p in observed),
+                      "stamp_ns":int(stamp_ns or 0)}
+        self.last_hub_fit_wall = now_wall
         self.rotating_angle_history.append((stamp, angle))
         if len(self.rotating_angle_history)>=2:
             vals=list(self.rotating_angle_history)
@@ -272,6 +282,7 @@ class AimShootCore:
     def reset_rotating_fit(self):
         self.hub_fit = None
         self.hub_omega = 0.0
+        self.last_hub_fit_wall = 0.0
         self.rotating_angle_history.clear()
 
     def reset_tracking_history(self):
@@ -282,6 +293,7 @@ class AimShootCore:
         self.rotating_angle_history.clear()
         self.hub_fit = None
         self.hub_omega = 0.0
+        self.last_hub_fit_wall = 0.0
         self.moving_center_history.clear()
         self.moving_visible_ids = ()
 
@@ -327,8 +339,14 @@ class AimShootCore:
             if target_id not in ROTATING_TAG_LAYOUT:
                 return None
             fit=self.hub_fit
-            age = self._age_sec(now_wall if now_wall is not None else self.last_frame_wall, now_ros_ns)
-            lead=max(0.0, age+max(0.0,fit["z"]+self.config.camera_to_muzzle_offset)/self.config.projectile_speed+self.config.rotating_fire_lead)
+            ref_wall = now_wall if now_wall is not None else self.last_frame_wall
+            if now_ros_ns and fit.get("stamp_ns", 0) > 0:
+                hub_age = clamp((now_ros_ns - fit["stamp_ns"]) / 1e9, 0.0, 0.50)
+            elif self.last_hub_fit_wall > 0.0:
+                hub_age = clamp(ref_wall - self.last_hub_fit_wall, 0.0, 0.50)
+            else:
+                hub_age = self._age_sec(ref_wall, now_ros_ns)
+            lead=max(0.0, hub_age+max(0.0,fit["z"]+self.config.camera_to_muzzle_offset)/self.config.projectile_speed+self.config.rotating_fire_lead)
             phi_now = fit["angle"]
             history = list(self.rotating_angle_history)[-7:]
             if len(history) >= 3 and history[-1][0] - history[0][0] <= 0.30:
@@ -351,11 +369,12 @@ class AimShootCore:
         if now_wall-self.started>limits.get(self.target_kind,15.0):
             self.stop_session(); return AimShootDecision(done=True,status="TIMEOUT")
         if self.odom_wall<=0 or now_wall-self.odom_wall>1.0:
-            return AimShootDecision(done=True,status="ODOM_LOST")
+            self.stop_session(); return AimShootDecision(done=True,status="ODOM_LOST")
         if self.odom_pose is None:
             return AimShootDecision(status="WAITING_ODOM")
         if self.last_frame_wall <= 0.0 or now_wall - self.last_seen > 0.50:
             if now_wall - self.last_seen > self.config.target_lost_timeout_sec:
+                self.stop_session()
                 return AimShootDecision(done=True, status="TARGET_LOST")
             return AimShootDecision(status="TARGET_LOST_GRACE")
         if self.session_pose is not None and hypot(self.odom_pose[0]-self.session_pose[0], self.odom_pose[1]-self.session_pose[1]) >= self.config.max_odom_travel:
@@ -363,6 +382,7 @@ class AimShootCore:
         metrics=self.evaluate(now_wall, now_ros_ns)
         if metrics is None:
             if now_wall-self.last_seen>self.config.target_lost_timeout_sec:
+                self.stop_session()
                 return AimShootDecision(done=True,status="TARGET_LOST")
             return AimShootDecision(status="TARGET_LOST_GRACE")
         x,y,z,vx,source=metrics

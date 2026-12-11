@@ -180,6 +180,7 @@ def run_ros_node(port):
             self.aim_x, self.aim_y = self.aim_centers[self.kind]
             self.rotating_lead = 0.0
             self.moving_lead = 0.0
+            self.rotating_use_y = True
             self.rotating_y_low = -0.04
             self.rotating_y_high = 0.04
             self.lateral_tolerance = 0.010
@@ -217,6 +218,9 @@ def run_ros_node(port):
                 rotating_cross_tol=self.rotating_cross_tol,
                 moving_cross_tol=self.moving_cross_tol,
                 hub_smooth_alpha=self.hub_smooth_alpha,
+                rotating_use_y=self.rotating_use_y,
+                max_shift=0.25,
+                max_odom_travel=0.30,
                 use_sim_time=False,
             ))
             self.aim_core.select_target(self.kind, self.target_id)
@@ -236,6 +240,8 @@ def run_ros_node(port):
                         self.rotating_lead = max(-150.0, min(500.0, float(value) * 1000.0))
                     elif name == "moving_fire_lead":
                         self.moving_lead = max(-150.0, min(500.0, float(value) * 1000.0))
+                    elif name == "rotating_use_y":
+                        self.rotating_use_y = value.strip().lower() in ("1", "true", "yes", "on")
                     elif name == "rotating_y_low":
                         self.rotating_y_low = float(value)
                     elif name == "rotating_y_high":
@@ -534,6 +540,7 @@ def run_ros_node(port):
                 lead_sec += self.rotating_lead / 1000.0
             elif self.kind == "moving":
                 lead_sec += self.moving_lead / 1000.0
+            lead_sec = max(0.0, lead_sec)
             pred_x = dx + vx * lead_sec
             pred_y = dy
             fit_ready = (
@@ -543,6 +550,7 @@ def run_ros_node(port):
             marker_ready = self.kind == "ring" or source != "direct" or self.target_id in self.markers
             height_ok = (
                 self.kind != "rotating"
+                or not self.rotating_use_y
                 or self.rotating_y_low <= pred_y <= self.rotating_y_high
             )
             ready = (
@@ -613,6 +621,7 @@ def run_ros_node(port):
             )
             self.auto_start_pose = self.odom_pose
             self.auto_started = time.monotonic()
+            self.aim_core.reset_tracking_history()
             self.aim_core.start_session(
                 self.kind, self.target_id, self.auto_started,
                 skip_moving_align=(self.kind == "moving" and mode == "shoot"),
@@ -719,7 +728,7 @@ def run_ros_node(port):
                     if name not in limits or not math.isfinite(value):
                         raise ValueError("invalid tuning parameter")
                     value = max(limits[name][0], min(limits[name][1], value))
-                    setattr(self, name, int(value) if name == "aruco_lk_max_miss" else value)
+                    setattr(self, name, int(round(value)) if name == "aruco_lk_max_miss" else value)
                     if name.startswith("aruco_"):
                         parameter_name = "aruco_lk_max_miss" if name == "aruco_lk_max_miss" else name
                         self._set_detector_parameters(**{parameter_name: getattr(self, name)})

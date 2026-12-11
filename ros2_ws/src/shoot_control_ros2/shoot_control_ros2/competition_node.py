@@ -280,6 +280,17 @@ class ShootControlNode(Node):
                         waypoint_path
                     )
                 )
+            corridor_x = waypoint_data.get("corridor_x")
+            if (
+                isinstance(corridor_x, bool)
+                or not isinstance(corridor_x, numbers.Real)
+                or not math.isfinite(float(corridor_x))
+            ):
+                raise ValueError(
+                    "Invalid real waypoint file {}: 'corridor_x' must be a finite number".format(
+                        waypoint_path
+                    )
+                )
             for name in required_waypoints:
                 coordinates = waypoint_data.get(name)
                 if (
@@ -2584,10 +2595,25 @@ class ShootControlNode(Node):
         if pose is None:
             return False
         if target_x >= exit_x:
-            if pose[0] > exit_x + 0.18:
+            if pose[0] > exit_x + 0.08:
                 return False
-        elif pose[0] < exit_x - 0.18:
+        elif pose[0] < exit_x - 0.08:
             return False
+        if target_x >= exit_x and self.virtual_baffles:
+            route_y_low = min(prev_y, target_y) - 0.15
+            route_y_high = max(prev_y, target_y) + 0.15
+            route_baffles = [
+                segment for segment in self.virtual_baffles
+                if max(segment[0][1], segment[1][1]) >= route_y_low
+                and min(segment[0][1], segment[1][1]) <= route_y_high
+            ]
+            if route_baffles:
+                baffle_min_x = min(
+                    point[0] for segment in route_baffles for point in segment
+                )
+                safe_x = baffle_min_x - 0.215 - 0.04
+                if pose[0] > safe_x or enter_x > safe_x:
+                    return False
         corridor_distance = math.hypot(enter_x - pose[0], target_y - pose[1])
         corridor_timeout = max(
             6.0,
@@ -2635,13 +2661,13 @@ class ShootControlNode(Node):
         self.aim_core.config.rotating_use_y = self.rotating_use_y
         self.aim_core.config.lateral_tolerance = self.vision_lateral_tolerance
         last_logged_stamp = None
+        last_cmd_wall = 0.0
+        last_cmd_vy = None
         while rclpy.ok():
+            now_loop = time.monotonic()
             decision = self.aim_core.step(
-                time.monotonic(), self.get_clock().now().nanoseconds
+                now_loop, self.get_clock().now().nanoseconds
             )
-            command = Twist()
-            command.linear.y = decision.cmd_vy
-            self.cmd_vel_pub.publish(command)
             if decision.should_fire:
                 self.get_logger().info(
                     "RESULT stage=target_aim target={} target_id={} status=SUCCEEDED".format(
@@ -2668,6 +2694,16 @@ class ShootControlNode(Node):
                 if decision.status in ("TARGET_LOST", "TIMEOUT", "ODOM_TRAVEL_LIMIT"):
                     return None
                 return False
+            if (
+                last_cmd_vy is None
+                or abs(decision.cmd_vy - last_cmd_vy) > 1e-4
+                or now_loop - last_cmd_wall >= 0.015
+            ):
+                command = Twist()
+                command.linear.y = decision.cmd_vy
+                self.cmd_vel_pub.publish(command)
+                last_cmd_wall = now_loop
+                last_cmd_vy = decision.cmd_vy
             if self.aim_core.last_stamp != last_logged_stamp and decision.status in ("ALIGNING", "WAITING_WINDOW", "FIRE_WINDOW"):
                 self.get_logger().info(
                     "AIM kind={} target={} status={} pred_x={:.4f} pred_y={:.4f} lead_ms={:.1f}".format(

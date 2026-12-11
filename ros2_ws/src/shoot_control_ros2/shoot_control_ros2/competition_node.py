@@ -1353,13 +1353,13 @@ class ShootControlNode(Node):
                         line_slope = 0.0
                     track_error_x = desired_x - x
                     max_track_x_err_cm = max(max_track_x_err_cm, abs(track_error_x) * 100.0)
-                    eff_track_x = track_error_x - 0.10 * v_map_cur_x
+                    eff_track_x = track_error_x - 0.15 * v_map_cur_x
                     v_map_y = self._clamp(
                         linear_gain * eff_map_y, -linear_limit, linear_limit
                     )
-                    if track_error_x < -0.025:
+                    if abs(track_error_x) > 0.015:
                         y_scale = max(
-                            0.35, 1.0 - (abs(track_error_x) - 0.025) / 0.05
+                            0.25, 1.0 - (abs(track_error_x) - 0.015) / 0.035
                         )
                         v_map_y *= y_scale
                     if near:
@@ -1369,13 +1369,15 @@ class ShootControlNode(Node):
                             -linear_limit, linear_limit
                         )
                     else:
+                        if int_x * track_error_x < 0.0:
+                            int_x = 0.0
                         int_x = self._clamp(
-                            int_x + track_error_x * dt, -0.15, 0.15
+                            int_x + track_error_x * dt, -0.05, 0.05
                         )
                         v_map_x = self._clamp(
                             line_slope * v_map_y
                             + 3.5 * eff_track_x
-                            + self._clamp(1.5 * int_x, -0.18, 0.18),
+                            + self._clamp(1.5 * int_x, -0.08, 0.08),
                             -linear_limit,
                             linear_limit,
                         )
@@ -2730,15 +2732,16 @@ class ShootControlNode(Node):
                     return False
                 corridor_max_x = min(corridor_max_x, safe_x)
         corridor_distance = math.hypot(enter_x - pose[0], target_y - pose[1])
+        corridor_speed = min(self.direct_bay_speed, 0.45)
         corridor_timeout = max(
             10.0,
-            corridor_distance / max(0.2, self.direct_bay_speed) * 2.5 + 2.0,
+            corridor_distance / max(0.2, corridor_speed) * 2.5 + 2.0,
         )
         if not self._trim_pose(
             route_name + "_corridor", enter_x, target_y, target_yaw_deg,
             position_tolerance=0.010, yaw_tolerance_deg=1.0,
             timeout_sec=corridor_timeout, settle=True,
-            max_linear_speed=self.direct_bay_speed,
+            max_linear_speed=corridor_speed,
             hold_x=True,
             x_range=(enter_x - 0.010, corridor_max_x),
             line_start=(exit_x, prev_y),
@@ -3178,7 +3181,7 @@ class ShootControlNode(Node):
                 position_tolerance=self.real_trim_pos_tolerance,
                 yaw_tolerance_deg=self.real_trim_yaw_tolerance_deg,
                 settle=True,
-                max_linear_speed=self.direct_bay_speed,
+                max_linear_speed=min(self.direct_bay_speed, 0.45),
             ):
                 self._publish_stop()
                 start_to_clue_direct_done = False

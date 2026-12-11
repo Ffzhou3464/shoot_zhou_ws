@@ -2669,10 +2669,16 @@ class ShootControlNode(Node):
             self._publish_stop()
             return False
         if not self._settle_robot(
-            route_name + "_corridor_brake", timeout_sec=0.5
+            route_name + "_corridor_brake", timeout_sec=1.0
         ):
+            self.get_logger().warning(
+                "Robot did not fully settle after {}; continuing to bay entry".format(
+                    route_name
+                )
+            )
             self._publish_stop()
-            return False
+            if not rclpy.ok():
+                return False
         pose = self._lookup_pose(timeout_sec=0.1)
         if pose is None:
             return False

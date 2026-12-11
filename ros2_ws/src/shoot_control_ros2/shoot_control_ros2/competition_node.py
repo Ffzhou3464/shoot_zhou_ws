@@ -1198,6 +1198,7 @@ class ShootControlNode(Node):
         max_linear_speed=None,
         hold_x=False,
         x_range=None,
+        line_start=None,
     ):
         range_y = target_y
         range_yaw_deg = target_yaw_deg
@@ -1210,6 +1211,10 @@ class ShootControlNode(Node):
                 self._field_pose(x_range[1], range_y, range_yaw_deg)[0],
             )
             x_range = (min(range_x_values), max(range_x_values))
+        if line_start is not None:
+            line_start_x, line_start_y, _ = self._field_pose(
+                line_start[0], line_start[1], range_yaw_deg
+            )
         if position_tolerance is None:
             position_tolerance = 0.008 if self.use_sim_time else self.real_trim_pos_tolerance
         if yaw_tolerance_deg is None:
@@ -1314,29 +1319,43 @@ class ShootControlNode(Node):
                     angular_gain = 2.4
                     angular_limit = 1.20
                 if hold_x:
+                    if line_start is not None and abs(target_y - line_start_y) >= 0.05:
+                        t = self._clamp(
+                            (y - line_start_y) / (target_y - line_start_y),
+                            0.0,
+                            1.0,
+                        )
+                        desired_x = line_start_x + t * (target_x - line_start_x)
+                        line_slope = (target_x - line_start_x) / (target_y - line_start_y)
+                    else:
+                        desired_x = target_x
+                        line_slope = 0.0
+                    track_error_x = desired_x - x
+                    eff_track_x = track_error_x - 0.10 * v_map_cur_x
+                    v_map_y = self._clamp(
+                        linear_gain * eff_map_y, -linear_limit, linear_limit
+                    )
+                    if abs(track_error_x) > 0.025:
+                        y_scale = max(
+                            0.35, 1.0 - (abs(track_error_x) - 0.025) / 0.05
+                        )
+                        v_map_y *= y_scale
                     if near:
                         int_x = 0.0
                         v_map_x = self._clamp(
-                            linear_gain * eff_map_x, -linear_limit, linear_limit
+                            linear_gain * eff_track_x, -linear_limit, linear_limit
                         )
                     else:
                         int_x = self._clamp(
-                            int_x + error_x * dt, -0.15, 0.15
+                            int_x + track_error_x * dt, -0.15, 0.15
                         )
                         v_map_x = self._clamp(
-                            3.5 * eff_map_x
+                            line_slope * v_map_y
+                            + 3.5 * eff_track_x
                             + self._clamp(1.5 * int_x, -0.18, 0.18),
                             -linear_limit,
                             linear_limit,
                         )
-                    v_map_y = self._clamp(
-                        linear_gain * eff_map_y, -linear_limit, linear_limit
-                    )
-                    if abs(error_x) > 0.025:
-                        y_scale = max(
-                            0.35, 1.0 - (abs(error_x) - 0.025) / 0.05
-                        )
-                        v_map_y *= y_scale
                 else:
                     v_map_x = linear_gain * eff_map_x
                     v_map_y = linear_gain * eff_map_y
@@ -2642,7 +2661,17 @@ class ShootControlNode(Node):
         )
 
     def _adaptive_corridor_x(self, y_val):
-        return float(self.real_waypoints["corridor_x"])
+        base_x = float(self.real_waypoints["corridor_x"])
+        ring = self.real_waypoints.get("ring")
+        moving = self.real_waypoints.get("moving")
+        if ring is not None and moving is not None:
+            ring_x, ring_y = float(ring[0]), float(ring[1])
+            moving_x, moving_y = float(moving[0]), float(moving[1])
+            delta_y = moving_y - ring_y
+            if abs(delta_y) >= 0.05:
+                slope = self._clamp((moving_x - ring_x) / delta_y, -0.25, 0.25)
+                return base_x + slope * (float(y_val) - ring_y)
+        return base_x
 
     def _direct_bay_transfer(self, route_name, prev_y, target_x, target_y, target_yaw_deg):
         exit_x = self._adaptive_corridor_x(prev_y)
@@ -2679,25 +2708,18 @@ class ShootControlNode(Node):
         )
         if not self._trim_pose(
             route_name + "_corridor", enter_x, target_y, target_yaw_deg,
-            position_tolerance=0.020, yaw_tolerance_deg=4.0,
+            position_tolerance=0.030, yaw_tolerance_deg=4.0,
             timeout_sec=corridor_timeout, settle=False,
             max_linear_speed=self.direct_bay_speed,
             hold_x=True,
             x_range=(enter_x - 0.03, corridor_max_x),
+            line_start=(exit_x, prev_y),
         ):
             self._publish_stop()
             return False
-        if not self._settle_robot(
-            route_name + "_corridor_brake", timeout_sec=1.0
-        ):
-            self.get_logger().warning(
-                "Robot did not fully settle after {}; continuing to bay entry".format(
-                    route_name
-                )
-            )
-            self._publish_stop()
-            if not rclpy.ok():
-                return False
+        self._publish_stop()
+        if not self._sleep_sim_time(0.12, route_name + "_corridor_brake"):
+            return False
         pose = self._lookup_pose(timeout_sec=0.1)
         if pose is None:
             return False

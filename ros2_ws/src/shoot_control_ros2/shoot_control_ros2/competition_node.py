@@ -2666,13 +2666,13 @@ class ShootControlNode(Node):
     def _adaptive_corridor_x(self, y_val):
         base_x = float(self.real_waypoints["corridor_x"])
         ring = self.real_waypoints.get("ring")
-        moving = self.real_waypoints.get("moving")
-        if ring is not None and moving is not None:
-            ring_x, ring_y = float(ring[0]), float(ring[1])
-            moving_x, moving_y = float(moving[0]), float(moving[1])
-            delta_y = moving_y - ring_y
+        finish = self.real_waypoints.get("finish")
+        if ring is not None and finish is not None:
+            ring_y = float(ring[1])
+            finish_x, finish_y = float(finish[0]), float(finish[1])
+            delta_y = finish_y - ring_y
             if abs(delta_y) >= 0.05:
-                slope = self._clamp((moving_x - ring_x) / delta_y, -0.25, 0.25)
+                slope = self._clamp((finish_x - base_x) / delta_y, -0.25, 0.25)
                 return base_x + slope * (float(y_val) - ring_y)
         return base_x
 
@@ -2687,7 +2687,7 @@ class ShootControlNode(Node):
                 return False
         elif pose[0] < exit_x - 0.08:
             return False
-        corridor_max_x = enter_x + 0.015
+        corridor_max_x = enter_x + 0.01
         if target_x >= exit_x and self.virtual_baffles:
             route_y_low = min(prev_y, target_y) - 0.15
             route_y_high = max(prev_y, target_y) + 0.15
@@ -2711,17 +2711,17 @@ class ShootControlNode(Node):
         )
         if not self._trim_pose(
             route_name + "_corridor", enter_x, target_y, target_yaw_deg,
-            position_tolerance=0.045, yaw_tolerance_deg=4.0,
+            position_tolerance=0.025, yaw_tolerance_deg=4.0,
             timeout_sec=corridor_timeout, settle=False,
             max_linear_speed=self.direct_bay_speed,
             hold_x=True,
-            x_range=(enter_x - 0.05, corridor_max_x),
+            x_range=(enter_x - 0.04, corridor_max_x),
             line_start=(min(pose[0], exit_x), prev_y),
         ):
             self._publish_stop()
             return False
         self._publish_stop()
-        if not self._sleep_sim_time(0.05, route_name + "_corridor_brake"):
+        if not self._sleep_sim_time(0.10, route_name + "_corridor_brake"):
             return False
         pose = self._lookup_pose(timeout_sec=0.1)
         if pose is None:
@@ -3250,10 +3250,9 @@ class ShootControlNode(Node):
             if self.use_sim_time or station_name not in ("ring", "rotating"):
                 return
             exit_x = self._adaptive_corridor_x(station_y_val)
-            pullout_x = exit_x - 0.02
             pose = self._lookup_pose(timeout_sec=0.1)
             distance = (
-                math.hypot(pullout_x - pose[0], station_y_val - pose[1])
+                math.hypot(exit_x - pose[0], station_y_val - pose[1])
                 if pose is not None else 0.0
             )
             timeout_sec = max(
@@ -3262,15 +3261,15 @@ class ShootControlNode(Node):
             )
             if not self._trim_pose(
                 "{}_exit".format(station_name),
-                pullout_x,
+                exit_x,
                 station_y_val,
                 station_yaw_deg,
-                position_tolerance=0.04,
+                position_tolerance=0.03,
                 yaw_tolerance_deg=4.0,
                 timeout_sec=timeout_sec,
                 settle=False,
                 max_linear_speed=self.direct_bay_speed,
-                x_range=(exit_x - 0.06, exit_x),
+                x_range=(exit_x - 0.04, exit_x + 0.015),
             ):
                 self.get_logger().warning(
                     "Post-shot pullout failed for {}; stopping before Nav2 continues".format(
@@ -3278,7 +3277,7 @@ class ShootControlNode(Node):
                     )
                 )
             self._publish_stop()
-            self._sleep_sim_time(0.02, "pullout_brake")
+            self._sleep_sim_time(0.04, "pullout_brake")
 
         def skip_target_shot(target_name, reason):
             if self.use_sim_time or not rclpy.ok():
@@ -3537,31 +3536,31 @@ class ShootControlNode(Node):
             )
         elif not self.use_sim_time:
             via_poses = list(self.route_via.get("moving_to_finish") or [])
-            approach_origin = (
-                via_poses[-1]
-                if via_poses
-                else tuple(self.real_waypoints["moving"])
-            )
-            dx = float(approach_origin[0]) - float(finish_goal[0])
-            dy = float(approach_origin[1]) - float(finish_goal[1])
-            dist = math.hypot(dx, dy)
-            if dist > 0.47:
-                finish_stage_goal = (
-                    float(finish_goal[0]) + 0.45 * dx / dist,
-                    float(finish_goal[1]) + 0.45 * dy / dist,
-                    float(finish_goal[2]),
+            end_arrived = True
+            for via_idx, via_pose in enumerate(via_poses):
+                if not self._trim_pose(
+                    "end_via_{}".format(via_idx),
+                    float(via_pose[0]),
+                    float(via_pose[1]),
+                    float(via_pose[2]),
+                    position_tolerance=0.06,
+                    yaw_tolerance_deg=6.0,
+                    timeout_sec=8.0,
+                    settle=False,
+                    max_linear_speed=self.direct_bay_speed,
+                ):
+                    end_arrived = False
+                    break
+            if end_arrived:
+                end_arrived = self._trim_pose(
+                    "end_translation",
+                    *finish_goal,
+                    position_tolerance=0.04,
+                    yaw_tolerance_deg=4.0,
+                    timeout_sec=8.0,
+                    settle=True,
+                    max_linear_speed=self.direct_bay_speed,
                 )
-            else:
-                finish_stage_goal = tuple(finish_goal)
-            finish_nav2_poses = [*via_poses, finish_stage_goal]
-            end_arrived = self._navigate_route(
-                "end_translation",
-                [finish_stage_goal],
-                nav2_poses=finish_nav2_poses,
-                handoff_pose=finish_stage_goal,
-                handoff_radius=0.22,
-                timeout_sec=10.0,
-            )
         else:
             end_arrived = self._navigate("end_translation", *finish_goal)
         if not end_arrived:
@@ -3569,24 +3568,25 @@ class ShootControlNode(Node):
             self._publish_stop()
             return False
         finish_pose = (1.60, 1.64, -90.0) if self.use_sim_time else tuple(self.real_waypoints["finish"])
-        if not self._trim_pose(
-            "finish",
-            *finish_pose,
-            timeout_sec=None if self.use_sim_time else 6.0,
-            position_tolerance=0.008 if self.use_sim_time else 0.04,
-            yaw_tolerance_deg=0.5 if self.use_sim_time else 4.0,
-            settle=self.use_sim_time,
-            max_linear_speed=None if self.use_sim_time else 0.45,
-        ):
-            if self.use_sim_time:
-                self.get_logger().error("Competition aborted: final vehicle projection is outside the finish tolerance")
+        if self.use_sim_time or self.fast_omni_executor:
+            if not self._trim_pose(
+                "finish",
+                *finish_pose,
+                timeout_sec=None if self.use_sim_time else 6.0,
+                position_tolerance=0.008 if self.use_sim_time else 0.04,
+                yaw_tolerance_deg=0.5 if self.use_sim_time else 4.0,
+                settle=self.use_sim_time,
+                max_linear_speed=None if self.use_sim_time else 0.45,
+            ):
+                if self.use_sim_time:
+                    self.get_logger().error("Competition aborted: final vehicle projection is outside the finish tolerance")
+                    self._publish_stop()
+                    return False
+                self.get_logger().warning(
+                    "Final pose trim failed; stopping and settling before end announcement"
+                )
                 self._publish_stop()
-                return False
-            self.get_logger().warning(
-                "Final pose trim failed; stopping and settling before end announcement"
-            )
-            self._publish_stop()
-            self._settle_robot("finish")
+                self._settle_robot("finish")
 
         self._play_mp3(self.mp3_dir / "end.mp3")
         complete = Bool()

@@ -8,6 +8,7 @@ cli_CAMERA_DEBUG_PREVIEW_FPS_set="${CAMERA_DEBUG_PREVIEW_FPS+x}"; cli_CAMERA_DEB
 cli_CAMERA_SOFT_AE_set="${CAMERA_SOFT_AE+x}"; cli_CAMERA_SOFT_AE="${CAMERA_SOFT_AE-}"
 cli_CAMERA_ROTATE_180_set="${CAMERA_ROTATE_180+x}"; cli_CAMERA_ROTATE_180="${CAMERA_ROTATE_180-}"
 cli_DOUBAO_DISABLE_THINKING_set="${DOUBAO_DISABLE_THINKING+x}"; cli_DOUBAO_DISABLE_THINKING="${DOUBAO_DISABLE_THINKING-}"
+cli_CLUE_MODE_set="${CLUE_MODE+x}"; cli_CLUE_MODE="${CLUE_MODE-}"
 if [[ -f "$ROOT/real_maps/car_env.sh" ]]; then
     source "$ROOT/real_maps/car_env.sh"
 fi
@@ -17,6 +18,7 @@ fi
 [[ "$cli_CAMERA_SOFT_AE_set" != x ]] || CAMERA_SOFT_AE="$cli_CAMERA_SOFT_AE"
 [[ "$cli_CAMERA_ROTATE_180_set" != x ]] || CAMERA_ROTATE_180="$cli_CAMERA_ROTATE_180"
 [[ "$cli_DOUBAO_DISABLE_THINKING_set" != x ]] || DOUBAO_DISABLE_THINKING="$cli_DOUBAO_DISABLE_THINKING"
+[[ "$cli_CLUE_MODE_set" != x ]] || CLUE_MODE="$cli_CLUE_MODE"
 shoot_config=""
 for candidate in "${SHOOT_CONFIG_YAML:-}" "$HOME/Desktop/shoot_config.yaml" "$HOME/桌面/shoot_config.yaml" "$ROOT/docker/shoot_config.yaml"; do
     if [[ -n "$candidate" && -f "$candidate" ]]; then
@@ -46,6 +48,7 @@ if [[ -f "$shoot_config" ]]; then
             camera_soft_ae) [[ "$cli_CAMERA_SOFT_AE_set" == x ]] || CAMERA_SOFT_AE="$value" ;;
             camera_rotate_180) [[ "$cli_CAMERA_ROTATE_180_set" == x ]] || CAMERA_ROTATE_180="$value" ;;
             doubao_disable_thinking) [[ "$cli_DOUBAO_DISABLE_THINKING_set" == x ]] || DOUBAO_DISABLE_THINKING="$value" ;;
+            clue_mode) [[ "$cli_CLUE_MODE_set" == x ]] || CLUE_MODE="$value" ;;
         esac
     done < "$shoot_config"
 fi
@@ -1022,6 +1025,7 @@ docker_args=(
     -e "DOUBAO_ENDPOINT_ID=${DOUBAO_ENDPOINT_ID:-}"
     -e "DOUBAO_BASE_URL=${DOUBAO_BASE_URL:-}"
     -e "DOUBAO_DISABLE_THINKING=${DOUBAO_DISABLE_THINKING:-1}"
+    -e "CLUE_MODE=${CLUE_MODE:-finals}"
     -e "SHOOT_PULSE_MS=${SHOOT_PULSE_MS:-180}"
     -e "CAMERA_APPLY_V4L2=${CAMERA_APPLY_V4L2:-0}"
     -e "CAMERA_EXPOSURE_AUTO=${CAMERA_EXPOSURE_AUTO:-}"
@@ -1066,6 +1070,7 @@ if [[ "${SHOOT_MOUNT_SRC:-1}" != 0 ]]; then
         "$ROOT/ros2_ws/src/shoot_vision_ros2/scripts/clue_detection_node.py"
         "$ROOT/ros2_ws/src/shoot_vision_ros2/scripts/illumination.py"
         "$ROOT/ros2_ws/src/shoot_vision_ros2/config/camera_calibration.yaml"
+        "$ROOT/ros2_ws/src/shoot_vision_ros2/models/finals_scene_cls.onnx"
     )
     container_paths=(
         "/ws/ros2_ws/install/shoot_bringup/share/shoot_bringup/config/nav2_params_real.yaml"
@@ -1092,6 +1097,7 @@ if [[ "${SHOOT_MOUNT_SRC:-1}" != 0 ]]; then
         "/ws/ros2_ws/install/shoot_vision_ros2/lib/shoot_vision_ros2/clue_detection_node.py"
         "/ws/ros2_ws/install/shoot_vision_ros2/lib/shoot_vision_ros2/illumination.py"
         "/ws/ros2_ws/install/shoot_vision_ros2/share/shoot_vision_ros2/config/camera_calibration.yaml"
+        "/ws/ros2_ws/install/shoot_vision_ros2/share/shoot_vision_ros2/models/finals_scene_cls.onnx"
     )
     for i in "${!host_paths[@]}"; do
         host_path="${host_paths[$i]}"

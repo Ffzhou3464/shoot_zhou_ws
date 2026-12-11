@@ -7,3 +7,4 @@ camera_debug_fps: 10        # 调试画面帧率（仅在 enable_rviz_camera=1 �
 camera_soft_ae: 1           # 1=开启摄像头软件自动曝光（推荐，适应赛场光线变化）；0=关闭
 camera_rotate_180: 1        # 1=摄像头画面旋转 180 度（倒装相机用）；0=不旋转
 doubao_disable_thinking: 1  # 1=豆包线索识别关闭深度思考以加快响应（推荐）；0=开启思考
+clue_mode: finals             # finals=国赛场景板（火焰6/水源7/山坡8）；fruit=省赛水果板（榴莲6/杨桃7/山竹8）

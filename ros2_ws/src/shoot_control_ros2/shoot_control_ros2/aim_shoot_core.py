@@ -334,7 +334,13 @@ class AimShootCore:
             if len(recent) >= 3 and recent[-1][0] - recent[0][0] <= 0.25:
                 t_last = recent[-1][0]
                 cx_now = median(sample[1] + vx * (t_last - sample[0]) for sample in recent)
-            return cx_now,center[2],center[3],vx,"moving"
+            if (target_id in (6, 8) and not self.config.use_sim_time
+                    and target_id not in self._moving_offset_learned):
+                if pose is not None:
+                    return pose[0], pose[1], pose[2], vx, "direct"
+                return None
+            return (cx_now + self.moving_offsets.get(target_id, 0.0),
+                    center[2], center[3], vx, "moving")
         if self.target_kind=="rotating" and self.hub_fit is not None:
             if target_id not in ROTATING_TAG_LAYOUT:
                 return None

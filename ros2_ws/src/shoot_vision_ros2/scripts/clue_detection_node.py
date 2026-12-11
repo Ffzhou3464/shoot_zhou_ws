@@ -26,6 +26,10 @@ from illumination import preprocess_illumination
 
 
 FRUIT_CODES = {"榴莲": 6, "杨桃": 7, "山竹": 8}
+FINALS_SCENE_CODES = {
+    "火焰": 6, "篝火": 6, "火": 6, "水源": 7, "溪流": 7, "河流": 7, "水": 7,
+    "山坡": 8, "草坡": 8, "山地": 8, "草地": 8, "山": 8,
+}
 CLASS_TO_TARGET = (6, 7, 8)
 ARK_BASE = "https://ark.cn-beijing.volces.com/api/v3"
 
@@ -44,8 +48,10 @@ class ClueDetectionNode(Node):
     def __init__(self):
         super().__init__("shoot_clue_detection")
         share = Path(get_package_share_directory("shoot_vision_ros2"))
+        default_fruit_model_path = share / "models" / "fruit_cls.onnx"
         self.declare_parameter("image_topic", "/camera/image_raw")
         self.declare_parameter("camera_info_topic", "/camera/camera_info")
+        self.declare_parameter("clue_mode", os.environ.get("CLUE_MODE", "finals"))
         use_sim_time = bool(self.get_parameter("use_sim_time").value)
         env_undistort = os.environ.get("CAMERA_UNDISTORT", "0").strip().lower() in (
             "1", "true", "yes", "on"
@@ -78,6 +84,13 @@ class ClueDetectionNode(Node):
         self.last_fruit_confidence = 0.0
         self.client = None
         self.model_path = Path(str(self.get_parameter("fruit_model_path").value))
+        clue_mode = str(self.get_parameter("clue_mode").value).strip().lower()
+        if clue_mode not in ("finals", "fruit"):
+            self.get_logger().warning("Invalid clue_mode={!r}; using finals".format(clue_mode))
+            clue_mode = "finals"
+        self.clue_mode = clue_mode
+        if self.clue_mode == "finals" and self.model_path == default_fruit_model_path:
+            self.model_path = share / "models" / "finals_scene_cls.onnx"
         self.confidence_threshold = float(self.get_parameter("confidence_threshold").value)
         self.api_timeout = float(self.get_parameter("api_timeout").value)
         self.api_retry = max(1, int(self.get_parameter("api_retry").value))
@@ -111,7 +124,11 @@ class ClueDetectionNode(Node):
             callback_group=self._service_cb_group,
         )
         self._warmup()
-        self.get_logger().info("/clue_detection ready; expecting a full 640x480 camera frame")
+        self.get_logger().info(
+            "/clue_detection ready; clue_mode={} model_path={}".format(
+                self.clue_mode, self.model_path
+            )
+        )
 
     def image_callback(self, message):
         with self.frame_lock:
@@ -380,12 +397,13 @@ class ClueDetectionNode(Node):
                 "送给", "送出", "送走", "送了", "借给", "借出", "借走", "吃掉", "吃了", "喝掉", "喝了",
                 "拿走", "拿了", "取走", "取出", "摘走", "摘了", "飞走", "飞了", "开走了", "开走", "跑走",
                 "跑了", "游走", "游了", "用掉", "用去", "用了", "剪掉", "剪去", "减去", "拿出", "带走",
-                "卖掉", "卖出", "丢了", "弄丢", "坏了", "破了", "少了", "去掉", "划掉", "删掉", "剩下", "还剩",
+                "卖掉", "卖出", "丢了", "弄丢", "坏了", "破了", "破掉", "少了", "去掉", "划掉", "删掉", "剩下", "还剩",
+                "分给", "分出",
             )
             addition_words = (
                 "又买来", "买来", "买了", "又飞来", "飞来", "又开来", "开来", "又来了", "来了", "又跑来",
                 "跑来", "增加了", "增加", "加上", "又来", "多了", "放入", "放进", "收到", "借来", "捡到",
-                "捡了", "合起来", "一共", "共有", "总共",
+                "捡了", "合起来", "一共", "共有", "总共", "拿来", "再走来", "又走来", "走来",
             )
             subtraction = r"(?:" + "|".join(sorted(subtraction_words, key=len, reverse=True)) + r")"
             addition = r"(?:" + "|".join(sorted(addition_words, key=len, reverse=True)) + r")"
@@ -432,10 +450,8 @@ class ClueDetectionNode(Node):
                     return result if result in range(1, 6) else None
                 return None
 
-            sum_question = re.search(r"(?:一共|总共|合起来)", text)
-            if sum_question:
-                if sum_question.start() < counts[-1].end():
-                    return None
+            sum_matches = list(re.finditer(r"(?:一共|总共|合起来)", text))
+            if sum_matches and sum_matches[-1].start() >= counts[-1].end():
                 if not re.search(subtraction, text):
                     result = sum(int(match.group(1)) for match in counts)
                     return result if result in range(1, 6) else None
@@ -499,9 +515,19 @@ class ClueDetectionNode(Node):
 
     def _recognize_vlm(self, image):
         doubao_start = time.perf_counter()
+        if self.clue_mode == "finals":
+            prompt = (
+                "看图识别上方数学应用题答案和下方自然场景图。只输出 JSON，格式为 "
+                "{\"math_ans\":1到5整数,\"scene\":火焰/水源/山坡}；其中篝火火焰填火焰，"
+                "溪流水面填水源，草地山坡填山坡；无法识别字段填0或空字符串。"
+            )
+        else:
+            prompt = (
+                "看图识别题目答案和下方水果。只输出 JSON，格式为 "
+                "{\"math_ans\":1到5整数,\"fruit\":榴莲/杨桃/山竹}；无法识别字段填0或空字符串。"
+            )
         response = self._ask_doubao(
-            "看图识别题目答案和下方水果。只输出 JSON，格式为 "
-            "{\"math_ans\":1到5整数,\"fruit\":榴莲/杨桃/山竹}；无法识别字段填0或空字符串。",
+            prompt,
             image,
         )
         self.get_logger().info(
@@ -515,10 +541,11 @@ class ClueDetectionNode(Node):
             math_answer = 0
         if math_answer not in range(1, 6):
             math_answer = None
-        fruit = str(response.get("fruit", "")).strip()
-        fruit_code = FRUIT_CODES.get(fruit)
+        fruit = str(response.get("scene") or response.get("fruit", "")).strip()
+        scene_codes = FINALS_SCENE_CODES if self.clue_mode == "finals" else FRUIT_CODES
+        fruit_code = scene_codes.get(fruit)
         if fruit_code is None:
-            fruit_code = next((code for name, code in FRUIT_CODES.items() if name in fruit), None)
+            fruit_code = next((code for name, code in scene_codes.items() if name in fruit), None)
         if fruit_code not in (6, 7, 8):
             fruit_code = None
         return math_answer, fruit_code
@@ -639,7 +666,8 @@ class ClueDetectionNode(Node):
         except Exception as error:
             self.get_logger().warning("RapidOCR/text recognition failed: {}".format(error))
         if fruit is None:
-            for name, code in FRUIT_CODES.items():
+            scene_codes = FINALS_SCENE_CODES if self.clue_mode == "finals" else FRUIT_CODES
+            for name, code in scene_codes.items():
                 if name in self.last_ocr_text:
                     fruit = code
                     self.get_logger().info("OCR clue-board fruit label={} target={}".format(name, code))

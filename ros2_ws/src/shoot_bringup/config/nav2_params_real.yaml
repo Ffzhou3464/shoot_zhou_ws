@@ -122,18 +122,18 @@ controller_server:
       time_steps: 40                      # 前瞻预测步数（总前瞻时间 = time_steps * model_dt = 2.0s；调大看得更远但耗时增，推荐 30~50）
       model_dt: 0.05
       batch_size: 240                     # 每次采样的候选轨迹数（调大轨迹更优但CPU占用飙升，调小更流畅；推荐 200~400）
-      ax_max: 1.5                         # X 方向最大加速度 m/s^2（调大起步更猛但易打滑，调小更柔和；推荐 1.2~2.5）
-      ax_min: -2.0
-      ay_max: 1.5                         # Y 方向（横移）最大加速度 m/s^2（全向底盘侧移加减速上限；推荐 1.2~2.5）
-      ay_min: -2.0
-      az_max: 2.5                         # 旋转最大角加速度 rad/s^2（调大转向响应快，调小减少甩尾；推荐 2.0~4.0）
+      ax_max: 2.0                         # X 方向最大加速度 m/s^2
+      ax_min: -2.4
+      ay_max: 2.0                         # Y 方向（横移）最大加速度 m/s^2
+      ay_min: -2.4
+      az_max: 3.0                         # 旋转最大角加速度 rad/s^2
       vx_std: 0.18
       vy_std: 0.18
       wz_std: 0.3
-      vx_max: 0.85                        # 最大前进速度 m/s（调大跑得快但惯性大，调小更稳；推荐 0.50~0.90）
-      vx_min: -0.85                       # 最大后退速度 m/s（通常与 -vx_max 对称；推荐 -0.50~-0.90）
-      vy_max: 0.85                        # 最大左/右横移速度 m/s（全向车侧移上限，调小可抑制横移抖动；推荐 0.40~0.85）
-      vy_min: -0.75
+      vx_max: 1.0                         # 最大前进速度 m/s
+      vx_min: -1.0                        # 最大后退速度 m/s
+      vy_max: 1.0                         # 最大左/右横移速度 m/s
+      vy_min: -1.0
       wz_max: 2.4                         # 最大旋转角速度 rad/s（调大掉头快但易过冲，调小更稳；推荐 1.5~2.8）
       iteration_count: 1
       prune_distance: 1.7
@@ -412,10 +412,10 @@ velocity_smoother:
     stamp_smoothed_velocity_with_smoothing_time: False
     scale_velocities: True
     feedback: "OPEN_LOOP"
-    max_velocity: [0.85, 0.85, 2.6]       # 平滑器速度上限 [vx, vy, wz]（m/s, m/s, rad/s；应与 MPPI 一致或略宽松）
-    min_velocity: [-0.85, -0.85, -2.6]    # 平滑器速度下限 [vx, vy, wz]（通常与 max_velocity 对称）
-    max_accel: [1.8, 1.8, 3.0]            # 平滑器最大加速度 [ax, ay, az]（调大加速更凌厉，调小起步更柔和）
-    max_decel: [-2.5, -2.5, -4.0]         # 平滑器最大减速度 [ax, ay, az]（负值；调小绝对值刹车更柔和，调大刹车更急停）
+    max_velocity: [1.0, 1.0, 2.8]
+    min_velocity: [-1.0, -1.0, -2.8]
+    max_accel: [2.2, 2.2, 3.5]
+    max_decel: [-2.8, -2.8, -4.5]
     odom_topic: "odom"
     odom_duration: 0.1
     deadband_velocity: [0.0, 0.0, 0.0]

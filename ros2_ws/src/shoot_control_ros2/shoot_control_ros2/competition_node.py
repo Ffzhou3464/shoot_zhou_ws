@@ -1196,10 +1196,20 @@ class ShootControlNode(Node):
         timeout_sec=None,
         settle=True,
         max_linear_speed=None,
+        hold_x=False,
+        x_range=None,
     ):
+        range_y = target_y
+        range_yaw_deg = target_yaw_deg
         target_x, target_y, target_yaw_deg = self._field_pose(
             target_x, target_y, target_yaw_deg
         )
+        if x_range is not None:
+            range_x_values = (
+                self._field_pose(x_range[0], range_y, range_yaw_deg)[0],
+                self._field_pose(x_range[1], range_y, range_yaw_deg)[0],
+            )
+            x_range = (min(range_x_values), max(range_x_values))
         if position_tolerance is None:
             position_tolerance = 0.008 if self.use_sim_time else self.real_trim_pos_tolerance
         if yaw_tolerance_deg is None:
@@ -1216,6 +1226,13 @@ class ShootControlNode(Node):
         prev_vy = 0.0
         prev_wz = 0.0
         prev_cmd_time = time.monotonic()
+        int_x = 0.0
+
+        def within_position(px, py, tolerance):
+            if x_range is not None:
+                return x_range[0] <= px <= x_range[1] and abs(target_y - py) <= tolerance
+            return math.hypot(target_x - px, target_y - py) <= tolerance
+
         while rclpy.ok() and time.monotonic() < deadline:
             pose = self._lookup_pose(timeout_sec=0.5)
             if pose is None:
@@ -1225,7 +1242,7 @@ class ShootControlNode(Node):
             error_y = target_y - y
             error_yaw = self._wrap_angle(target_yaw - yaw)
             distance = math.hypot(error_x, error_y)
-            if distance <= position_tolerance and abs(error_yaw) <= yaw_tolerance:
+            if within_position(x, y, position_tolerance) and abs(error_yaw) <= yaw_tolerance:
                 if not settle:
                     self.get_logger().info(
                         "RESULT stage=pose_trim target={} status=SUCCEEDED tf_center=({:.3f},{:.3f}) "
@@ -1251,7 +1268,7 @@ class ShootControlNode(Node):
                         return False
                     final_error = math.hypot(target_x - final_pose[0], target_y - final_pose[1])
                     final_yaw_error = abs(self._wrap_angle(target_yaw - final_pose[2]))
-                    ok = final_error <= position_tolerance and final_yaw_error <= yaw_tolerance
+                    ok = within_position(final_pose[0], final_pose[1], position_tolerance) and final_yaw_error <= yaw_tolerance
                     self.get_logger().info(
                         "RESULT stage=pose_trim target={} status={} tf_center=({:.3f},{:.3f}) "
                         "target=({:.3f},{:.3f}) center_error_cm={:.2f} yaw_error_deg={:.2f} sim_sec={:.3f}".format(
@@ -1278,8 +1295,15 @@ class ShootControlNode(Node):
                 eff_x = local_x - 0.10 * vx
                 eff_y = local_y - 0.10 * vy
                 eff_yaw = error_yaw - 0.08 * wz
+                now = time.monotonic()
+                dt = max(0.01, min(0.2, now - prev_cmd_time))
+                x_in_range = (
+                    x_range is not None and x_range[0] <= x <= x_range[1]
+                )
+                near_distance = abs(error_y) if x_in_range else distance
+                near = near_distance < 0.05
                 command = Twist()
-                if distance < 0.05:
+                if near:
                     linear_gain = 1.8
                     linear_limit = 0.15
                     angular_gain = 1.8
@@ -1291,6 +1315,19 @@ class ShootControlNode(Node):
                     angular_limit = 1.20
                 command.linear.x = self._clamp(linear_gain * eff_x, -linear_limit, linear_limit)
                 command.linear.y = self._clamp(linear_gain * eff_y, -linear_limit, linear_limit)
+                if hold_x and not near:
+                    int_x = self._clamp(int_x + local_x * dt, -0.10, 0.10)
+                    integral_x_command = self._clamp(1.2 * int_x, -0.12, 0.12)
+                    command.linear.x = self._clamp(
+                        3.5 * eff_x + integral_x_command,
+                        -linear_limit,
+                        linear_limit,
+                    )
+                elif near:
+                    int_x = 0.0
+                if hold_x and abs(error_x) > 0.025:
+                    y_scale = max(0.35, 1.0 - (abs(error_x) - 0.025) / 0.05)
+                    command.linear.y *= y_scale
                 if not self.use_sim_time and distance > position_tolerance:
                     minimum_speed = 0.035
                     command_speed = math.hypot(command.linear.x, command.linear.y)
@@ -1318,8 +1355,6 @@ class ShootControlNode(Node):
                 ):
                     command.angular.z = math.copysign(0.035, error_yaw)
                 if not self.use_sim_time:
-                    now = time.monotonic()
-                    dt = max(0.01, min(0.2, now - prev_cmd_time))
                     target_vx = command.linear.x
                     target_vy = command.linear.y
                     target_speed = math.hypot(target_vx, target_vy)
@@ -1349,7 +1384,7 @@ class ShootControlNode(Node):
         if pose is not None and not self.use_sim_time:
             final_error = math.hypot(target_x - pose[0], target_y - pose[1])
             final_yaw_error = abs(self._wrap_angle(target_yaw - pose[2]))
-            timeout_position_ok = final_error <= 0.08
+            timeout_position_ok = within_position(pose[0], pose[1], 0.08)
             timeout_yaw_limit = math.radians(8.0 if label == "finish" else 5.0)
             if timeout_position_ok and final_yaw_error <= timeout_yaw_limit:
                 self.get_logger().warning(
@@ -2601,6 +2636,7 @@ class ShootControlNode(Node):
                 return False
         elif pose[0] < exit_x - 0.08:
             return False
+        corridor_max_x = enter_x + 0.05
         if target_x >= exit_x and self.virtual_baffles:
             route_y_low = min(prev_y, target_y) - 0.15
             route_y_high = max(prev_y, target_y) + 0.15
@@ -2616,6 +2652,7 @@ class ShootControlNode(Node):
                 safe_x = baffle_min_x - 0.215 - 0.04
                 if pose[0] > safe_x or enter_x > safe_x:
                     return False
+                corridor_max_x = min(corridor_max_x, safe_x)
         corridor_distance = math.hypot(enter_x - pose[0], target_y - pose[1])
         corridor_timeout = max(
             6.0,
@@ -2626,6 +2663,8 @@ class ShootControlNode(Node):
             position_tolerance=0.020, yaw_tolerance_deg=4.0,
             timeout_sec=corridor_timeout, settle=False,
             max_linear_speed=self.direct_bay_speed,
+            hold_x=True,
+            x_range=(enter_x - 0.03, corridor_max_x),
         ):
             self._publish_stop()
             return False

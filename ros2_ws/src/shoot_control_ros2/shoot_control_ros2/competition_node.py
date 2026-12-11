@@ -2207,9 +2207,7 @@ class ShootControlNode(Node):
         if ffmpeg_bin and Path("/dev/snd").is_dir():
             alsa_dev = os.environ.get("AUDIO_ALSA_DEVICE", "").strip() or "plughw:0,0"
             tempo = float(os.environ.get("AUDIO_TEMPO", "1.0") or "1.0")
-            lead_ms = max(0, int(os.environ.get("AUDIO_LEAD_MS", "200") or "200"))
-            gap_sec = max(0.0, float(os.environ.get("AUDIO_GAP_SEC", "0.25") or "0.25"))
-            filter_tail = f"atempo={tempo:.2f},adelay={lead_ms}:all=1"
+            filter_tail = f"atempo={tempo:.2f}"
             command = [ffmpeg_bin, "-hide_banner", "-loglevel", "error"]
             if len(valid_paths) == 1:
                 command.extend(
@@ -2219,22 +2217,10 @@ class ShootControlNode(Node):
                 for path in valid_paths:
                     command.extend(["-i", str(path)])
                 n = len(valid_paths)
-                filter_parts = []
-                concat_inputs = []
-                for index in range(n):
-                    if index < n - 1:
-                        label = f"[gap{index}]"
-                        filter_parts.append(
-                            f"[{index}:a]apad=pad_dur={gap_sec:.3f}{label}"
-                        )
-                    else:
-                        label = f"[{index}:a]"
-                    concat_inputs.append(label)
-                filter_parts.append(
-                    "".join(concat_inputs)
+                filter_graph = (
+                    "".join(f"[{index}:a]" for index in range(n))
                     + f"concat=n={n}:v=0:a=1,{filter_tail}[out]"
                 )
-                filter_graph = ";".join(filter_parts)
                 command.extend(
                     ["-filter_complex", filter_graph, "-map", "[out]", "-f", "alsa", alsa_dev]
                 )

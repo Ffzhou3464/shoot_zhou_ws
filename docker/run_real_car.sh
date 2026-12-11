@@ -1139,7 +1139,7 @@ if [[ -d /dev/snd ]]; then
 fi
 
 host_audio_bridge() {
-    local request rel_path file rc ffmpeg_bin paplay n filter_graph tempo lead_ms gap_sec i
+    local request rel_path file rc ffmpeg_bin paplay n filter_graph tempo
     local -a requested_paths=() valid_files=() command=()
     exec 3<> "$HOST_AUDIO_DIR/req.fifo"
     exec 4<> "$HOST_AUDIO_DIR/ack.fifo"
@@ -1147,8 +1147,6 @@ host_audio_bridge() {
     ffmpeg_bin="$(command -v ffmpeg || true)"
     paplay="$(command -v paplay || true)"
     tempo="${AUDIO_TEMPO:-1.0}"
-    lead_ms="${AUDIO_LEAD_MS:-200}"
-    gap_sec="${AUDIO_GAP_SEC:-0.25}"
     while IFS= read -r request <&3; do
         requested_paths=()
         valid_files=()
@@ -1171,27 +1169,12 @@ host_audio_bridge() {
             set -o pipefail
             if ((${#valid_files[@]} >= 2)); then
                 n="${#valid_files[@]}"
-                filter_graph=""
-                for ((i = 0; i < n - 1; i++)); do
-                    if [[ -n "$filter_graph" ]]; then
-                        filter_graph+=";"
-                    fi
-                    filter_graph+="[$i:a]apad=pad_dur=${gap_sec}[gap$i]"
-                done
-                filter_graph+=";"
-                for ((i = 0; i < n; i++)); do
-                    if ((i < n - 1)); then
-                        filter_graph+="[gap$i]"
-                    else
-                        filter_graph+="[$i:a]"
-                    fi
-                done
-                filter_graph+="concat=n=$n:v=0:a=1,atempo=${tempo},adelay=${lead_ms}:all=1[out]"
+                filter_graph="concat=n=$n:v=0:a=1,atempo=${tempo}[out]"
             fi
             if [[ -n "$paplay" ]]; then
                 if ((${#valid_files[@]} == 1)); then
                     if "$ffmpeg_bin" -hide_banner -loglevel error \
-                        -i "${valid_files[0]}" -af "atempo=${tempo},adelay=${lead_ms}:all=1" -f wav - \
+                        -i "${valid_files[0]}" -af "atempo=${tempo}" -f wav - \
                         | "$paplay" --client-name=shoot_car; then
                         rc=0
                     else
@@ -1212,7 +1195,7 @@ host_audio_bridge() {
             else
                 command=("$ffmpeg_bin" -hide_banner -loglevel error)
                 if ((${#valid_files[@]} == 1)); then
-                    command+=(-re -i "${valid_files[0]}" -af "atempo=${tempo},adelay=${lead_ms}:all=1" -f pulse shoot_car)
+                    command+=(-re -i "${valid_files[0]}" -af "atempo=${tempo}" -f pulse shoot_car)
                 else
                     for file in "${valid_files[@]}"; do
                         command+=(-re -i "$file")

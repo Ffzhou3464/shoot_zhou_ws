@@ -1286,14 +1286,14 @@ class ShootControlNode(Node):
                 stable = 0
                 cosine = math.cos(yaw)
                 sine = math.sin(yaw)
-                local_x = cosine * error_x + sine * error_y
-                local_y = -sine * error_x + cosine * error_y
                 velocity = self.latest_odom
                 vx = 0.0 if velocity is None else float(velocity.linear.x)
                 vy = 0.0 if velocity is None else float(velocity.linear.y)
                 wz = 0.0 if velocity is None else float(velocity.angular.z)
-                eff_x = local_x - 0.10 * vx
-                eff_y = local_y - 0.10 * vy
+                v_map_cur_x = cosine * vx - sine * vy
+                v_map_cur_y = sine * vx + cosine * vy
+                eff_map_x = error_x - 0.10 * v_map_cur_x
+                eff_map_y = error_y - 0.10 * v_map_cur_y
                 eff_yaw = error_yaw - 0.08 * wz
                 now = time.monotonic()
                 dt = max(0.01, min(0.2, now - prev_cmd_time))
@@ -1313,26 +1313,45 @@ class ShootControlNode(Node):
                     linear_limit = 0.30 if max_linear_speed is None else float(max_linear_speed)
                     angular_gain = 2.4
                     angular_limit = 1.20
-                command.linear.x = self._clamp(linear_gain * eff_x, -linear_limit, linear_limit)
-                command.linear.y = self._clamp(linear_gain * eff_y, -linear_limit, linear_limit)
-                if hold_x and not near:
-                    int_x = self._clamp(int_x + local_x * dt, -0.10, 0.10)
-                    integral_x_command = self._clamp(1.2 * int_x, -0.12, 0.12)
-                    command.linear.x = self._clamp(
-                        3.5 * eff_x + integral_x_command,
-                        -linear_limit,
-                        linear_limit,
+                if hold_x:
+                    if near:
+                        int_x = 0.0
+                        v_map_x = self._clamp(
+                            linear_gain * eff_map_x, -linear_limit, linear_limit
+                        )
+                    else:
+                        int_x = self._clamp(
+                            int_x + error_x * dt, -0.15, 0.15
+                        )
+                        v_map_x = self._clamp(
+                            3.5 * eff_map_x
+                            + self._clamp(1.5 * int_x, -0.18, 0.18),
+                            -linear_limit,
+                            linear_limit,
+                        )
+                    v_map_y = self._clamp(
+                        linear_gain * eff_map_y, -linear_limit, linear_limit
                     )
-                elif near:
-                    int_x = 0.0
-                if hold_x and abs(error_x) > 0.025:
-                    y_scale = max(0.35, 1.0 - (abs(error_x) - 0.025) / 0.05)
-                    command.linear.y *= y_scale
+                    if abs(error_x) > 0.025:
+                        y_scale = max(
+                            0.35, 1.0 - (abs(error_x) - 0.025) / 0.05
+                        )
+                        v_map_y *= y_scale
+                else:
+                    v_map_x = linear_gain * eff_map_x
+                    v_map_y = linear_gain * eff_map_y
+                    speed = math.hypot(v_map_x, v_map_y)
+                    if speed > linear_limit:
+                        scale = linear_limit / speed
+                        v_map_x *= scale
+                        v_map_y *= scale
+                command.linear.x = cosine * v_map_x + sine * v_map_y
+                command.linear.y = -sine * v_map_x + cosine * v_map_y
                 if not self.use_sim_time and distance > position_tolerance:
                     minimum_speed = 0.035
                     command_speed = math.hypot(command.linear.x, command.linear.y)
                     if (
-                        eff_x * local_x + eff_y * local_y > 0.0
+                        eff_map_x * error_x + eff_map_y * error_y > 0.0
                         and 0.0 < command_speed < minimum_speed
                     ):
                         scale = minimum_speed / command_speed

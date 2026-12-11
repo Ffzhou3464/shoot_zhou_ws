@@ -1306,7 +1306,7 @@ class ShootControlNode(Node):
                     x_range is not None and x_range[0] <= x <= x_range[1]
                 )
                 near_distance = abs(error_y) if x_in_range else distance
-                near = near_distance < 0.05
+                near = settle and near_distance < 0.05
                 command = Twist()
                 if near:
                     linear_gain = 1.8
@@ -1335,7 +1335,7 @@ class ShootControlNode(Node):
                     v_map_y = self._clamp(
                         linear_gain * eff_map_y, -linear_limit, linear_limit
                     )
-                    if abs(track_error_x) > 0.025:
+                    if track_error_x < -0.025:
                         y_scale = max(
                             0.35, 1.0 - (abs(track_error_x) - 0.025) / 0.05
                         )
@@ -1463,6 +1463,13 @@ class ShootControlNode(Node):
             return False
         center_error = math.hypot(expected_x - pose[0], expected_y - pose[1])
         yaw_error = abs(self._wrap_angle(math.radians(expected_yaw_deg) - pose[2]))
+        if (
+            not self.use_sim_time
+            and center_error <= self.real_trim_pos_tolerance
+            and yaw_error <= math.radians(self.real_trim_yaw_tolerance_deg)
+            and self._robot_is_stopped()
+        ):
+            return True
         trim_threshold = 0.15 if not self.use_sim_time else 0.035
         yaw_threshold = math.radians(8.0) if not self.use_sim_time else math.radians(1.5)
         if center_error > trim_threshold or yaw_error > yaw_threshold:
@@ -2199,13 +2206,10 @@ class ShootControlNode(Node):
         ffmpeg_bin = shutil.which("ffmpeg") if not self.use_sim_time else None
         if ffmpeg_bin and Path("/dev/snd").is_dir():
             alsa_dev = os.environ.get("AUDIO_ALSA_DEVICE", "").strip() or "plughw:0,0"
-            tempo = float(os.environ.get("AUDIO_TEMPO", "1.25") or "1.25")
-            lead_ms = max(0, int(os.environ.get("AUDIO_LEAD_MS", "100") or "100"))
-            filter_tail = (
-                f"atempo={tempo:.2f},adelay={lead_ms}:all=1"
-                if lead_ms > 0
-                else f"atempo={tempo:.2f}"
-            )
+            tempo = float(os.environ.get("AUDIO_TEMPO", "1.0") or "1.0")
+            lead_ms = max(0, int(os.environ.get("AUDIO_LEAD_MS", "200") or "200"))
+            gap_sec = max(0.0, float(os.environ.get("AUDIO_GAP_SEC", "0.25") or "0.25"))
+            filter_tail = f"atempo={tempo:.2f},adelay={lead_ms}:all=1"
             command = [ffmpeg_bin, "-hide_banner", "-loglevel", "error"]
             if len(valid_paths) == 1:
                 command.extend(
@@ -2215,10 +2219,22 @@ class ShootControlNode(Node):
                 for path in valid_paths:
                     command.extend(["-i", str(path)])
                 n = len(valid_paths)
-                filter_graph = (
-                    "".join(f"[{i}:a]" for i in range(n))
+                filter_parts = []
+                concat_inputs = []
+                for index in range(n):
+                    if index < n - 1:
+                        label = f"[gap{index}]"
+                        filter_parts.append(
+                            f"[{index}:a]apad=pad_dur={gap_sec:.3f}{label}"
+                        )
+                    else:
+                        label = f"[{index}:a]"
+                    concat_inputs.append(label)
+                filter_parts.append(
+                    "".join(concat_inputs)
                     + f"concat=n={n}:v=0:a=1,{filter_tail}[out]"
                 )
+                filter_graph = ";".join(filter_parts)
                 command.extend(
                     ["-filter_complex", filter_graph, "-map", "[out]", "-f", "alsa", alsa_dev]
                 )
@@ -2685,7 +2701,7 @@ class ShootControlNode(Node):
                 return False
         elif pose[0] < exit_x - 0.08:
             return False
-        corridor_max_x = enter_x + 0.025
+        corridor_max_x = enter_x + 0.015
         if target_x >= exit_x and self.virtual_baffles:
             route_y_low = min(prev_y, target_y) - 0.15
             route_y_high = max(prev_y, target_y) + 0.15
@@ -2698,7 +2714,7 @@ class ShootControlNode(Node):
                 baffle_min_x = min(
                     point[0] for segment in route_baffles for point in segment
                 )
-                safe_x = baffle_min_x - 0.215 - 0.04
+                safe_x = baffle_min_x - 0.215 - 0.06
                 if pose[0] > safe_x or enter_x > safe_x:
                     return False
                 corridor_max_x = min(corridor_max_x, safe_x)
@@ -2709,17 +2725,17 @@ class ShootControlNode(Node):
         )
         if not self._trim_pose(
             route_name + "_corridor", enter_x, target_y, target_yaw_deg,
-            position_tolerance=0.030, yaw_tolerance_deg=4.0,
+            position_tolerance=0.045, yaw_tolerance_deg=4.0,
             timeout_sec=corridor_timeout, settle=False,
             max_linear_speed=self.direct_bay_speed,
             hold_x=True,
-            x_range=(enter_x - 0.015, corridor_max_x),
-            line_start=(exit_x, prev_y),
+            x_range=(enter_x - 0.05, corridor_max_x),
+            line_start=(min(pose[0], exit_x), prev_y),
         ):
             self._publish_stop()
             return False
         self._publish_stop()
-        if not self._sleep_sim_time(0.12, route_name + "_corridor_brake"):
+        if not self._sleep_sim_time(0.05, route_name + "_corridor_brake"):
             return False
         pose = self._lookup_pose(timeout_sec=0.1)
         if pose is None:
@@ -2731,8 +2747,9 @@ class ShootControlNode(Node):
         )
         if not self._trim_pose(
             route_name + "_enter", target_x, target_y, target_yaw_deg,
-            position_tolerance=0.05, yaw_tolerance_deg=4.0,
-            timeout_sec=enter_timeout, settle=False,
+            position_tolerance=self.real_trim_pos_tolerance,
+            yaw_tolerance_deg=self.real_trim_yaw_tolerance_deg,
+            timeout_sec=enter_timeout, settle=True,
             max_linear_speed=self.direct_bay_speed,
         ):
             self._publish_stop()
@@ -3149,9 +3166,9 @@ class ShootControlNode(Node):
             if start_to_clue_direct_done and not self._trim_pose(
                 "start_to_clue_direct",
                 *clue,
-                position_tolerance=0.05,
-                yaw_tolerance_deg=4.0,
-                settle=False,
+                position_tolerance=self.real_trim_pos_tolerance,
+                yaw_tolerance_deg=self.real_trim_yaw_tolerance_deg,
+                settle=True,
                 max_linear_speed=self.direct_bay_speed,
             ):
                 self._publish_stop()
@@ -3161,7 +3178,7 @@ class ShootControlNode(Node):
         ):
             self.get_logger().error("Competition aborted before reaching the clue point")
             return False
-        if not self._trim_pose("clue", *clue):
+        if not start_to_clue_direct_done and not self._trim_pose("clue", *clue):
             if self.use_sim_time:
                 self.get_logger().error("Competition aborted: precise trim at clue point failed")
                 return False
@@ -3247,9 +3264,10 @@ class ShootControlNode(Node):
             if self.use_sim_time or station_name not in ("ring", "rotating"):
                 return
             exit_x = self._adaptive_corridor_x(station_y_val)
+            pullout_x = exit_x - 0.02
             pose = self._lookup_pose(timeout_sec=0.1)
             distance = (
-                math.hypot(exit_x - pose[0], station_y_val - pose[1])
+                math.hypot(pullout_x - pose[0], station_y_val - pose[1])
                 if pose is not None else 0.0
             )
             timeout_sec = max(
@@ -3258,14 +3276,15 @@ class ShootControlNode(Node):
             )
             if not self._trim_pose(
                 "{}_exit".format(station_name),
-                exit_x,
+                pullout_x,
                 station_y_val,
                 station_yaw_deg,
-                position_tolerance=0.015,
+                position_tolerance=0.04,
                 yaw_tolerance_deg=4.0,
                 timeout_sec=timeout_sec,
                 settle=False,
                 max_linear_speed=self.direct_bay_speed,
+                x_range=(exit_x - 0.06, exit_x),
             ):
                 self.get_logger().warning(
                     "Post-shot pullout failed for {}; stopping before Nav2 continues".format(
@@ -3273,7 +3292,7 @@ class ShootControlNode(Node):
                     )
                 )
             self._publish_stop()
-            self._sleep_sim_time(0.05, "pullout_brake")
+            self._sleep_sim_time(0.02, "pullout_brake")
 
         def skip_target_shot(target_name, reason):
             if self.use_sim_time or not rclpy.ok():
@@ -3351,8 +3370,9 @@ class ShootControlNode(Node):
             ):
                 direct_transfer_done = self._trim_pose(
                     "clue_to_ring_direct", x, station_y, yaw_deg,
-                    position_tolerance=0.05, yaw_tolerance_deg=4.0,
-                    timeout_sec=8.0, settle=False,
+                    position_tolerance=self.real_trim_pos_tolerance,
+                    yaw_tolerance_deg=self.real_trim_yaw_tolerance_deg,
+                    timeout_sec=8.0, settle=True,
                     max_linear_speed=self.direct_bay_speed,
                 )
                 if not direct_transfer_done:

@@ -1279,7 +1279,7 @@ class ShootControlNode(Node):
                 eff_y = local_y - 0.10 * vy
                 eff_yaw = error_yaw - 0.08 * wz
                 command = Twist()
-                if distance < 0.05:
+                if settle and distance < 0.05:
                     linear_gain = 1.8
                     linear_limit = 0.15
                     angular_gain = 1.8
@@ -1288,7 +1288,7 @@ class ShootControlNode(Node):
                     linear_gain = 2.2
                     linear_limit = 0.30 if max_linear_speed is None else float(max_linear_speed)
                     angular_gain = 2.4
-                    angular_limit = 0.60
+                    angular_limit = 1.20
                 command.linear.x = self._clamp(linear_gain * eff_x, -linear_limit, linear_limit)
                 command.linear.y = self._clamp(linear_gain * eff_y, -linear_limit, linear_limit)
                 if not self.use_sim_time and distance > position_tolerance:
@@ -1335,7 +1335,7 @@ class ShootControlNode(Node):
                             command.linear.y = target_vy * scale
                     target_wz = command.angular.z
                     if abs(target_wz) > abs(prev_wz) and target_wz * prev_wz >= 0.0:
-                        max_wz = abs(prev_wz) + 2.4 * dt
+                        max_wz = abs(prev_wz) + 3.6 * dt
                         if abs(target_wz) > max_wz:
                             command.angular.z = math.copysign(max_wz, target_wz)
                     prev_vx = command.linear.x
@@ -2618,7 +2618,7 @@ class ShootControlNode(Node):
             self._publish_stop()
             return False
         self._publish_stop()
-        if not self._sleep_sim_time(0.15, route_name + "_corridor_brake"):
+        if not self._sleep_sim_time(0.08, route_name + "_corridor_brake"):
             return False
         pose = self._lookup_pose(timeout_sec=0.1)
         if pose is None:
@@ -2961,7 +2961,38 @@ class ShootControlNode(Node):
         total_started = self.get_clock().now()
         self.get_logger().info("RESULT competition status=STARTED")
         self._play_mp3(self.mp3_dir / "start.mp3", block=False)
-        if not self._navigate_route("start_to_clue", clue_route, nav2_poses=clue_nav2):
+        start_to_clue_direct_done = False
+        if (
+            not self.use_sim_time
+            and self.direct_bay_transfer
+            and not self.fast_omni_executor
+        ):
+            start_to_clue_direct_done = True
+            for via_pose in self.route_via.get("start_to_clue", []):
+                if not self._trim_pose(
+                    "start_to_clue_direct_via",
+                    *via_pose,
+                    position_tolerance=0.08,
+                    yaw_tolerance_deg=15.0,
+                    settle=False,
+                    max_linear_speed=self.direct_bay_speed,
+                ):
+                    self._publish_stop()
+                    start_to_clue_direct_done = False
+                    break
+            if start_to_clue_direct_done and not self._trim_pose(
+                "start_to_clue_direct",
+                *clue,
+                position_tolerance=0.05,
+                yaw_tolerance_deg=4.0,
+                settle=False,
+                max_linear_speed=self.direct_bay_speed,
+            ):
+                self._publish_stop()
+                start_to_clue_direct_done = False
+        if not start_to_clue_direct_done and not self._navigate_route(
+            "start_to_clue", clue_route, nav2_poses=clue_nav2
+        ):
             self.get_logger().error("Competition aborted before reaching the clue point")
             return False
         if not self._trim_pose("clue", *clue):
@@ -3146,6 +3177,20 @@ class ShootControlNode(Node):
                 nav2_poses = [*self.route_via[route_name], (x, station_y, yaw_deg)]
                 fast_waypoints = nav2_poses
             direct_transfer_done = False
+            if (
+                index == 0
+                and not self.use_sim_time
+                and self.direct_bay_transfer
+                and not self.fast_omni_executor
+            ):
+                direct_transfer_done = self._trim_pose(
+                    "clue_to_ring_direct", x, station_y, yaw_deg,
+                    position_tolerance=0.05, yaw_tolerance_deg=4.0,
+                    timeout_sec=8.0, settle=False,
+                    max_linear_speed=self.direct_bay_speed,
+                )
+                if not direct_transfer_done:
+                    self._publish_stop()
             if (
                 not self.use_sim_time and self.direct_bay_transfer
                 and not self.fast_omni_executor

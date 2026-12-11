@@ -261,10 +261,15 @@ class OpenCVUVCCameraNode(Node):
             history=HistoryPolicy.KEEP_LAST,
             depth=1,
         )
+        debug_image_qos = QoSProfile(
+            reliability=ReliabilityPolicy.RELIABLE,
+            history=HistoryPolicy.KEEP_LAST,
+            depth=1,
+        )
         self.image_pub = self.create_publisher(Image, image_topic, image_qos)
         self.camera_info_pub = self.create_publisher(CameraInfo, camera_info_topic, 10)
         self.debug_image_pub = self.create_publisher(
-            Image, "/camera/debug_preview", image_qos
+            Image, "/camera/debug_preview", debug_image_qos
         )
         try:
             debug_fps = float(os.environ.get("CAMERA_DEBUG_PREVIEW_FPS", "10.0") or "10.0")

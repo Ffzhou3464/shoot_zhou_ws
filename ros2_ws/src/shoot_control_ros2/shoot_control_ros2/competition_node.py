@@ -185,8 +185,8 @@ class ShootControlNode(Node):
         self.declare_parameter("vision_timeout_sec", 14.0)
         self.declare_parameter("vision_lateral_tolerance", 0.010)
         self.declare_parameter("pose_trim_timeout_sec", 12.0)
-        self.declare_parameter("real_trim_pos_tolerance", 0.015)
-        self.declare_parameter("real_trim_yaw_tolerance_deg", 1.0)
+        self.declare_parameter("real_trim_pos_tolerance", 0.020)
+        self.declare_parameter("real_trim_yaw_tolerance_deg", 1.5)
         self.declare_parameter("post_shot_dwell_sec", 0.45)
         self.declare_parameter("allow_ring_blind_fire", False)
         self.declare_parameter("field_origin_offset_x", 0.0)
@@ -213,7 +213,7 @@ class ShootControlNode(Node):
         self.declare_parameter("moving_cross_tol", 0.010)
         self.declare_parameter("hub_smooth_alpha", 0.25)
         self.declare_parameter("direct_bay_transfer", True)
-        self.declare_parameter("direct_bay_speed", 0.45)
+        self.declare_parameter("direct_bay_speed", 0.60)
 
         self.auto_start = bool(self.get_parameter("auto_start").value)
         self.start_trigger_file = str(
@@ -1281,12 +1281,12 @@ class ShootControlNode(Node):
                 command = Twist()
                 if distance < 0.05:
                     linear_gain = 1.8
-                    linear_limit = 0.10
+                    linear_limit = 0.15
                     angular_gain = 1.8
                     angular_limit = 0.30
                 else:
                     linear_gain = 2.2
-                    linear_limit = 0.22 if max_linear_speed is None else float(max_linear_speed)
+                    linear_limit = 0.30 if max_linear_speed is None else float(max_linear_speed)
                     angular_gain = 2.4
                     angular_limit = 0.60
                 command.linear.x = self._clamp(linear_gain * eff_x, -linear_limit, linear_limit)
@@ -1328,7 +1328,7 @@ class ShootControlNode(Node):
                         target_speed > prev_speed
                         and (prev_speed == 0.0 or target_vx * prev_vx + target_vy * prev_vy >= 0.0)
                     ):
-                        clamped_speed = min(target_speed, prev_speed + 1.2 * dt)
+                        clamped_speed = min(target_speed, prev_speed + 1.8 * dt)
                         if target_speed > 0.0:
                             scale = clamped_speed / target_speed
                             command.linear.x = target_vx * scale
@@ -3338,10 +3338,10 @@ class ShootControlNode(Node):
             dx = float(approach_origin[0]) - float(finish_goal[0])
             dy = float(approach_origin[1]) - float(finish_goal[1])
             dist = math.hypot(dx, dy)
-            if dist > 0.30:
+            if dist > 0.20:
                 finish_stage_goal = (
-                    float(finish_goal[0]) + 0.28 * dx / dist,
-                    float(finish_goal[1]) + 0.28 * dy / dist,
+                    float(finish_goal[0]) + 0.18 * dx / dist,
+                    float(finish_goal[1]) + 0.18 * dy / dist,
                     float(finish_goal[2]),
                 )
             else:
@@ -3363,7 +3363,10 @@ class ShootControlNode(Node):
             "finish",
             *finish_pose,
             timeout_sec=None if self.use_sim_time else 6.0,
-            max_linear_speed=None if self.use_sim_time else 0.35,
+            position_tolerance=0.008 if self.use_sim_time else 0.04,
+            yaw_tolerance_deg=0.5 if self.use_sim_time else 4.0,
+            settle=self.use_sim_time,
+            max_linear_speed=None if self.use_sim_time else 0.45,
         ):
             if self.use_sim_time:
                 self.get_logger().error("Competition aborted: final vehicle projection is outside the finish tolerance")

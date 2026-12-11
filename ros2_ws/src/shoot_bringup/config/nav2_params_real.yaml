@@ -130,9 +130,9 @@ controller_server:
       vx_std: 0.18
       vy_std: 0.18
       wz_std: 0.3
-      vx_max: 0.75                        # 最大前进速度 m/s（调大跑得快但惯性大，调小更稳；推荐 0.50~0.90）
-      vx_min: -0.75                       # 最大后退速度 m/s（通常与 -vx_max 对称；推荐 -0.50~-0.90）
-      vy_max: 0.75                        # 最大左/右横移速度 m/s（全向车侧移上限，调小可抑制横移抖动；推荐 0.40~0.85）
+      vx_max: 0.85                        # 最大前进速度 m/s（调大跑得快但惯性大，调小更稳；推荐 0.50~0.90）
+      vx_min: -0.85                       # 最大后退速度 m/s（通常与 -vx_max 对称；推荐 -0.50~-0.90）
+      vy_max: 0.85                        # 最大左/右横移速度 m/s（全向车侧移上限，调小可抑制横移抖动；推荐 0.40~0.85）
       vy_min: -0.75
       wz_max: 2.4                         # 最大旋转角速度 rad/s（调大掉头快但易过冲，调小更稳；推荐 1.5~2.8）
       iteration_count: 1
@@ -412,9 +412,9 @@ velocity_smoother:
     stamp_smoothed_velocity_with_smoothing_time: False
     scale_velocities: True
     feedback: "OPEN_LOOP"
-    max_velocity: [0.75, 0.75, 2.4]       # 平滑器速度上限 [vx, vy, wz]（m/s, m/s, rad/s；应与 MPPI 一致或略宽松）
-    min_velocity: [-0.75, -0.75, -2.4]    # 平滑器速度下限 [vx, vy, wz]（通常与 max_velocity 对称）
-    max_accel: [1.4, 1.4, 2.4]            # 平滑器最大加速度 [ax, ay, az]（调大加速更凌厉，调小起步更柔和）
+    max_velocity: [0.85, 0.85, 2.6]       # 平滑器速度上限 [vx, vy, wz]（m/s, m/s, rad/s；应与 MPPI 一致或略宽松）
+    min_velocity: [-0.85, -0.85, -2.6]    # 平滑器速度下限 [vx, vy, wz]（通常与 max_velocity 对称）
+    max_accel: [1.8, 1.8, 3.0]            # 平滑器最大加速度 [ax, ay, az]（调大加速更凌厉，调小起步更柔和）
     max_decel: [-2.5, -2.5, -4.0]         # 平滑器最大减速度 [ax, ay, az]（负值；调小绝对值刹车更柔和，调大刹车更急停）
     odom_topic: "odom"
     odom_duration: 0.1
@@ -440,7 +440,7 @@ collision_monitor:
       type: "polygon"
       action_type: "approach"
       footprint_topic: "/local_costmap/published_footprint"
-      time_before_collision: 0.35         # 防撞前瞻时间 s（按当前速度推算未来撞障时间，调大更早刹车，调小更晚介入；推荐 0.25~0.50）
+      time_before_collision: 0.25         # 防撞前瞻时间 s（按当前速度推算未来撞障时间，调大更早刹车，调小更晚介入；推荐 0.25~0.50）
       simulation_time_step: 0.05
       min_points: 12                      # 触发防撞的最小激光点数（调小更敏感易误触发，调大抗噪点更好；推荐 8~20）
       visualize: False

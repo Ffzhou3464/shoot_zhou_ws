@@ -1313,6 +1313,20 @@ def run_host_ui(port):
             if not self._syncing_controls:
                 self._send("tune|{}|{}".format(name, widget.get_value()))
 
+        def _attach_parameter_note(self, grid, row, short_text, tooltip, column=4, width=3, widgets=()):
+            note = Gtk.Label(label=short_text)
+            note.set_xalign(0.0)
+            provider = Gtk.CssProvider()
+            provider.load_from_data(b"label { font-size: 11px; color: #7f8c8d; }")
+            note.get_style_context().add_provider(
+                provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+            )
+            note.set_tooltip_text(tooltip)
+            for widget in widgets:
+                widget.set_tooltip_text(tooltip)
+            grid.attach(note, column, row, width, 1)
+            return note
+
         def _build_parameter_card(self, parent):
             frame = self._frame("动态参数")
             grid = Gtk.Grid(column_spacing=5, row_spacing=4, margin=6)
@@ -1321,13 +1335,22 @@ def run_host_ui(port):
             self.rot_lead = Gtk.Label(label="0 ms")
             self.move_lead = Gtk.Label(label="0 ms")
             for row, (kind, label, value_label) in enumerate((("rotating", "旋转提前量", self.rot_lead), ("moving", "移动提前量", self.move_lead))):
-                grid.attach(Gtk.Label(label=label), 0, row, 1, 1)
+                title = Gtk.Label(label=label)
+                grid.attach(title, 0, row, 1, 1)
                 grid.attach(value_label, 1, row, 1, 1)
+                controls = [title, value_label]
                 for col, delta in enumerate((-20, -10, 10, 20), start=2):
                     button = self._button("{:+d}".format(delta), lambda _b, k=kind, d=delta: self._send("lead|{}|{}".format(k, d)), "step")
                     grid.attach(button, col, row, 1, 1)
+                    controls.append(button)
+                self._attach_parameter_note(
+                    grid, row, "慢了+ / 早了-",
+                    "提前量用于补偿弹丸飞行与处理时序；正值延后预测，负值提前预测。",
+                    column=6, width=1, widgets=controls,
+                )
             row = 3
-            grid.attach(Gtk.Label(label="旋转高度窗 low / high"), 0, row, 2, 1)
+            height_label = Gtk.Label(label="旋转高度窗 low / high")
+            grid.attach(height_label, 0, row, 2, 1)
             self.low_spin = Gtk.SpinButton.new_with_range(-2.0, 2.0, 0.01)
             self.high_spin = Gtk.SpinButton.new_with_range(-2.0, 2.0, 0.01)
             self.low_spin.set_value(-0.04)
@@ -1336,24 +1359,55 @@ def run_host_ui(port):
             self.high_spin.connect("value-changed", self._high_spin_changed)
             grid.attach(self.low_spin, 2, row, 1, 1)
             grid.attach(self.high_spin, 3, row, 1, 1)
-            grid.attach(Gtk.Label(label="环靶容差"), 0, 4, 1, 1)
+            self._attach_parameter_note(
+                grid, row, "允许上下高度区间",
+                "旋转靶预测高度落在此上下限内时，才满足高度窗口条件。",
+                widgets=(height_label, self.low_spin, self.high_spin),
+            )
+            tolerance_label = Gtk.Label(label="环靶容差")
+            grid.attach(tolerance_label, 0, 4, 1, 1)
             self.tolerance = Gtk.Label(label="0.010 m")
             grid.attach(self.tolerance, 1, 4, 1, 1)
-            grid.attach(Gtk.Label(label="固定靶距"), 0, 6, 1, 1)
+            distance_label = Gtk.Label(label="固定靶距")
+            grid.attach(distance_label, 0, 6, 1, 1)
             self.distance_spin = Gtk.SpinButton.new_with_range(0.2, 4.0, 0.05)
             self.distance_spin.set_value(1.35)
             self.distance_spin.connect("value-changed", self._distance_spin_changed)
             grid.attach(self.distance_spin, 1, 6, 2, 1)
-            grid.attach(Gtk.Label(label="准星坐标"), 3, 6, 1, 1)
+            aim_label = Gtk.Label(label="准星坐标")
+            grid.attach(aim_label, 3, 6, 1, 1)
             self.aim_label = Gtk.Label(label="(0, 0)")
             grid.attach(self.aim_label, 4, 6, 1, 1)
-            grid.attach(self._button("-0.005 m", lambda _b: self._send("tolerance|-0.005")), 2, 4, 1, 1)
-            grid.attach(self._button("+0.005 m", lambda _b: self._send("tolerance|0.005")), 3, 4, 1, 1)
-            grid.attach(Gtk.Label(label="发射脉宽"), 0, 5, 1, 1)
+            tolerance_controls = [tolerance_label, self.tolerance]
+            for col, text, delta in ((2, "-0.005 m", "-0.005"), (3, "+0.005 m", "0.005")):
+                button = self._button(text, lambda _b, d=delta: self._send("tolerance|{}".format(d)))
+                grid.attach(button, col, 4, 1, 1)
+                tolerance_controls.append(button)
+            self._attach_parameter_note(
+                grid, 4, "对位误差，抖动时调大",
+                "环靶横向对位容差；适当调大可减少抖动导致的反复调整。",
+                widgets=tolerance_controls,
+            )
+            pulse_label = Gtk.Label(label="发射脉宽")
+            grid.attach(pulse_label, 0, 5, 1, 1)
             self.pulse = Gtk.Label(label="180 ms")
             grid.attach(self.pulse, 1, 5, 1, 1)
-            grid.attach(self._button("-20 ms", lambda _b: self._send("pulse|-20")), 2, 5, 1, 1)
-            grid.attach(self._button("+20 ms", lambda _b: self._send("pulse|20")), 3, 5, 1, 1)
+            pulse_controls = [pulse_label, self.pulse]
+            for col, text, delta in ((2, "-20 ms", "-20"), (3, "+20 ms", "20")):
+                button = self._button(text, lambda _b, d=delta: self._send("pulse|{}".format(d)))
+                grid.attach(button, col, 5, 1, 1)
+                pulse_controls.append(button)
+            self._attach_parameter_note(
+                grid, 5, "通电时长，连发时调小",
+                "发射器每次触发的通电脉宽；此处调整会更新发射器参数。",
+                widgets=pulse_controls,
+            )
+            self._attach_parameter_note(
+                grid, 6, "靶距算飞行时间",
+                "固定靶距用于估算弹丸飞行时间；准星坐标显示当前检测器使用的瞄准像素位置。",
+                column=5, width=2,
+                widgets=(distance_label, self.distance_spin, aim_label, self.aim_label),
+            )
             self.tuning_spins = {}
             tuning_rows = (
                 ("rotating_fire_x_tol", "旋转 X 容差(m)", 0.004, 0.040, 0.002, 0.015),
@@ -1370,6 +1424,26 @@ def run_host_ui(port):
                 spin.connect("value-changed", self._tuning_spin_changed, name)
                 grid.attach(spin, 2, row, 2, 1)
                 self.tuning_spins[name] = spin
+                self._attach_parameter_note(
+                    grid, row,
+                    {
+                        "rotating_fire_x_tol": "预测落点横向误差",
+                        "rotating_cross_tol": "过中心触发带，漏发调大",
+                        "moving_cross_tol": "横穿触发带，漏发调大",
+                        "hub_smooth_alpha": "越小越稳，越大越快",
+                        "aruco_min_side_px": "小易认远码，大抗误检",
+                        "aruco_lk_max_miss": "丢码模板续跟帧数",
+                    }[name],
+                    {
+                        "rotating_fire_x_tol": "旋转靶预测落点允许的横向误差范围。",
+                        "rotating_cross_tol": "旋转靶经过中心时的触发带宽度；漏发时可小幅调大。",
+                        "moving_cross_tol": "移动靶横穿中心时的触发带宽度；漏发时可小幅调大。",
+                        "hub_smooth_alpha": "轮毂拟合的平滑系数；较小更平稳，较大跟随更快。",
+                        "aruco_min_side_px": "检测码允许的最小边长像素；调小可识别更远的小码，调大可减少误检。",
+                        "aruco_lk_max_miss": "模板跟踪允许连续接力的丢码帧数。",
+                    }[name],
+                    widgets=(grid.get_child_at(0, row), spin),
+                )
 
         def _kind_changed(self, radio, kind):
             if not radio.get_active():

@@ -39,7 +39,7 @@ def generate_launch_description():
             DeclareLaunchArgument("moving_cross_tol", default_value="0.010"),
             DeclareLaunchArgument("hub_smooth_alpha", default_value="0.25"),
             DeclareLaunchArgument("direct_bay_transfer", default_value="true"),
-            DeclareLaunchArgument("direct_bay_speed", default_value="0.75"),
+            DeclareLaunchArgument("direct_bay_speed", default_value="0.60"),
             DeclareLaunchArgument("omni_cruise_speed", default_value="0.68"),
             DeclareLaunchArgument("omni_corner_speed", default_value="0.34"),
             DeclareLaunchArgument("fast_omni_executor", default_value="true"),

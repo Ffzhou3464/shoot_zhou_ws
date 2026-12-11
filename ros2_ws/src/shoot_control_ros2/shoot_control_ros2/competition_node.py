@@ -213,7 +213,7 @@ class ShootControlNode(Node):
         self.declare_parameter("moving_cross_tol", 0.010)
         self.declare_parameter("hub_smooth_alpha", 0.25)
         self.declare_parameter("direct_bay_transfer", True)
-        self.declare_parameter("direct_bay_speed", 0.75)
+        self.declare_parameter("direct_bay_speed", 0.60)
 
         self.auto_start = bool(self.get_parameter("auto_start").value)
         self.start_trigger_file = str(
@@ -1279,20 +1279,20 @@ class ShootControlNode(Node):
                 eff_y = local_y - 0.10 * vy
                 eff_yaw = error_yaw - 0.08 * wz
                 command = Twist()
-                if settle and distance < 0.05:
+                if distance < 0.05:
                     linear_gain = 1.8
                     linear_limit = 0.15
                     angular_gain = 1.8
                     angular_limit = 0.30
                 else:
-                    linear_gain = 2.2 if settle else 3.2
+                    linear_gain = 2.2
                     linear_limit = 0.30 if max_linear_speed is None else float(max_linear_speed)
                     angular_gain = 2.4
                     angular_limit = 1.20
                 command.linear.x = self._clamp(linear_gain * eff_x, -linear_limit, linear_limit)
                 command.linear.y = self._clamp(linear_gain * eff_y, -linear_limit, linear_limit)
                 if not self.use_sim_time and distance > position_tolerance:
-                    minimum_speed = 0.035 if settle else 0.20
+                    minimum_speed = 0.035
                     command_speed = math.hypot(command.linear.x, command.linear.y)
                     if (
                         eff_x * local_x + eff_y * local_y > 0.0
@@ -1328,7 +1328,7 @@ class ShootControlNode(Node):
                         target_speed > prev_speed
                         and (prev_speed == 0.0 or target_vx * prev_vx + target_vy * prev_vy >= 0.0)
                     ):
-                        clamped_speed = min(target_speed, prev_speed + 2.4 * dt)
+                        clamped_speed = min(target_speed, prev_speed + 1.8 * dt)
                         if target_speed > 0.0:
                             scale = clamped_speed / target_speed
                             command.linear.x = target_vx * scale
@@ -2568,11 +2568,23 @@ class ShootControlNode(Node):
         )
         return False
 
-    def _navigate_route(self, name, waypoints, nav2_poses=None):
+    def _navigate_route(
+        self,
+        name,
+        waypoints,
+        nav2_poses=None,
+        handoff_pose=None,
+        handoff_radius=None,
+        timeout_sec=None,
+    ):
         if self.fast_omni_executor:
             return self._follow_omni_waypoints(name, waypoints)
         return self._navigate_through_poses(
-            name, waypoints if nav2_poses is None else nav2_poses
+            name,
+            waypoints if nav2_poses is None else nav2_poses,
+            handoff_pose=handoff_pose,
+            handoff_radius=handoff_radius,
+            timeout_sec=timeout_sec,
         )
 
     def _adaptive_corridor_x(self, y_val):
@@ -2611,14 +2623,16 @@ class ShootControlNode(Node):
         )
         if not self._trim_pose(
             route_name + "_corridor", enter_x, target_y, target_yaw_deg,
-            position_tolerance=0.035, yaw_tolerance_deg=4.0,
+            position_tolerance=0.020, yaw_tolerance_deg=4.0,
             timeout_sec=corridor_timeout, settle=False,
             max_linear_speed=self.direct_bay_speed,
         ):
             self._publish_stop()
             return False
-        self._publish_stop()
-        if not self._sleep_sim_time(0.08, route_name + "_corridor_brake"):
+        if not self._settle_robot(
+            route_name + "_corridor_brake", timeout_sec=0.5
+        ):
+            self._publish_stop()
             return False
         pose = self._lookup_pose(timeout_sec=0.1)
         if pose is None:
@@ -2707,7 +2721,14 @@ class ShootControlNode(Node):
         self._publish_stop()
         return False
 
-    def _navigate_through_poses(self, name, poses):
+    def _navigate_through_poses(
+        self,
+        name,
+        poses,
+        handoff_pose=None,
+        handoff_radius=None,
+        timeout_sec=None,
+    ):
         goal = NavigateThroughPoses.Goal()
         stamp = self.get_clock().now().to_msg()
         goal.poses = [
@@ -2730,11 +2751,69 @@ class ShootControlNode(Node):
             return False
 
         self.current_goal_handle = response
-        result = self._wait_future(
-            response.get_result_async(),
-            self.navigation_timeout_sec,
-            "Nav2 through-poses result ({})".format(name),
+        result_future = response.get_result_async()
+        result_label = "Nav2 through-poses result ({})".format(name)
+        use_polling = (
+            (handoff_pose is not None and handoff_radius is not None)
+            or timeout_sec is not None
         )
+        if use_polling:
+            deadline = time.monotonic() + (
+                self.navigation_timeout_sec if timeout_sec is None else timeout_sec
+            )
+            handoff_started = False
+            while rclpy.ok() and not result_future.done():
+                if handoff_pose is not None and handoff_radius is not None:
+                    pose = self._lookup_pose(timeout_sec=0.05)
+                    if pose is not None:
+                        dist = math.hypot(
+                            pose[0] - float(handoff_pose[0]),
+                            pose[1] - float(handoff_pose[1]),
+                        )
+                        if dist <= handoff_radius:
+                            cancel_future = response.cancel_goal_async()
+                            self._wait_future(
+                                cancel_future,
+                                2.0,
+                                "cancel Nav2 through-poses handoff ({})".format(name),
+                            )
+                            self.current_goal_handle = None
+                            self._publish_stop()
+                            self.get_logger().info(
+                                "RESULT stage={} status=HANDOFF sim_sec={:.3f} dist={:.3f}".format(
+                                    name, self._elapsed_sim(started), dist
+                                )
+                            )
+                            handoff_started = True
+                            break
+                if time.monotonic() >= deadline:
+                    break
+                self._spin_once(0.1)
+            if handoff_started:
+                return True
+            if (
+                result_future.done()
+                and rclpy.ok()
+                and time.monotonic() < deadline
+            ):
+                result = self._wait_future(result_future, 0.1, result_label)
+            else:
+                self.current_goal_handle = None
+                self._publish_stop()
+                cancel_future = response.cancel_goal_async()
+                self._wait_future(
+                    cancel_future, 2.0, "cancel Nav2 through-poses ({})".format(name)
+                )
+                self.get_logger().error(
+                    "Timed out waiting for {}".format(result_label)
+                )
+                return False
+        else:
+            result = self._wait_future(
+                result_future,
+                self.navigation_timeout_sec,
+                result_label,
+            )
         self.current_goal_handle = None
         self._publish_stop()
         if result is None:
@@ -3095,7 +3174,7 @@ class ShootControlNode(Node):
                 exit_x,
                 station_y_val,
                 station_yaw_deg,
-                position_tolerance=0.035,
+                position_tolerance=0.025,
                 yaw_tolerance_deg=4.0,
                 timeout_sec=timeout_sec,
                 settle=False,
@@ -3364,58 +3443,32 @@ class ShootControlNode(Node):
                 "end_translation", [tuple(finish_goal)]
             )
         elif not self.use_sim_time:
-            direct_finish_done = False
-            if self.direct_bay_transfer and not self.fast_omni_executor:
-                moving_y = float(self.real_waypoints["moving"][1])
-                corridor_x = self._adaptive_corridor_x(moving_y)
-                direct_finish_done = self._trim_pose(
-                    "end_translation_corridor",
-                    corridor_x,
-                    moving_y,
+            via_poses = list(self.route_via.get("moving_to_finish") or [])
+            approach_origin = (
+                via_poses[-1]
+                if via_poses
+                else tuple(self.real_waypoints["moving"])
+            )
+            dx = float(approach_origin[0]) - float(finish_goal[0])
+            dy = float(approach_origin[1]) - float(finish_goal[1])
+            dist = math.hypot(dx, dy)
+            if dist > 0.47:
+                finish_stage_goal = (
+                    float(finish_goal[0]) + 0.45 * dx / dist,
+                    float(finish_goal[1]) + 0.45 * dy / dist,
                     float(finish_goal[2]),
-                    position_tolerance=0.05,
-                    yaw_tolerance_deg=8.0,
-                    timeout_sec=6.0,
-                    settle=False,
-                    max_linear_speed=self.direct_bay_speed,
                 )
-                if direct_finish_done:
-                    direct_finish_done = self._trim_pose(
-                        "end_translation_direct",
-                        *finish_goal,
-                        position_tolerance=0.06,
-                        yaw_tolerance_deg=6.0,
-                        timeout_sec=6.0,
-                        settle=False,
-                        max_linear_speed=self.direct_bay_speed,
-                    )
-                if not direct_finish_done:
-                    self._publish_stop()
-            end_arrived = direct_finish_done
-            if not end_arrived:
-                via_poses = list(self.route_via.get("moving_to_finish") or [])
-                approach_origin = (
-                    via_poses[-1]
-                    if via_poses
-                    else tuple(self.real_waypoints["moving"])
-                )
-                dx = float(approach_origin[0]) - float(finish_goal[0])
-                dy = float(approach_origin[1]) - float(finish_goal[1])
-                dist = math.hypot(dx, dy)
-                if dist > 0.47:
-                    finish_stage_goal = (
-                        float(finish_goal[0]) + 0.45 * dx / dist,
-                        float(finish_goal[1]) + 0.45 * dy / dist,
-                        float(finish_goal[2]),
-                    )
-                else:
-                    finish_stage_goal = tuple(finish_goal)
-                finish_nav2_poses = [*via_poses, finish_stage_goal]
-                end_arrived = self._navigate_route(
-                    "end_translation",
-                    [finish_stage_goal],
-                    nav2_poses=finish_nav2_poses,
-                )
+            else:
+                finish_stage_goal = tuple(finish_goal)
+            finish_nav2_poses = [*via_poses, finish_stage_goal]
+            end_arrived = self._navigate_route(
+                "end_translation",
+                [finish_stage_goal],
+                nav2_poses=finish_nav2_poses,
+                handoff_pose=finish_stage_goal,
+                handoff_radius=0.22,
+                timeout_sec=10.0,
+            )
         else:
             end_arrived = self._navigate("end_translation", *finish_goal)
         if not end_arrived:
@@ -3430,7 +3483,7 @@ class ShootControlNode(Node):
             position_tolerance=0.008 if self.use_sim_time else 0.04,
             yaw_tolerance_deg=0.5 if self.use_sim_time else 4.0,
             settle=self.use_sim_time,
-            max_linear_speed=None if self.use_sim_time else 0.55,
+            max_linear_speed=None if self.use_sim_time else 0.45,
         ):
             if self.use_sim_time:
                 self.get_logger().error("Competition aborted: final vehicle projection is outside the finish tolerance")
